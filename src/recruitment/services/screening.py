@@ -40,6 +40,7 @@ from recruitment.ports.screening import (
     ReplyDrafter,
 )
 from recruitment.services.common import emit
+from recruitment.services.company_email import email_blocked
 from recruitment.services.mailboxes import read_credentials
 from recruitment.services.screening_conversation import (
     ScreeningConversation,
@@ -432,6 +433,13 @@ class ScreeningJobs:
         now: datetime,
     ) -> OutgoingEmail | None:
         kind = message.kind
+        app = session.get(Application, request.application_id)
+        if app and email_blocked(session, app.candidate_id):
+            message.state = "skipped"
+            if request.status not in TERMINAL:
+                request.takeover = True
+                transition(session, request, "NEEDS_HUMAN", "CANDIDATE_EMAIL_BLOCKED")
+            return None
         self.expire_if_due(session, request, now)
         manual = kind in {"manual", "manual_cancel"}
         cancelling = kind in {"manual_cancel", "cancellation"}

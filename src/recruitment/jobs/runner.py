@@ -9,7 +9,9 @@ from recruitment.core.errors import ProviderError
 from recruitment.ports.queue import Lease, LeaseLost, WorkerQueue
 from recruitment.services.deletion import RetentionService
 from recruitment.services.mail_intake import MailboxJobs
+from recruitment.services.notifications import NotificationJobs
 from recruitment.services.processing import CVProcessor
+from recruitment.services.ranking import RankingJobs
 from recruitment.services.screening import ScreeningJobs
 
 logger = logging.getLogger(__name__)
@@ -25,6 +27,8 @@ class Worker:
         self.queue = queue
         self.processor = CVProcessor(queue, providers)
         self.retention = RetentionService(queue)
+        self.notifications = NotificationJobs(queue)
+        self.ranking = RankingJobs(queue, providers)
         providers.mailboxes = providers.mailboxes or MailboxRuntime(queue.settings)
         self.mailboxes = MailboxJobs(queue, providers, providers.mailboxes)
         self.screening = screening or ScreeningJobs.configured(
@@ -64,6 +68,10 @@ class Worker:
                     raise ProviderError("RETRY_EXHAUSTED")
                 if lease.kind == "cv.uploaded":
                     self.processor.process(lease)
+                elif lease.kind == "notification.send":
+                    self.notifications.send(lease)
+                elif lease.kind == "ranking.run":
+                    self.ranking.run(lease)
                 elif lease.kind == "retention.settings_changed":
                     self.retention.recalculate(lease)
                 elif lease.kind == "retention.application_due":
@@ -89,10 +97,20 @@ class Worker:
             logger.warning("job.lease_lost job_id=%s", lease.id)
         except Exception as exc:
             error = exc if isinstance(exc, ProviderError) else ProviderError("PROCESSING_FAILED")
+            # Database driver class and SQLSTATE identify schema problems without logging data.
+            cause = getattr(exc, "orig", None)
             logger.warning(
-                "job.failed job_id=%s code=%s type=%s", lease.id, error.code, type(exc).__name__
+                "job.failed job_id=%s kind=%s code=%s type=%s db_error=%s sqlstate=%s",
+                lease.id,
+                lease.kind,
+                error.code,
+                type(exc).__name__,
+                type(cause).__name__ if cause is not None else "-",
+                getattr(cause, "sqlstate", None) or "-",
             )
             with suppress(LeaseLost):
+                if lease.kind == "ranking.run":
+                    self.ranking.failed(lease, error)
                 if lease.kind.startswith("screening.") and self.screening:
                     self.screening.failed(lease, error)
                 self.queue.fail(lease, error)

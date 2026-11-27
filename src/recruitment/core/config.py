@@ -1,11 +1,14 @@
 import base64
 import json
+from decimal import Decimal
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+from recruitment.domain.usage import ModelRate
 
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 LLMAPIFormat = Literal["responses", "chat_completions"]
@@ -37,6 +40,8 @@ class Settings(BaseSettings):
     worker_database_url: SecretStr
     dispatcher_database_url: SecretStr
     provider_mode: Literal["real", "fake"] = "real"
+    usage_rates_inr: dict[str, ModelRate] = Field(default_factory=dict, max_length=100)
+    usage_monthly_budget_inr: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
     cv_token_ceiling: int = Field(default=20_000, ge=1, le=200_000)
     llm_request_tokens: int = Field(default=32_768, ge=1024, le=1_000_000)
     llm_output_tokens: int = Field(default=3072, ge=128, le=65_536)
@@ -83,6 +88,23 @@ class Settings(BaseSettings):
     screening_test_tenant_id: UUID | None = None
     screening_availability_file: str = ".local/screening-availability.json"
     screening_email_limit_per_hour: int = Field(default=30, ge=1, le=100)
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str | None = None
+    smtp_password: SecretStr | None = None
+    smtp_from_email: str | None = None
+    smtp_from_name: str = "Hiring team"
+    smtp_security: Literal["starttls", "tls"] = "starttls"
+    smtp_timeout_seconds: int = Field(default=20, ge=1, le=60)
+
+    def smtp_configured(self) -> bool:
+        return bool(
+            self.smtp_host
+            and self.smtp_username
+            and self.smtp_password
+            and self.smtp_password.get_secret_value()
+            and self.smtp_from_email
+        )
 
     @field_validator("screening_test_tenant_id", mode="before")
     @classmethod

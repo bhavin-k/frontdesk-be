@@ -45,7 +45,7 @@ class Mailbox(Owned, Base):
     connection_method: Mapped[str] = mapped_column(default="gmail_oauth")
     address_hash: Mapped[str | None]
     recruiter_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
-    opening_id: Mapped[UUID]
+    opening_id: Mapped[UUID | None]
     status: Mapped[str] = mapped_column(default="pending_authorization")
     email: Mapped[str | None]
     owner_hash: Mapped[str | None]
@@ -152,7 +152,7 @@ class MailAttachment(Owned, Base):
         ForeignKeyConstraint(
             ["tenant_id", "upload_id"],
             ["cv_uploads.tenant_id", "cv_uploads.id"],
-            ondelete="CASCADE",
+            ondelete="SET NULL (upload_id)",
         ),
     )
     message_id: Mapped[UUID]
@@ -163,6 +163,25 @@ class MailAttachment(Owned, Base):
     upload_id: Mapped[UUID | None]
     status: Mapped[str] = mapped_column(default="queued")
     failure_code: Mapped[str | None]
+
+
+class MailAttachmentUpload(Owned, Base):
+    __tablename__ = "mail_attachment_uploads"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "attachment_id", "upload_id"),
+        ForeignKeyConstraint(
+            ["tenant_id", "attachment_id"],
+            ["mail_source_attachments.tenant_id", "mail_source_attachments.id"],
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "upload_id"],
+            ["cv_uploads.tenant_id", "cv_uploads.id"],
+            ondelete="CASCADE",
+        ),
+    )
+    attachment_id: Mapped[UUID]
+    upload_id: Mapped[UUID]
 
 
 class DocumentDerivative(Owned, Base):

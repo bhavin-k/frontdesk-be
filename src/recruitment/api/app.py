@@ -19,14 +19,23 @@ from recruitment.adapters.file_storage import PostgresFileStorage
 from recruitment.adapters.mail_runtime import MailboxRuntime
 from recruitment.adapters.providers import Providers
 from recruitment.api import (
+    alerts,
+    analytics,
     auth,
+    careers,
+    company_email,
+    company_services,
     dashboard,
     intake,
+    interviews,
     mail_webhooks,
     opening_routes,
+    ranking,
     recruitment,
     screening,
+    search,
     tenants,
+    workspace,
 )
 from recruitment.api.dependencies import Container
 from recruitment.api.schemas import ErrorResponse
@@ -198,6 +207,7 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
             session.execute(text("SELECT match_result FROM role_assessments LIMIT 0"))
             session.execute(text("SELECT id FROM screening_requests LIMIT 0"))
             session.execute(text("SELECT mailbox_connection_id FROM screening_threads LIMIT 0"))
+            session.execute(text("SELECT id FROM mail_attachment_uploads LIMIT 0"))
         return {"status": "ok"}
 
     errors: dict[int | str, dict[str, Any]] = {
@@ -214,6 +224,16 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
         intake.oauth,
         mail_webhooks.router,
         screening.router,
+        workspace.router,
+        careers.router,
+        careers.public,
+        company_services.router,
+        company_email.router,
+        interviews.router,
+        analytics.router,
+        ranking.router,
+        search.router,
+        alerts.router,
     ):
         app.include_router(router, responses=errors)
     return app

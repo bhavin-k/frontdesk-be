@@ -10,7 +10,6 @@ from recruitment.adapters.db.models import (
     Candidate,
     Contact,
     CVUpload,
-    Opening,
     Resume,
     ResumeExtraction,
     ResumeFile,
@@ -28,8 +27,9 @@ from recruitment.domain.profiles import normalize_profile, with_contacts
 from recruitment.domain.retention import deadline
 from recruitment.domain.tokenization import token_count
 from recruitment.ports.queue import Lease, WorkerQueue
-from recruitment.services.common import emit
+from recruitment.services.common import advisory_lock, emit
 from recruitment.services.document_processing import prepare_pdf
+from recruitment.services.intake import distribute_company_cv
 
 
 class CVProcessor:
@@ -119,6 +119,7 @@ class CVProcessor:
 
     def _resolve(self, lease: Lease, profile: CandidateProfile) -> UUID | None:
         with self.queue.owned(lease) as session:
+            advisory_lock(session, f"tenant:{lease.tenant_id}")
             upload = session.get(CVUpload, lease.aggregate_id)
             assert upload is not None
             existing_resume = session.scalar(select(Resume).where(Resume.upload_id == upload.id))
@@ -188,35 +189,6 @@ class CVProcessor:
                 )
                 session.add(candidate)
                 session.flush()
-            # Multiple openings must not attach another role's match to this application.
-            active_app = session.scalar(
-                select(Application)
-                .where(Application.candidate_id == candidate.id, Application.rejected_at.is_(None))
-                .with_for_update()
-            )
-            if active_app and active_app.opening_id != upload.opening_id:
-                submitted_opening = session.get(Opening, upload.opening_id)
-                existing_opening = session.get(Opening, active_app.opening_id)
-                assert submitted_opening is not None and existing_opening is not None
-                session.add(
-                    IdentityReview(
-                        tenant_id=lease.tenant_id,
-                        upload_id=upload.id,
-                        candidate_id=candidate.id,
-                        kind="cross_role_submission",
-                        target_opening_id=upload.opening_id,
-                        candidate_options=[str(candidate.id)],
-                        proposed_contacts={
-                            "opening_id": str(upload.opening_id),
-                            "opening_title": submitted_opening.title,
-                            "existing_opening_id": str(active_app.opening_id),
-                            "existing_opening_title": existing_opening.title,
-                        },
-                    )
-                )
-                upload.status, upload.review_reason = "needs_review", "CANDIDATE_HAS_ACTIVE_OPENING"
-                emit(session, lease.tenant_id, "review.required", upload.id)
-                return None
             source_key = str(upload.id)
             current = candidate.current_source_at is None or (
                 upload.source_received_at,
@@ -257,9 +229,21 @@ class CVProcessor:
                             value=value,
                         )
                     )
+            upload.resolved_candidate_id = candidate.id
+            if upload.opening_id is None:
+                distribute_company_cv(session, upload, candidate.id)
+                upload.status = "completed"
+                upload.review_reason = (
+                    "COMPANY_PROFILE_READY" if upload.matching_openings else "NO_ACTIVE_OPENINGS"
+                )
+                return None
             app = session.scalar(
                 select(Application)
-                .where(Application.candidate_id == candidate.id, Application.rejected_at.is_(None))
+                .where(
+                    Application.candidate_id == candidate.id,
+                    Application.opening_id == upload.opening_id,
+                    Application.rejected_at.is_(None),
+                )
                 .with_for_update()
             )
             settings = session.scalar(select(RetentionSetting))
@@ -267,7 +251,12 @@ class CVProcessor:
             now = utcnow()
             if not app:
                 previous = session.scalar(
-                    select(Application.id).where(Application.candidate_id == candidate.id)
+                    select(Application.id)
+                    .where(
+                        Application.candidate_id == candidate.id,
+                        Application.opening_id == upload.opening_id,
+                    )
+                    .limit(1)
                 )
                 app = Application(
                     id=uuid4(),

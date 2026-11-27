@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, model_va
 
 from recruitment.domain.contracts import MatchResult
 from recruitment.domain.openings import JobDetails, OpeningStatus
+from recruitment.domain.workspace import Role
 
 
 class Schema(BaseModel):
@@ -35,7 +36,7 @@ class TenantRead(Schema):
     id: UUID
     name: str
     timezone: Literal["Asia/Kolkata"]
-    role: Literal["recruiter"]
+    role: Role
 
 
 class MemberCreate(Schema):
@@ -44,13 +45,15 @@ class MemberCreate(Schema):
 
 class MemberRead(Schema):
     user_id: UUID
-    role: Literal["recruiter"]
+    role: Role
+    name: str | None = None
+    email: str | None = None
 
 
 class MembershipRead(Schema):
     tenant_id: UUID
     name: str
-    role: Literal["recruiter"]
+    role: Role
 
 
 class MeRead(UserRead):
@@ -74,6 +77,7 @@ class OpeningRead(Schema):
     questions: list[str]
     revision: int
     source_revision: int
+    created_at: datetime
     documents: list[OpeningDocumentRead]
 
 

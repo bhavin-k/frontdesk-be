@@ -13,7 +13,12 @@ from recruitment.adapters.db.models import (
     ResumeExtraction,
     Tenant,
 )
-from recruitment.adapters.db.phase2 import MailAttachment, Mailbox, MailMessage
+from recruitment.adapters.db.phase2 import (
+    MailAttachment,
+    MailAttachmentUpload,
+    Mailbox,
+    MailMessage,
+)
 from recruitment.adapters.db.screening import (
     ScreeningEvent,
     ScreeningMessage,
@@ -263,7 +268,8 @@ def select_mailbox(
     source_connections = (
         select(MailMessage.connection_id)
         .join(MailAttachment, MailAttachment.message_id == MailMessage.id)
-        .where(MailAttachment.upload_id == resume.upload_id)
+        .join(MailAttachmentUpload, MailAttachmentUpload.attachment_id == MailAttachment.id)
+        .where(MailAttachmentUpload.upload_id == resume.upload_id)
     )
     sources = list(
         session.scalars(
@@ -283,9 +289,7 @@ def select_mailbox(
     )
     eligible = [mailbox for mailbox in rows if screening_mailbox_available(settings, mailbox)]
     if len(eligible) > 1:
-        eligible = [mailbox for mailbox in eligible if mailbox.opening_id == opening_id]
-        if len(eligible) != 1:
-            return None, "SCREENING_MAILBOX_AMBIGUOUS"
+        return None, "SCREENING_MAILBOX_AMBIGUOUS"
     if eligible:
         return eligible[0], "SHORTLIST_RECORDED"
     if any(

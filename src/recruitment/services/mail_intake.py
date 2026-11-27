@@ -10,17 +10,16 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from recruitment.adapters.db.models import Application, CVUpload, Opening, RetentionSetting
+from recruitment.adapters.db.models import Application, CVUpload, RetentionSetting
 from recruitment.adapters.db.phase2 import (
     IdentityReview,
     MailAttachment,
+    MailAttachmentUpload,
     Mailbox,
-    MailboxCredential,
     MailMessage,
-    OAuthAttempt,
 )
 from recruitment.adapters.documents import (
     DOC,
@@ -39,9 +38,14 @@ from recruitment.core.time import utcnow
 from recruitment.ports.mailbox import CursorExpired, MailboxProvider, MailboxReader, RemoteMessage
 from recruitment.ports.queue import Lease, LeaseLost, WorkerQueue
 from recruitment.services.common import emit
-from recruitment.services.intake import store_cv
-from recruitment.services.mailboxes import digest, read_credentials, save_credentials
-from recruitment.services.openings import intake_allowed
+from recruitment.services.intake import distribute_company_cv, link_mail_upload, store_cv
+from recruitment.services.mailboxes import (
+    digest,
+    finish_disconnect,
+    read_credentials,
+    save_credentials,
+)
+from recruitment.services.openings import openings_at
 
 logger = logging.getLogger(__name__)
 
@@ -218,12 +222,6 @@ class MailboxJobs:
             and (mime := attachment_mime(item.filename, item.mime_type))
             and not (item.inline and mime in IMAGE_FORMATS)
         ]
-        if supported:
-            opening = session.scalar(
-                select(Opening).where(Opening.id == row.opening_id).with_for_update()
-            )
-            if not opening or not intake_allowed(session, opening, message.received_at):
-                return
         related: UUID | None = None
         if not supported and (message.in_reply_to or message.thread_id):
             references = []
@@ -237,7 +235,8 @@ class MailboxJobs:
                     select(Application.candidate_id)
                     .distinct()
                     .join(CVUpload, CVUpload.application_id == Application.id)
-                    .join(MailAttachment, MailAttachment.upload_id == CVUpload.id)
+                    .join(MailAttachmentUpload, MailAttachmentUpload.upload_id == CVUpload.id)
+                    .join(MailAttachment, MailAttachment.id == MailAttachmentUpload.attachment_id)
                     .join(MailMessage, MailMessage.id == MailAttachment.message_id)
                     .where(MailMessage.connection_id == row.id, or_(*references))
                     .limit(2)
@@ -343,12 +342,22 @@ class MailboxJobs:
                 upload, _ = store_cv(
                     session,
                     lease.tenant_id,
-                    row.opening_id,
+                    None,
                     content,
                     mime,
                     received,
                 )
                 item.upload_id, item.status, item.failure_code = upload.id, "completed", None
+                link_mail_upload(session, lease.tenant_id, item.id, upload.id)
+                if upload.status == "completed" and upload.resolved_candidate_id:
+                    distribute_company_cv(
+                        session,
+                        upload,
+                        upload.resolved_candidate_id,
+                        received_at=received,
+                        snapshots=openings_at(session, received),
+                        attachment_ids=[item.id],
+                    )
                 save_credentials(session, self.runtime, row, work.credentials)
         except AppError as exc:
             raise ProviderError(exc.code) from exc
@@ -438,13 +447,4 @@ class MailboxJobs:
             row = session.get(Mailbox, lease.aggregate_id)
             if not row or row.generation != generation or row.status != "disconnecting":
                 return
-            session.execute(
-                delete(MailboxCredential).where(MailboxCredential.connection_id == row.id)
-            )
-            session.execute(delete(OAuthAttempt).where(OAuthAttempt.connection_id == row.id))
-            row.status, row.sync_status = "disconnected", "idle"
-            row.cursor = {}
-            row.email = row.owner_hash = row.address_hash = row.notification_lookup = (
-                row.notification_secret_hash
-            ) = row.subscription_id = None
-            row.lease_token = row.lease_expires_at = row.subscription_expires_at = None
+            finish_disconnect(session, row)

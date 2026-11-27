@@ -4,6 +4,7 @@ from uuid import UUID
 from sqlalchemy import delete, exists, select
 from sqlalchemy.orm import Session
 
+from recruitment.adapters.db.communications import OutgoingNotification
 from recruitment.adapters.db.models import (
     Application,
     Candidate,
@@ -18,7 +19,13 @@ from recruitment.adapters.db.models import (
     RetentionSetting,
     Tombstone,
 )
-from recruitment.adapters.db.phase2 import IdentityReview, MailAttachment, MailMessage
+from recruitment.adapters.db.phase2 import (
+    IdentityReview,
+    MailAttachment,
+    MailAttachmentUpload,
+    MailMessage,
+)
+from recruitment.adapters.db.ranking import SectionRanking
 from recruitment.adapters.db.screening import ScreeningMessage, ScreeningRequest, ScreeningThread
 from recruitment.core.time import utcnow
 from recruitment.domain.retention import deadline
@@ -44,11 +51,45 @@ def clear_mail_links(session: Session, uploads: list[UUID]) -> None:
 
 def purge_orphan_messages(session: Session) -> None:
     session.execute(
+        delete(MailAttachment).where(
+            MailAttachment.upload_id.is_(None),
+            MailAttachment.status == "completed",
+            ~exists(
+                select(MailAttachmentUpload.id).where(
+                    MailAttachmentUpload.attachment_id == MailAttachment.id
+                )
+            ),
+        )
+    )
+    session.execute(
         delete(MailMessage).where(
             ~exists(select(MailAttachment.id).where(MailAttachment.message_id == MailMessage.id)),
             ~exists(select(IdentityReview.id).where(IdentityReview.message_id == MailMessage.id)),
         )
     )
+
+
+def purge_unused_candidate(session: Session, candidate_id: UUID | None) -> None:
+    if candidate_id is None:
+        return
+    if session.scalar(
+        select(Application.id).where(Application.candidate_id == candidate_id).limit(1)
+    ) or session.scalar(
+        select(CVUpload.id).where(CVUpload.resolved_candidate_id == candidate_id).limit(1)
+    ):
+        return
+    cases = list(
+        session.scalars(
+            select(IdentityReview.id).where(IdentityReview.candidate_id == candidate_id)
+        )
+    )
+    clear_operational_rows(session, cases)
+    for case in session.scalars(select(IdentityReview)):
+        if str(candidate_id) in case.candidate_options:
+            case.candidate_options = [
+                value for value in case.candidate_options if value != str(candidate_id)
+            ]
+    session.execute(delete(Candidate).where(Candidate.id == candidate_id))
 
 
 class RetentionService:
@@ -101,6 +142,8 @@ class RetentionService:
             file_ids = [upload.file_id for upload in uploads]
             ids = [app.id, *[upload.id for upload in uploads], *file_ids]
             ids.extend(session.scalars(select(Resume.id).where(Resume.application_id == app.id)))
+            for model in (OutgoingNotification, SectionRanking):
+                ids.extend(session.scalars(select(model.id).where(model.application_id == app.id)))
             ids.extend(
                 session.scalars(select(MatchRun.id).where(MatchRun.application_id == app.id))
             )
@@ -135,7 +178,12 @@ class RetentionService:
             clear_operational_rows(session, ids)
             clear_mail_links(session, [upload.id for upload in uploads])
             session.execute(delete(Application).where(Application.id == app.id))
-            session.execute(delete(ResumeFile).where(ResumeFile.id.in_(file_ids)))
+            session.execute(
+                delete(ResumeFile).where(
+                    ResumeFile.id.in_(file_ids),
+                    ~select(CVUpload.id).where(CVUpload.file_id == ResumeFile.id).exists(),
+                )
+            )
             if not session.scalar(
                 select(Application.id).where(Application.candidate_id == candidate_id).limit(1)
             ) and not session.scalar(
@@ -173,7 +221,16 @@ class RetentionService:
                 return
             clear_operational_rows(session, [upload.id, upload.file_id])
             clear_mail_links(session, [upload.id])
-            session.execute(delete(ResumeFile).where(ResumeFile.id == upload.file_id))
+            file_id = upload.file_id
+            candidate_id = upload.resolved_candidate_id
+            session.execute(delete(CVUpload).where(CVUpload.id == upload.id))
+            session.execute(
+                delete(ResumeFile).where(
+                    ResumeFile.id == file_id,
+                    ~select(CVUpload.id).where(CVUpload.file_id == ResumeFile.id).exists(),
+                )
+            )
+            purge_unused_candidate(session, candidate_id)
             purge_orphan_messages(session)
 
     def delete_mail_source(self, lease: Lease) -> None:
@@ -198,6 +255,16 @@ class RetentionService:
                 upload = session.get(CVUpload, item.upload_id) if item.upload_id else None
                 if upload and upload.retention_expires_at > utcnow():
                     return
+            if attachments and session.scalar(
+                select(CVUpload.id)
+                .join(MailAttachmentUpload, MailAttachmentUpload.upload_id == CVUpload.id)
+                .where(
+                    MailAttachmentUpload.attachment_id.in_([item.id for item in attachments]),
+                    CVUpload.retention_expires_at > utcnow(),
+                )
+                .limit(1)
+            ):
+                return
             ids = [source.id, *[item.id for item in attachments]]
             ids.extend(
                 session.scalars(

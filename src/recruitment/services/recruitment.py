@@ -299,7 +299,12 @@ class RecruitmentService:
                     opening = session.get(Opening, assessment.opening_id)
                     if not opening or opening.status != "active":
                         raise AppError("OPENING_NOT_ACTIVE", "Select an active opening.", 409)
-                    app.opening_id = assessment.opening_id
+                    if app.opening_id != assessment.opening_id:
+                        raise AppError(
+                            "SEPARATE_APPLICATION_REQUIRED",
+                            "Add this job separately from the candidate's Applications tab.",
+                            409,
+                        )
             record = ReviewDecision(
                 id=uuid4(),
                 tenant_id=tenant_id,

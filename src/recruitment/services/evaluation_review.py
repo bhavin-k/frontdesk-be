@@ -90,6 +90,12 @@ def decide_evaluation(
         if decision == "shortlist":
             if role is None:
                 raise AppError("ROLE_REQUIRED", "Select one active role before saving.", 422)
+            if role.opening_id != app.opening_id:
+                raise AppError(
+                    "SEPARATE_APPLICATION_REQUIRED",
+                    "Add this job separately from the candidate's Applications tab.",
+                    409,
+                )
             if app.status == "shortlisted" and app.opening_id == role.opening_id:
                 latest = session.scalar(
                     select(ReviewDecision)
@@ -128,7 +134,7 @@ def decide_evaluation(
         session.add(record)
         session.flush()
         if decision == "shortlist" and role:
-            app.opening_id, app.latest_match_id = role.opening_id, role.match_run_id
+            app.latest_match_id = role.match_run_id
         now = utcnow()
         app.status, app.rejected_at = (
             ("rejected", now) if decision == "reject" else ("shortlisted", None)

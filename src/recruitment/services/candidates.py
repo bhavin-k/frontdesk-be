@@ -1,4 +1,5 @@
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import phonenumbers
@@ -22,6 +23,7 @@ from recruitment.adapters.db.phase2 import (
     ContactRevision,
     IdentityReview,
     MailAttachment,
+    MailAttachmentUpload,
     Mailbox,
     MailMessage,
 )
@@ -43,7 +45,11 @@ NO_MATCH_SCORE_CUTOFF = 15
 
 
 def contact_values(values: dict[str, Any]) -> dict[str, Any]:
-    result = {key: value for key, value in values.items() if key in {"name", "email", "mobile"}}
+    result = {
+        key: value
+        for key, value in values.items()
+        if key in {"name", "email", "mobile", "linkedin_url"}
+    }
     try:
         for key, value in result.items():
             if value is None or not value.strip():
@@ -54,6 +60,18 @@ def contact_values(values: dict[str, Any]) -> dict[str, Any]:
                 result[key] = validate_email(
                     value, check_deliverability=False
                 ).normalized.casefold()
+            elif key == "linkedin_url":
+                url = urlsplit(value)
+                if (
+                    url.scheme != "https"
+                    or url.username
+                    or url.password
+                    or url.hostname not in {"linkedin.com", "www.linkedin.com"}
+                    or not url.path.startswith("/in/")
+                    or len(url.path) <= 4
+                ):
+                    raise ValueError
+                result[key] = value
             else:
                 phone = phonenumbers.parse(value, "IN")
                 if not phonenumbers.is_valid_number(phone):
@@ -61,7 +79,7 @@ def contact_values(values: dict[str, Any]) -> dict[str, Any]:
                 result[key] = phonenumbers.format_number(phone, phonenumbers.PhoneNumberFormat.E164)
     except (EmailNotValidError, phonenumbers.NumberParseException, ValueError) as exc:
         raise AppError(
-            "INVALID_CONTACT", "Enter a valid candidate email or mobile number.", 422
+            "INVALID_CONTACT", "Enter valid contact details and an HTTPS LinkedIn profile URL.", 422
         ) from exc
     return result
 
@@ -203,13 +221,21 @@ def candidate_read(candidate: Candidate, session: Session | None = None) -> dict
         )
         result.update(
             application_id=app.id if app else None,
-            status=app.status if app else "processing",
+            status=app.status if app else "ready",
             opening_id=opening_id,
             opening_title=opening_title,
             score=score,
             no_matching_opening=no_matching_opening,
             latest_upload_id=resume.upload_id if resume else None,
         )
+        if not app:
+            source = session.scalar(
+                select(CVUpload)
+                .where(CVUpload.resolved_candidate_id == candidate.id)
+                .order_by(CVUpload.source_received_at.desc(), CVUpload.id)
+                .limit(1)
+            )
+            result.update(no_matching_opening=True, latest_upload_id=source.id if source else None)
     return result
 
 
@@ -335,11 +361,11 @@ def candidate_page(session: Session, limit: int, offset: int) -> list[dict[str, 
             {
                 **candidate_read(row),
                 "application_id": application.id if application else None,
-                "status": application.status if application else "processing",
+                "status": application.status if application else "ready",
                 "opening_id": None if hidden else (opening.id if opening else None),
                 "opening_title": None if hidden else title,
                 "score": role.score if role else (run.score if run else None),
-                "no_matching_opening": hidden,
+                "no_matching_opening": hidden or not application,
                 "latest_upload_id": resume.upload_id if resume else None,
             }
         )
@@ -467,10 +493,22 @@ class CandidateService:
                 .order_by(MailMessage.received_at.desc(), MailAttachment.id)
                 .offset(offset)
                 .limit(limit)
-            )
+            ).all()
+            sources: dict[UUID, list[CVUpload]] = {}
+            if rows:
+                for attachment, upload in session.execute(
+                    select(MailAttachmentUpload.attachment_id, CVUpload)
+                    .join(CVUpload, CVUpload.id == MailAttachmentUpload.upload_id)
+                    .where(MailAttachmentUpload.attachment_id.in_([row[0].id for row in rows]))
+                    .order_by(CVUpload.opening_id.nullsfirst(), CVUpload.id)
+                ):
+                    sources.setdefault(attachment, []).append(upload)
             items = []
             for item, message, mailbox in rows:
-                upload = session.get(CVUpload, item.upload_id) if item.upload_id else None
+                linked = sources.get(item.id, [])
+                upload = next(
+                    (u for u in linked if u.id == item.upload_id), linked[0] if linked else None
+                )
                 items.append(
                     {
                         "id": item.id,
@@ -480,10 +518,21 @@ class CandidateService:
                         "received_at": message.received_at,
                         "status": item.status,
                         "failure_code": item.failure_code,
-                        "upload_id": item.upload_id,
+                        "upload_id": upload.id if upload else None,
                         "processing_status": upload.status if upload else None,
                         "review_reason": upload.review_reason if upload else None,
                         "application_id": upload.application_id if upload else None,
+                        "candidate_id": upload.resolved_candidate_id if upload else None,
+                        "uploads": [
+                            {
+                                "upload_id": u.id,
+                                "opening_id": u.opening_id,
+                                "application_id": u.application_id,
+                                "status": u.status,
+                            }
+                            for u in linked
+                            if u.opening_id is not None
+                        ],
                     }
                 )
             return {"items": items, "limit": limit, "offset": offset}

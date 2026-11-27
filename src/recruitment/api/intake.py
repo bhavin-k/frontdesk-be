@@ -48,7 +48,7 @@ def mailboxes(
 def connect(
     tenant_id: UUID, payload: MailboxCreate, actor: Actor, services: Services
 ) -> dict[str, Any]:
-    return services.mailboxes.connect(actor, tenant_id, payload.provider, payload.opening_id)
+    return services.mailboxes.connect(actor, tenant_id, payload.provider)
 
 
 @router.get("/mailboxes/{connection_id}", response_model=MailboxRead)
@@ -63,7 +63,7 @@ def connect_imap(
     tenant_id: UUID, payload: IMAPConnect, actor: Actor, services: Services
 ) -> dict[str, Any]:
     return services.mailboxes.connect_imap(
-        actor, tenant_id, payload.opening_id, payload.email, payload.app_password.get_secret_value()
+        actor, tenant_id, payload.email, payload.app_password.get_secret_value()
     )
 
 

@@ -204,6 +204,7 @@ class Application(Owned, Base):
             "uq_active_application",
             "tenant_id",
             "candidate_id",
+            "opening_id",
             unique=True,
             postgresql_where=text("rejected_at IS NULL"),
         ),
@@ -237,7 +238,7 @@ class CVUpload(Owned, Base):
     __tablename__ = "cv_uploads"
     __table_args__ = (
         UniqueConstraint("tenant_id", "id"),
-        UniqueConstraint("file_id"),
+        UniqueConstraint("file_id", "opening_id"),
         Index("ix_upload_review", "tenant_id", "status", "created_at"),
         ForeignKeyConstraint(
             ["tenant_id", "resolved_candidate_id"],
@@ -259,7 +260,7 @@ class CVUpload(Owned, Base):
         ),
     )
     file_id: Mapped[UUID]
-    opening_id: Mapped[UUID]
+    opening_id: Mapped[UUID | None]
     matching_openings: Mapped[list[dict[str, Any]]] = mapped_column(
         JSON, default=list, server_default="[]"
     )

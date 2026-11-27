@@ -19,6 +19,7 @@ class WorkHistory(StrictAIModel):
 
 
 class CandidateProfile(StrictAIModel):
+    location: str | None = Field(default=None, max_length=200)
     name: str = Field(max_length=200)
     email: str = Field(max_length=320)
     phone: str = Field(max_length=40)

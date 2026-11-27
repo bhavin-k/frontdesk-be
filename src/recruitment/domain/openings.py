@@ -11,6 +11,7 @@ OpeningStatus = Literal["active", "paused", "closed"]
 
 
 class JobDetails(StrictModel):
+    featured: bool = False
     department: str | None = Field(default=None, max_length=200)
     location: str | None = Field(default=None, max_length=200)
     total_experience_years: float | None = Field(default=None, ge=0, le=80)

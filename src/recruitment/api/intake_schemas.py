@@ -11,7 +11,6 @@ ConnectionMethod = Literal["imap", "gmail_oauth", "microsoft_oauth"]
 
 
 class IMAPConnect(Schema):
-    opening_id: UUID
     email: str = Field(min_length=3, max_length=320, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     app_password: SecretStr = Field(min_length=16, max_length=128)
 
@@ -23,12 +22,10 @@ class IMAPCredentials(Schema):
 
 class MailboxCreate(Schema):
     provider: Provider
-    opening_id: UUID
 
 
 class MailboxPatch(Schema):
     expected_generation: int = Field(ge=1)
-    opening_id: UUID | None = None
     folder_id: str | None = Field(default=None, min_length=1, max_length=512)
     activate: bool = False
     reauthorize: bool = False
@@ -50,7 +47,8 @@ class MailboxRead(Schema):
         "disconnected",
         "error",
     ]
-    opening_id: UUID
+    opening_id: None = None
+    scope: Literal["company"] = "company"
     folder_id: str
     generation: int
     intake_started_at: datetime | None
@@ -82,6 +80,7 @@ class ContactPatch(Schema):
     name: str | None = Field(default=None, max_length=200)
     email: str | None = Field(default=None, max_length=320)
     mobile: str | None = Field(default=None, max_length=40)
+    linkedin_url: str | None = Field(default=None, max_length=500)
 
 
 class CandidateRead(Schema):
@@ -168,6 +167,8 @@ class IntakeRead(Schema):
     processing_status: str | None
     review_reason: str | None
     application_id: UUID | None
+    candidate_id: UUID | None = None
+    uploads: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class IntakeList(Schema):

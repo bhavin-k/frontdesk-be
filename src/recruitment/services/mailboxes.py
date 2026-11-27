@@ -6,10 +6,9 @@ from datetime import timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
-from recruitment.adapters.db.models import Opening
 from recruitment.adapters.db.phase2 import Mailbox, MailboxCredential, OAuthAttempt
 from recruitment.adapters.mail_runtime import MailboxRuntime
 from recruitment.core.errors import AppError
@@ -61,6 +60,18 @@ def save_credentials(
     row.key_id, row.nonce, row.ciphertext = sealed.key_id, sealed.nonce, sealed.ciphertext
 
 
+def finish_disconnect(session: Session, row: Mailbox) -> None:
+    """Remove stored access and release the address so a replacement inbox can connect."""
+    session.execute(delete(MailboxCredential).where(MailboxCredential.connection_id == row.id))
+    session.execute(delete(OAuthAttempt).where(OAuthAttempt.connection_id == row.id))
+    row.status, row.sync_status = "disconnected", "idle"
+    row.cursor = {}
+    row.email = row.owner_hash = row.address_hash = row.notification_lookup = (
+        row.notification_secret_hash
+    ) = row.subscription_id = None
+    row.lease_token = row.lease_expires_at = row.subscription_expires_at = None
+
+
 def mailbox_read(row: Mailbox, runtime: MailboxRuntime) -> dict[str, Any]:
     reference = row.last_success_at or row.intake_started_at
     return {
@@ -72,6 +83,7 @@ def mailbox_read(row: Mailbox, runtime: MailboxRuntime) -> dict[str, Any]:
         "email": row.email,
         "status": row.status,
         "opening_id": row.opening_id,
+        "scope": "company",
         "folder_id": row.folder_id,
         "generation": row.generation,
         "intake_started_at": row.intake_started_at,
@@ -94,6 +106,17 @@ def mailbox_read(row: Mailbox, runtime: MailboxRuntime) -> dict[str, Any]:
 class MailboxService:
     def __init__(self, tenants: TenancyService, runtime: MailboxRuntime) -> None:
         self.tenants, self.runtime = tenants, runtime
+
+    @staticmethod
+    def ensure_available(session: Session, tenant: UUID) -> None:
+        advisory_lock(session, f"company-mailbox:{tenant}")
+        if session.scalar(select(Mailbox.id).where(Mailbox.status != "disconnected").limit(1)):
+            raise AppError(
+                "COMPANY_MAILBOX_EXISTS",
+                "This company already has an email connection. "
+                "Reconnect it or finish disconnecting it before replacing it.",
+                409,
+            )
 
     def capabilities(self, actor: Principal, tenant: UUID) -> dict[str, Any]:
         with self.tenants.scope(actor, tenant):
@@ -149,20 +172,16 @@ class MailboxService:
         )
         return {**mailbox_read(row, self.runtime), "authorization_url": start.url}
 
-    def connect(
-        self, actor: Principal, tenant: UUID, provider: str, opening: UUID
-    ) -> dict[str, Any]:
+    def connect(self, actor: Principal, tenant: UUID, provider: str) -> dict[str, Any]:
         with self.tenants.scope(actor, tenant) as session:
-            role = session.get(Opening, opening)
-            if not role or role.status != "active":
-                raise missing()
+            self.ensure_available(session, tenant)
             row = Mailbox(
                 id=uuid4(),
                 tenant_id=tenant,
                 provider=provider,
                 connection_method=f"{provider}_oauth",
                 recruiter_id=actor.user_id,
-                opening_id=opening,
+                opening_id=None,
                 folder_id="INBOX" if provider == "gmail" else "inbox",
             )
             session.add(row)
@@ -170,12 +189,10 @@ class MailboxService:
             return self._authorize(session, actor, row)
 
     def connect_imap(
-        self, actor: Principal, tenant: UUID, opening: UUID, email: str, password: str
+        self, actor: Principal, tenant: UUID, email: str, password: str
     ) -> dict[str, Any]:
         with self.tenants.scope(actor, tenant) as session:
-            role = session.get(Opening, opening)
-            if not role or role.status != "active":
-                raise missing()
+            self.ensure_available(session, tenant)
         self.runtime.ensure_enabled("imap")
         if not self.runtime.method_configured("imap"):
             raise AppError(
@@ -185,16 +202,14 @@ class MailboxService:
             )
         grant = self.runtime.imap.login(email, password)
         with self.tenants.scope(actor, tenant) as session:
-            role = session.get(Opening, opening)
-            if not role or role.status != "active":
-                raise missing()
+            self.ensure_available(session, tenant)
             row = Mailbox(
                 id=uuid4(),
                 tenant_id=tenant,
                 provider="gmail",
                 connection_method="imap",
                 recruiter_id=actor.user_id,
-                opening_id=opening,
+                opening_id=None,
                 folder_id="INBOX",
                 status="needs_configuration",
                 email=grant.email,
@@ -377,13 +392,9 @@ class MailboxService:
             if values.get("reauthorize"):
                 row.status = "reauthorization_required"
                 return self._authorize(session, actor, row)
-            opening = session.get(Opening, values.get("opening_id") or row.opening_id)
-            if not opening or opening.status != "active":
-                raise missing()
             changed_folder = values.get("folder_id", row.folder_id) != row.folder_id
-            changed_opening = opening.id != row.opening_id
-            row.folder_id, row.opening_id = values.get("folder_id", row.folder_id), opening.id
-            if changed_folder or changed_opening:
+            row.folder_id = values.get("folder_id", row.folder_id)
+            if changed_folder:
                 credentials = read_credentials(session, self.runtime, row)
                 if row.subscription_id:
                     credentials.setdefault("retired_subscriptions", []).append(row.subscription_id)
@@ -429,5 +440,9 @@ class MailboxService:
                 row.generation += 1
                 row.lease_token = row.lease_expires_at = None
                 row.next_sync_at = row.next_maintenance_at = None
-                emit(session, tenant, "mailbox.disconnect", row.id)
+                if row.connection_method != "imap":
+                    emit(session, tenant, "mailbox.disconnect", row.id)
+            if row.status == "disconnecting" and row.connection_method == "imap":
+                # IMAP has no provider subscription to cancel, so finish without the worker.
+                finish_disconnect(session, row)
             return mailbox_read(row, self.runtime)

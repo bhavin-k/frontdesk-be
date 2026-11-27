@@ -158,6 +158,7 @@ class OpeningService:
             "questions": row.questions,
             "revision": row.revision,
             "source_revision": row.source_revision,
+            "created_at": row.created_at,
             "documents": [OpeningService.document_read(item) for item in documents],
         }
 

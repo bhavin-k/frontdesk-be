@@ -2,6 +2,8 @@
 
 FastAPI and a background worker run CV intake, job matching, and recruiter review. PostgreSQL stores business data, applications, and jobs.
 
+The [internal company workspace guide](docs/company-workspace.md) covers the new hiring modules, one company inbox for every job, SMTP setup, role bootstrap and migrations through `0029`. It also identifies integrations that are not implemented yet. The project database upgrade is deferred; use the explicit project upgrade helper in that guide when ready.
+
 ## What works today
 
 - Business accounts, recruiter access, and job openings with versioned requirements.

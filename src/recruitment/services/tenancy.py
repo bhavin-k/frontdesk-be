@@ -1,6 +1,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import select, text
@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from recruitment.adapters.db.models import Member, RetentionSetting, Tenant
 from recruitment.adapters.db.session import Database
 from recruitment.core.errors import AppError
+from recruitment.domain.workspace import Role
 from recruitment.services.auth import Principal
 from recruitment.services.common import emit, missing
 
@@ -16,6 +17,24 @@ from recruitment.services.common import emit, missing
 class TenancyService:
     def __init__(self, db: Database) -> None:
         self.db = db
+
+    def role(self, principal: Principal, tenant_id: UUID) -> Role:
+        with self.scope(principal, tenant_id) as session:
+            role = session.scalar(select(Member.role).where(Member.user_id == principal.user_id))
+            if role not in {"admin", "manager", "recruiter", "viewer"}:
+                raise missing()
+            return cast(Role, role)
+
+    def set_role(
+        self, principal: Principal, tenant_id: UUID, user_id: UUID, role: Role
+    ) -> dict[str, Any]:
+        with self.scope(principal, tenant_id) as session:
+            if not session.scalar(
+                text("SELECT set_company_role(:tenant,:member,:role)"),
+                {"tenant": tenant_id, "member": user_id, "role": role},
+            ):
+                raise AppError("LAST_ADMIN", "Keep at least one administrator in the company.", 409)
+            return {"user_id": user_id, "role": role}
 
     @contextmanager
     def scope(self, principal: Principal, tenant_id: UUID) -> Iterator[Session]:
@@ -40,7 +59,7 @@ class TenancyService:
     def create(self, principal: Principal, name: str) -> dict[str, Any]:
         with self.db.transaction(self.db.api, user_id=principal.user_id) as session:
             tenant_id = session.scalar(text("SELECT bootstrap_tenant(:name)"), {"name": name})
-            return {"id": tenant_id, "name": name, "timezone": "Asia/Kolkata", "role": "recruiter"}
+            return {"id": tenant_id, "name": name, "timezone": "Asia/Kolkata", "role": "admin"}
 
     def read(self, principal: Principal, tenant_id: UUID) -> dict[str, Any]:
         with self.scope(principal, tenant_id) as session:
@@ -50,14 +69,18 @@ class TenancyService:
                 "id": record.id,
                 "name": record.name,
                 "timezone": record.timezone,
-                "role": "recruiter",
+                "role": session.scalar(
+                    select(Member.role).where(Member.user_id == principal.user_id)
+                ),
             }
 
     def members(self, principal: Principal, tenant_id: UUID) -> list[dict[str, Any]]:
         with self.scope(principal, tenant_id) as session:
             return [
-                {"user_id": item.user_id, "role": item.role}
-                for item in session.scalars(select(Member).limit(1000))
+                dict(row)
+                for row in session.execute(
+                    text("SELECT * FROM company_member_directory()")
+                ).mappings()
             ]
 
     def add_member(self, principal: Principal, tenant_id: UUID, user_id: UUID) -> dict[str, Any]:

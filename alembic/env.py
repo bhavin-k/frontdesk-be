@@ -4,11 +4,18 @@ from sqlalchemy import Connection, create_engine, pool
 
 from alembic import context
 from recruitment.adapters.db import (
+    automation,  # noqa: F401 - register automation metadata
     better_auth,  # noqa: F401 - register auth table metadata
+    careers,  # noqa: F401 - register public application metadata
+    communications,  # noqa: F401 - register mail and usage metadata
+    interviews,  # noqa: F401 - register interview metadata
     matching,  # noqa: F401 - register evaluation metadata
+    offers,  # noqa: F401 - register offers metadata
     openings,  # noqa: F401 - register opening table metadata
     phase2,  # noqa: F401 - register intake table metadata
+    ranking,  # noqa: F401 - register ranking metadata
     screening,  # noqa: F401 - register screening table metadata
+    workspace,  # noqa: F401 - register company hiring metadata
 )
 from recruitment.adapters.db.models import Base
 

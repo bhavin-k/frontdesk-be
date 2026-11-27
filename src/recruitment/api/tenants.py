@@ -12,8 +12,16 @@ from recruitment.api.schemas import (
     TenantCreate,
     TenantRead,
 )
+from recruitment.domain.workspace import MemberRoleUpdate
 
 router = APIRouter(prefix="/api/v1/tenants", tags=["Businesses"])
+
+
+@router.patch("/{tenant_id}/members/{user_id}", response_model=MemberRead)
+def member_role(
+    tenant_id: UUID, user_id: UUID, payload: MemberRoleUpdate, actor: Actor, services: Services
+) -> dict[str, Any]:
+    return services.tenants.set_role(actor, tenant_id, user_id, payload.role)
 
 
 @router.post("", response_model=TenantRead, status_code=201)
