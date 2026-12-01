@@ -139,3 +139,91 @@ def saved_decision(session: Session, app: Application) -> dict[str, Any] | None:
             "recruiter_id": record.recruiter_id,
         }
     return None
+
+
+def review_summaries(session: Session, apps: list[Application]) -> dict[Any, dict[str, Any]]:
+    """Card fields for many applications at once: the same choices read_results makes
+    (recommended role, else the first role by opening; legacy match runs as a fallback),
+    in four queries instead of several per application."""
+    if not apps:
+        return {}
+    evaluation_ids = [app.latest_evaluation_id for app in apps if app.latest_evaluation_id]
+    evaluations = (
+        {
+            row.id: row
+            for row in session.scalars(
+                select(MatchingEvaluation).where(MatchingEvaluation.id.in_(evaluation_ids))
+            )
+        }
+        if evaluation_ids
+        else {}
+    )
+    roles_by_evaluation: dict[Any, list[RoleAssessment]] = {}
+    if evaluations:
+        for assessment in session.scalars(
+            select(RoleAssessment)
+            .where(RoleAssessment.evaluation_id.in_(list(evaluations)))
+            .order_by(RoleAssessment.evaluation_id, RoleAssessment.opening_id)
+        ):
+            roles_by_evaluation.setdefault(assessment.evaluation_id, []).append(assessment)
+    opening_ids = {role.opening_id for roles in roles_by_evaluation.values() for role in roles}
+    titles = (
+        {
+            row.id: row.title
+            for row in session.execute(
+                select(Opening.id, Opening.title).where(Opening.id.in_(opening_ids))
+            )
+        }
+        if opening_ids
+        else {}
+    )
+    run_ids = [app.latest_match_id for app in apps if app.latest_match_id]
+    runs = (
+        {row.id: row for row in session.scalars(select(MatchRun).where(MatchRun.id.in_(run_ids)))}
+        if run_ids
+        else {}
+    )
+
+    result: dict[Any, dict[str, Any]] = {}
+    for app in apps:
+        evaluation = evaluations.get(app.latest_evaluation_id) if app.latest_evaluation_id else None
+        if evaluation and evaluation.resume_id == app.current_resume_id:
+            roles = roles_by_evaluation.get(evaluation.id, [])
+            role: RoleAssessment | None = next(
+                (item for item in roles if item.id == evaluation.recommended_assessment_id),
+                roles[0] if roles else None,
+            )
+            if role is None:
+                result[app.id] = {
+                    "opening_title": None,
+                    "score": None,
+                    "recommendation": None,
+                    "reason": evaluation.reason,
+                }
+                continue
+            source = next(
+                (
+                    item
+                    for item in evaluation.role_snapshot
+                    if item["opening_id"] == str(role.opening_id)
+                ),
+                {},
+            )
+            result[app.id] = {
+                "opening_title": source.get("jd", {}).get("title")
+                or source.get("title")
+                or titles.get(role.opening_id, ""),
+                "score": role.score,
+                "recommendation": role.recommendation,
+                "reason": role.reason or evaluation.reason,
+            }
+            continue
+        run = runs.get(app.latest_match_id) if app.latest_match_id else None
+        if run and run.resume_id == app.current_resume_id:
+            result[app.id] = {
+                "opening_title": None,
+                "score": run.score,
+                "recommendation": None,
+                "reason": run.reason,
+            }
+    return result

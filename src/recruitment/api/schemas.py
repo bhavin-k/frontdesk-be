@@ -87,6 +87,22 @@ class UploadRead(Schema):
     application_id: UUID | None
     review_reason: str | None
     retention_expires_at: datetime
+    # Filled by the upload list only.
+    application_status: str | None = None
+    candidate_name: str | None = None
+
+
+class OpeningDirectoryItem(Schema):
+    id: UUID
+    title: str
+    status: OpeningStatus
+    details: JobDetails
+    revision: int
+    created_at: datetime
+
+
+class OpeningDirectory(Schema):
+    items: list[OpeningDirectoryItem]
 
 
 class OpeningList(Schema):
@@ -190,6 +206,13 @@ class ReviewRead(Schema):
     retention_expires_at: datetime | None = None
 
 
+class ReviewCardSummary(Schema):
+    opening_title: str | None
+    score: float | None
+    recommendation: str | None
+    reason: str | None
+
+
 class ReviewApplication(Schema):
     id: UUID
     candidate_id: UUID
@@ -197,6 +220,14 @@ class ReviewApplication(Schema):
     upload_id: UUID | None
     status: str
     latest_match_id: UUID | None
+    summary: ReviewCardSummary | None = None
+
+
+class ReviewSummary(Schema):
+    applications: int
+    uploads: int
+    identities: int
+    total: int
 
 
 class ReviewQueue(Schema):

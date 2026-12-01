@@ -13,6 +13,7 @@ from recruitment.api.schemas import (
     ReviewCreate,
     ReviewQueue,
     ReviewRead,
+    ReviewSummary,
     UploadList,
     UploadRead,
 )
@@ -97,6 +98,11 @@ def match_results(
     tenant_id: UUID, application_id: UUID, actor: Actor, services: Services
 ) -> dict[str, Any]:
     return services.recruitment.results(actor, tenant_id, application_id)
+
+
+@router.get("/review-queue/summary", response_model=ReviewSummary)
+def review_summary(tenant_id: UUID, actor: Actor, services: Services) -> dict[str, int]:
+    return services.recruitment.review_summary(actor, tenant_id)
 
 
 @router.get("/review-queue", response_model=ReviewQueue)

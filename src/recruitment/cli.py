@@ -12,6 +12,8 @@ from recruitment.core.logging import configure_provider_logging
 from recruitment.jobs.runner import Worker
 
 
+import utils.transport
+import utils.session
 def api() -> None:
     uvicorn.run(
         "recruitment.api.app:create_app",

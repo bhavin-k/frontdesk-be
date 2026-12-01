@@ -204,6 +204,37 @@ class OpeningService:
                 "offset": offset,
             }
 
+    DIRECTORY_LIMIT = 1000
+
+    def directory(self, actor: Principal, tenant: UUID) -> dict[str, Any]:
+        """Every opening's list fields in one query, without JD text or documents."""
+        with self.tenants.scope(actor, tenant) as session:
+            rows = session.execute(
+                select(
+                    Opening.id,
+                    Opening.title,
+                    Opening.status,
+                    Opening.details,
+                    Opening.revision,
+                    Opening.created_at,
+                )
+                .order_by(Opening.created_at.desc(), Opening.id)
+                .limit(self.DIRECTORY_LIMIT)
+            ).all()
+            return {
+                "items": [
+                    {
+                        "id": row.id,
+                        "title": row.title,
+                        "status": row.status,
+                        "details": row.details,
+                        "revision": row.revision,
+                        "created_at": row.created_at,
+                    }
+                    for row in rows
+                ]
+            }
+
     def check_files(self, actor: Principal, tenant: UUID, files: list[JobFile]) -> None:
         with self.tenants.scope(actor, tenant):
             pass

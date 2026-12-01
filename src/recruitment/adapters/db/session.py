@@ -3,29 +3,58 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from uuid import UUID
 
+from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.orm import Session
 
 from recruitment.core.config import Settings
+from recruitment.core.request_metrics import instrument
 
 
 class Database:
     def __init__(self, settings: Settings) -> None:
-        self.api = self._engine(settings.database_url.get_secret_value(), "recruitment_api")
-        self.auth = self._engine(settings.auth_database_url.get_secret_value(), "recruitment_auth")
-        self.worker = self._engine(
-            settings.worker_database_url.get_secret_value(), "recruitment_worker"
-        )
-        self.dispatcher = self._engine(
-            settings.dispatcher_database_url.get_secret_value(), "recruitment_dispatcher"
-        )
+        def build(url: SecretStr, role: str, pre_ping: bool) -> Engine:
+            return self._engine(
+                url.get_secret_value(),
+                role,
+                pre_ping=pre_ping,
+                recycle=settings.db_pool_recycle_seconds,
+                size=settings.db_pool_size,
+                overflow=settings.db_max_overflow,
+            )
+
+        request_ping = settings.db_request_pool_pre_ping
+        self.api = build(settings.database_url, "recruitment_api", request_ping)
+        self.auth = build(settings.auth_database_url, "recruitment_auth", request_ping)
+        # Background processes can sit idle for long periods, so they keep the ping.
+        self.worker = build(settings.worker_database_url, "recruitment_worker", True)
+        self.dispatcher = build(settings.dispatcher_database_url, "recruitment_dispatcher", True)
+        for engine in (self.api, self.auth):
+            instrument(engine)
 
     @staticmethod
-    def _engine(url: str, role: str) -> Engine:
+    def _engine(
+        url: str, role: str, *, pre_ping: bool, recycle: int, size: int, overflow: int
+    ) -> Engine:
         from sqlalchemy import event
 
+        # A pre-ping costs one extra round trip on every checkout. Request engines rely on
+        # pool_recycle plus TCP keepalives instead, so stale connections are replaced before
+        # the server or a proxy drops them.
         engine = create_engine(
-            url, pool_pre_ping=True, hide_parameters=True, connect_args={"connect_timeout": 10}
+            url,
+            pool_pre_ping=pre_ping,
+            pool_recycle=recycle,
+            pool_size=size,
+            max_overflow=overflow,
+            hide_parameters=True,
+            connect_args={
+                "connect_timeout": 10,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
+            },
         )
 
         @event.listens_for(engine, "connect")

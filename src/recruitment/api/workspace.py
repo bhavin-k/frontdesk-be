@@ -5,7 +5,9 @@ from fastapi import APIRouter, Query, Response
 from pydantic import Field
 
 from recruitment.api.dependencies import Actor, Services
+from recruitment.api.intake_schemas import CandidateRead
 from recruitment.api.recruitment import RequestKey
+from recruitment.api.schemas import MatchResponse, Schema
 from recruitment.domain.contracts import StrictModel
 from recruitment.domain.workspace import (
     ApplicationCreate,
@@ -20,6 +22,7 @@ from recruitment.domain.workspace import (
 from recruitment.services.candidate_detail import CandidateDetailService
 from recruitment.services.job_candidates import JobCandidateService
 from recruitment.services.openings import OpeningService
+from recruitment.services.ranking import RankingService
 from recruitment.services.workspace import WorkspaceService, audit
 
 router = APIRouter(prefix="/api/v1/tenants/{tenant_id}", tags=["Company hiring"])
@@ -96,6 +99,56 @@ def detail_context(
     return CandidateDetailService(services.tenants).read(
         actor, tenant_id, candidate_id, application_id
     )
+
+
+class CandidateWorkspaceRead(Schema):
+    person: CandidateRead
+    applications: dict[str, Any]
+    application_id: UUID | None
+    context: dict[str, Any]
+    rankings: dict[str, Any] | None
+    match: MatchResponse | None
+    activity: dict[str, Any]
+
+
+@router.get("/candidates/{candidate_id}/workspace", response_model=CandidateWorkspaceRead)
+def candidate_workspace(
+    tenant_id: UUID,
+    candidate_id: UUID,
+    actor: Actor,
+    services: Services,
+    application_id: UUID | None = None,
+) -> dict[str, Any]:
+    """Everything the candidate detail page shows first, in one request.
+
+    The browser used to load these one after another (person, then applications, then the
+    rest for the selected application). Each part is the same read as its own endpoint,
+    so the page can seed its per-part caches from this response.
+    """
+    workspace = WorkspaceService(services.tenants)
+    person = services.candidates.get(actor, tenant_id, candidate_id)
+    apps = workspace.applications(actor, tenant_id, candidate_id, 100, 0)
+    items = apps.get("items", [])
+    chosen = next(
+        (str(item["id"]) for item in items if str(item["id"]) == str(application_id)),
+        None,
+    ) or (str(items[0]["id"]) if items else None)
+    selected = UUID(chosen) if chosen else None
+    return {
+        "person": person,
+        "applications": apps,
+        "application_id": selected,
+        "context": CandidateDetailService(services.tenants).read(
+            actor, tenant_id, candidate_id, selected
+        ),
+        "rankings": RankingService(services.tenants, services.recruitment.settings).runs(
+            actor, tenant_id, selected, 1, 0
+        )
+        if selected
+        else None,
+        "match": services.recruitment.results(actor, tenant_id, selected) if selected else None,
+        "activity": workspace.activity(actor, tenant_id, candidate_id),
+    }
 
 
 @router.get("/pipeline")

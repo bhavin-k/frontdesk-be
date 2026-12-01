@@ -39,6 +39,12 @@ class Settings(BaseSettings):
     auth_database_url: SecretStr
     worker_database_url: SecretStr
     dispatcher_database_url: SecretStr
+    # Request engines (API, auth) skip the per-checkout ping; see adapters/db/session.py.
+    db_request_pool_pre_ping: bool = False
+    # Below Neon's default 5-minute autosuspend, so no pooled connection outlives a suspend.
+    db_pool_recycle_seconds: int = Field(default=240, ge=30, le=3600)
+    db_pool_size: int = Field(default=10, ge=1, le=100)
+    db_max_overflow: int = Field(default=10, ge=0, le=100)
     provider_mode: Literal["real", "fake"] = "real"
     usage_rates_inr: dict[str, ModelRate] = Field(default_factory=dict, max_length=100)
     usage_monthly_budget_inr: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
