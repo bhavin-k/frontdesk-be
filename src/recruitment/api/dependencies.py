@@ -8,6 +8,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from recruitment.adapters.db.session import Database
 from recruitment.core.errors import AppError
 from recruitment.domain.access import allowed
+from recruitment.domain.workspace import Role
 from recruitment.services.auth import AuthService, Principal
 from recruitment.services.candidates import CandidateService
 from recruitment.services.mail_notifications import MailNotifications
@@ -53,12 +54,16 @@ SessionToken = Annotated[str, Depends(session_token)]
 
 
 def principal(services: Services, token: SessionToken, request: Request) -> Principal:
-    actor = services.auth.authenticate(token)
     tenant = request.path_params.get("tenant_id")
-    if tenant:
-        role = services.tenants.role(actor, UUID(str(tenant)))
+    try:
+        tenant_id = UUID(str(tenant)) if tenant else None
+    except ValueError:
+        raise AppError("RESOURCE_NOT_FOUND", "The requested record was not found.", 404) from None
+    # One auth transaction covers the token check and the membership role lookup.
+    actor, role = services.auth.authorize(token, tenant_id)
+    if tenant_id is not None:
         resource = request.url.path.split(f"/tenants/{tenant}/", 1)[-1]
-        if not allowed(role, request.method, resource):
+        if not allowed(cast(Role, role), request.method, resource):
             raise AppError("FORBIDDEN", "Your company role does not allow this action.", 403)
     return actor
 

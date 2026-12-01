@@ -11,7 +11,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from recruitment.adapters.documents import MAX_BYTES
 from recruitment.api.dependencies import Actor, Services
-from recruitment.api.schemas import OpeningList, OpeningRead, Schema
+from recruitment.api.schemas import OpeningDirectory, OpeningList, OpeningRead, Schema
 from recruitment.core.errors import AppError
 from recruitment.domain.openings import OpeningAction, OpeningCreate, OpeningStatus, OpeningUpdate
 from recruitment.services.openings import JobFile
@@ -22,6 +22,11 @@ OptionalKey = Annotated[str | None, Header(alias="Idempotency-Key", min_length=8
 
 class RevisionRequest(Schema):
     expected_revision: int = Field(ge=1)
+
+
+@router.get("/openings/directory", response_model=OpeningDirectory)
+def opening_directory(tenant_id: UUID, actor: Actor, services: Services) -> dict[str, Any]:
+    return services.openings.directory(actor, tenant_id)
 
 
 @router.get("/openings", response_model=OpeningList)

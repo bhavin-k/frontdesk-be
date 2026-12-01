@@ -126,9 +126,14 @@ def intake(
 
 @router.get("/candidates", response_model=CandidateList)
 def candidates(
-    tenant_id: UUID, actor: Actor, services: Services, limit: Limit = 20, offset: Offset = 0
+    tenant_id: UUID,
+    actor: Actor,
+    services: Services,
+    limit: Limit = 20,
+    offset: Offset = 0,
+    opening_id: UUID | None = None,
 ) -> dict[str, Any]:
-    return services.candidates.list(actor, tenant_id, limit, offset)
+    return services.candidates.list(actor, tenant_id, limit, offset, opening_id)
 
 
 @router.get("/candidates/{candidate_id}", response_model=CandidateRead)

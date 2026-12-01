@@ -42,6 +42,7 @@ from recruitment.api.schemas import ErrorResponse
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
 from recruitment.core.logging import configure_provider_logging
+from recruitment.core.request_metrics import QUERY_WARNING_THRESHOLD, RequestMetrics, current
 from recruitment.services.auth import AuthService
 from recruitment.services.candidates import CandidateService
 from recruitment.services.mail_notifications import MailNotifications
@@ -151,7 +152,33 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
     @app.middleware("http")
     async def request_headers(request: Request, call_next: Any) -> Any:
         request.state.request_id = str(uuid4())
-        response = await call_next(request)
+        metrics = RequestMetrics()
+        marker = current.set(metrics)
+        started = perf_counter()
+        try:
+            response = await call_next(request)
+        finally:
+            current.reset(marker)
+        total = perf_counter() - started
+        if metrics.queries > QUERY_WARNING_THRESHOLD:
+            logging.getLogger("recruitment.performance").warning(
+                "%s %s ran %d queries in %d transactions (%.1f ms DB, %.1f ms total)",
+                request.method,
+                request.scope.get("route").path  # type: ignore[union-attr]
+                if request.scope.get("route")
+                else request.url.path,
+                metrics.queries,
+                metrics.transactions,
+                metrics.db_seconds * 1000,
+                total * 1000,
+            )
+        if app.state.performance_diagnostics:
+            timing = (
+                f'db;dur={metrics.db_seconds * 1000:.1f};desc="{metrics.queries} queries, '
+                f'{metrics.transactions} transactions", app;dur={total * 1000:.1f}'
+            )
+            existing = response.headers.get("Server-Timing")
+            response.headers["Server-Timing"] = f"{existing}, {timing}" if existing else timing
         response.headers["X-Request-ID"] = request.state.request_id
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -178,10 +205,22 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
 
     @app.exception_handler(SQLAlchemyError)
     async def database_error(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+        # The client gets a generic message; the cause goes to the server log only.
+        # Engines use hide_parameters=True, so bound values are not printed.
+        logging.getLogger("recruitment.database").error(
+            "%s %s failed with %s: %s",
+            request.method,
+            request.url.path,
+            type(exc).__name__,
+            str(exc).splitlines()[0] if str(exc) else "",
+        )
         return error_response(request, 503, "DATABASE_UNAVAILABLE", "The service is unavailable.")
 
     @app.exception_handler(ProviderError)
     async def provider_error(request: Request, exc: ProviderError) -> JSONResponse:
+        logging.getLogger("recruitment.provider").warning(
+            "%s %s failed with provider error %s", request.method, request.url.path, exc.code
+        )
         return error_response(request, 503, exc.code, "The provider is unavailable.")
 
     @app.exception_handler(HTTPException)

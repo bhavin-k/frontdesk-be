@@ -3,7 +3,7 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from recruitment.adapters.db.models import (
@@ -31,11 +31,26 @@ from recruitment.services.common import (
     missing,
     remember_request,
 )
-from recruitment.services.evaluation_reads import read_assessment, read_results, saved_decision
+from recruitment.services.evaluation_reads import (
+    read_assessment,
+    read_results,
+    review_summaries,
+    saved_decision,
+)
 from recruitment.services.intake import store_cv
 from recruitment.services.openings import OpeningService
 from recruitment.services.screening_records import start_screening
 from recruitment.services.tenancy import TenancyService
+
+
+def upload_read(record: CVUpload) -> dict[str, Any]:
+    return {
+        "upload_id": record.id,
+        "status": record.status,
+        "application_id": record.application_id,
+        "review_reason": record.review_reason,
+        "retention_expires_at": record.retention_expires_at,
+    }
 
 
 class RecruitmentService:
@@ -63,15 +78,32 @@ class RecruitmentService:
         opening_id: UUID | None = None,
     ) -> dict[str, Any]:
         with self.tenants.scope(principal, tenant_id) as session:
-            query = select(CVUpload.id)
+            # One query: the upload plus its application's status and candidate name, so the
+            # list rows do not need a separate application request each.
+            query = (
+                select(
+                    CVUpload,
+                    Application.status.label("application_status"),
+                    Candidate.profile["name"].as_string().label("candidate_name"),
+                )
+                .outerjoin(Application, Application.id == CVUpload.application_id)
+                .outerjoin(Candidate, Candidate.id == Application.candidate_id)
+            )
             if opening_id:
                 self._opening(session, opening_id)
                 query = query.where(CVUpload.opening_id == opening_id)
-            ids = session.scalars(
+            rows = session.execute(
                 query.order_by(CVUpload.created_at.desc(), CVUpload.id).offset(offset).limit(limit)
             ).all()
             return {
-                "items": [self._upload(session, item) for item in ids],
+                "items": [
+                    {
+                        **upload_read(row.CVUpload),
+                        "application_status": row.application_status,
+                        "candidate_name": row.candidate_name,
+                    }
+                    for row in rows
+                ],
                 "limit": limit,
                 "offset": offset,
             }
@@ -123,13 +155,7 @@ class RecruitmentService:
         record = session.get(CVUpload, upload_id)
         if not record:
             raise missing()
-        return {
-            "upload_id": record.id,
-            "status": record.status,
-            "application_id": record.application_id,
-            "review_reason": record.review_reason,
-            "retention_expires_at": record.retention_expires_at,
-        }
+        return upload_read(record)
 
     def upload_status(
         self, principal: Principal, tenant_id: UUID, upload_id: UUID
@@ -177,6 +203,7 @@ class RecruitmentService:
     def review_queue(
         self, principal: Principal, tenant_id: UUID, limit: int, offset: int
     ) -> dict[str, Any]:
+        """One page of the review queue in a fixed number of queries (no per-row lookups)."""
         with self.tenants.scope(principal, tenant_id) as session:
             uploads = session.scalars(
                 select(CVUpload)
@@ -185,15 +212,22 @@ class RecruitmentService:
                 .offset(offset)
                 .limit(limit)
             ).all()
-            apps = session.scalars(
-                select(Application)
+            rows = session.execute(
+                select(
+                    Application,
+                    Candidate.profile["name"].as_string().label("name"),
+                    Resume.upload_id,
+                )
+                .join(Candidate, Candidate.id == Application.candidate_id)
+                .outerjoin(Resume, Resume.id == Application.current_resume_id)
                 .where(Application.status == "needs_review")
                 .order_by(Application.created_at, Application.id)
                 .offset(offset)
                 .limit(limit)
             ).all()
+            summaries = review_summaries(session, [row.Application for row in rows])
             return {
-                "uploads": [self._upload(session, item.id) for item in uploads],
+                "uploads": [upload_read(item) for item in uploads],
                 "identity_review_ids": list(
                     session.scalars(
                         select(IdentityReview.id)
@@ -205,25 +239,48 @@ class RecruitmentService:
                 ),
                 "applications": [
                     {
-                        "id": item.id,
-                        "status": item.status,
-                        "latest_match_id": item.latest_match_id,
-                        "candidate_id": item.candidate_id,
-                        "name": (
-                            session.scalar(
-                                select(Candidate.profile).where(Candidate.id == item.candidate_id)
-                            )
-                            or {}
-                        ).get("name"),
-                        "upload_id": session.scalar(
-                            select(Resume.upload_id).where(Resume.id == item.current_resume_id)
-                        ),
+                        "id": row.Application.id,
+                        "status": row.Application.status,
+                        "latest_match_id": row.Application.latest_match_id,
+                        "candidate_id": row.Application.candidate_id,
+                        "name": row.name,
+                        "upload_id": row.upload_id,
+                        "summary": summaries.get(row.Application.id),
                     }
-                    for item in apps
+                    for row in rows
                 ],
                 "limit": limit,
                 "offset": offset,
             }
+
+    def review_summary(self, principal: Principal, tenant_id: UUID) -> dict[str, int]:
+        """Counts for the review badge, in one query."""
+        with self.tenants.scope(principal, tenant_id) as session:
+            row = session.execute(
+                select(
+                    select(func.count())
+                    .select_from(Application)
+                    .where(Application.status == "needs_review")
+                    .scalar_subquery()
+                    .label("applications"),
+                    select(func.count())
+                    .select_from(CVUpload)
+                    .where(CVUpload.status == "needs_review")
+                    .scalar_subquery()
+                    .label("uploads"),
+                    select(func.count())
+                    .select_from(IdentityReview)
+                    .where(IdentityReview.status == "open")
+                    .scalar_subquery()
+                    .label("identities"),
+                )
+            ).one()
+            counts = {
+                "applications": row.applications,
+                "uploads": row.uploads,
+                "identities": row.identities,
+            }
+            return {**counts, "total": sum(counts.values())}
 
     def decide(
         self,

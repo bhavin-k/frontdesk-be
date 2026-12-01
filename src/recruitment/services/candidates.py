@@ -372,6 +372,30 @@ def candidate_page(session: Session, limit: int, offset: int) -> list[dict[str, 
     return result
 
 
+OPENING_SCAN_PAGE = 50
+OPENING_SCAN_LIMIT = 1000
+
+
+def candidates_for_opening(
+    session: Session, opening_id: UUID, limit: int, offset: int
+) -> list[dict[str, Any]]:
+    """Newest candidates whose displayed opening is this one, matching what the list shows.
+
+    The displayed opening is computed per row, so this scans pages server-side (one request,
+    one transaction) instead of the browser fetching page after page. The scan is bounded.
+    """
+    wanted = str(opening_id)
+    matches: list[dict[str, Any]] = []
+    scanned = 0
+    while scanned < OPENING_SCAN_LIMIT and len(matches) < offset + limit:
+        page = candidate_page(session, OPENING_SCAN_PAGE, scanned)
+        matches.extend(row for row in page if str(row["opening_id"]) == wanted)
+        scanned += len(page)
+        if len(page) < OPENING_SCAN_PAGE:
+            break
+    return matches[offset : offset + limit]
+
+
 def review_read(row: IdentityReview) -> dict[str, Any]:
     return {
         "id": row.id,
@@ -393,8 +417,21 @@ class CandidateService:
     def __init__(self, tenants: TenancyService) -> None:
         self.tenants = tenants
 
-    def list(self, actor: Principal, tenant: UUID, limit: int, offset: int) -> dict[str, Any]:
+    def list(
+        self,
+        actor: Principal,
+        tenant: UUID,
+        limit: int,
+        offset: int,
+        opening_id: UUID | None = None,
+    ) -> dict[str, Any]:
         with self.tenants.scope(actor, tenant) as session:
+            if opening_id is not None:
+                return {
+                    "items": candidates_for_opening(session, opening_id, limit, offset),
+                    "limit": limit,
+                    "offset": offset,
+                }
             return {
                 "items": candidate_page(session, limit, offset),
                 "limit": limit,

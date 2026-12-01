@@ -4,6 +4,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from recruitment.adapters.db.models import Member, RetentionSetting, Tenant
@@ -39,7 +40,9 @@ class TenancyService:
     @contextmanager
     def scope(self, principal: Principal, tenant_id: UUID) -> Iterator[Session]:
         with self.db.transaction(self.db.api, tenant_id, principal.user_id) as session:
-            if not session.get(Tenant, tenant_id):
+            # The request dependency already confirmed membership of this tenant in the auth
+            # transaction. Row-level security still filters every query in this session.
+            if principal.verified_tenant != tenant_id and not session.get(Tenant, tenant_id):
                 raise missing()
             yield session
 
@@ -57,9 +60,19 @@ class TenancyService:
         ]
 
     def create(self, principal: Principal, name: str) -> dict[str, Any]:
-        with self.db.transaction(self.db.api, user_id=principal.user_id) as session:
-            tenant_id = session.scalar(text("SELECT bootstrap_tenant(:name)"), {"name": name})
-            return {"id": tenant_id, "name": name, "timezone": "Asia/Kolkata", "role": "admin"}
+        try:
+            with self.db.transaction(self.db.api, user_id=principal.user_id) as session:
+                tenant_id = session.scalar(text("SELECT bootstrap_tenant(:name)"), {"name": name})
+                return {"id": tenant_id, "name": name, "timezone": "Asia/Kolkata", "role": "admin"}
+        except DBAPIError as exc:
+            # One company per installation: bootstrap_tenant refuses a second one with 42501.
+            if "Company already exists" in str(exc.orig):
+                raise AppError(
+                    "COMPANY_EXISTS",
+                    "A company already exists here. Ask its administrator to add you to the team.",
+                    409,
+                ) from None
+            raise
 
     def read(self, principal: Principal, tenant_id: UUID) -> dict[str, Any]:
         with self.scope(principal, tenant_id) as session:
