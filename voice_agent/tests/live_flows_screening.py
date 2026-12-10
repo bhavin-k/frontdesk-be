@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -198,6 +199,28 @@ async def replay_saved_answer(caller: TextCaller, screening: dict) -> None:
     assert caller.session.end_reason is CloseReason.CONSENT_WITHDRAWN
 
 
+async def revisit_confirmed_answer(caller: TextCaller) -> None:
+    """Resolve a spoken request to reopen a confirmed question and resume the interview."""
+    await begin(caller)
+    session = caller.session
+    await caller.say(
+        "I built and owned the FastAPI service for a document assistant. It takes hours to "
+        "search those files by hand. I added indexed retrieval so the API can return "
+        "cited answers. Next question, please."
+    )
+    assert session.question.position == 2 and 1 in session.confirmed
+
+    await caller.say("I'd like to go back to the first question so I can elaborate.")
+    assert session.question.position == 1 and session.question_presented
+    await caller.say("I also measured recall on labelled queries. Next question, please.")
+    assert session.question.position == 2 and 1 in session.confirmed
+
+    await caller.say("I want to add something to the previous question.")
+    assert session.question.position == 1 and session.question_presented
+    await caller.say("I withdraw consent to this test screening.")
+    assert session.end_reason is CloseReason.CONSENT_WITHDRAWN
+
+
 async def exercise(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
     settings = Settings(mode="fake")
     dev = Database(settings.secret_database_url())
@@ -220,6 +243,9 @@ async def exercise(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
             questions[0].model_copy(update={"prompt_text": "How would you test a RAG bot?"})
         ]
     fixture = ScreeningFixture(**fixture_data, questions=questions)
+    if scenario == "revisit":
+        fixture_path = Path(__file__).parent / "fixtures" / "screening_five_questions.json"
+        fixture = ScreeningFixture.model_validate_json(fixture_path.read_bytes())
     models = VoiceModels(
         **config.models,
         **config.model_dump(
@@ -298,6 +324,8 @@ async def exercise(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
             await screening_logistics(caller)
         elif scenario == "saved_answer":
             await replay_saved_answer(caller, await Screenings(dev).result(source.screening_id))
+        elif scenario == "revisit":
+            await revisit_confirmed_answer(caller)
         elif scenario == "wrong_person":
             await caller.say("No, you have the wrong person. I am not Asha.")
             assert session.end_reason is CloseReason.WRONG_PERSON
@@ -415,6 +443,8 @@ async def exercise(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
         if scenario == "timeout":
             assert outcome == "timeout"
     if scenario != "complete":
+        if scenario == "revisit":
+            await attempts.finish(attempt, outcome)
         return
     await attempts.finish(
         attempt,
@@ -463,6 +493,7 @@ async def exercise(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
         "recruiter",
         "audio",
         "saved_answer",
+        "revisit",
     ],
 )
 def test_locked_models(

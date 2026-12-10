@@ -1,7 +1,6 @@
 """Reviewed audio bundles and a non-blocking wait acknowledgement."""
 
 import asyncio
-import re
 from base64 import b64decode, b64encode
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -19,8 +18,21 @@ from voice_agent.modules.screening.contracts import Contract, Language, ShortTex
 ACK_DELAY_SECONDS = 0.35
 ACK_MAX_SECONDS = 1.2
 MAX_PCM_BYTES = int(MEDIA_SAMPLE_RATE * 2 * ACK_MAX_SECONDS)
-INTERNAL_SPEECH = re.compile(r"\b(sav(?:e[ds]?|ing)|stored|tool)\b|सहेज|सेव", re.IGNORECASE)
+BUNDLE_VERSION_LENGTH = 16
+LOWER_HEX_DIGITS = frozenset("0123456789abcdef")
+INTERNAL_ENGLISH_WORDS = {"save", "saved", "saves", "saving", "stored", "tool"}
+INTERNAL_HINDI_TERMS = ("सहेज", "सेव")
 type AcknowledgementTool = Literal["save_screening_answer", "resolve_screening_question"]
+
+
+def _mentions_internal_operations(text: str) -> bool:
+    """Check generated or stored filler clips before exposing them to the caller."""
+    words = "".join(
+        char if char.isalnum() or char == "_" else " " for char in text.casefold()
+    ).split()
+    return not INTERNAL_ENGLISH_WORDS.isdisjoint(words) or any(
+        term in text for term in INTERNAL_HINDI_TERMS
+    )
 
 
 class Phrase(Contract):
@@ -84,7 +96,7 @@ class Bundle(Contract):
             for clip in self.clips
             if clip.language == language
             and (tool is None or clip.tool == tool)
-            and not INTERNAL_SPEECH.search(clip.text)
+            and not _mentions_internal_operations(clip.text)
         ]
         return choices[turn % len(choices)] if choices else None
 
@@ -110,7 +122,7 @@ async def publish(
     for phrase in draft.phrases:
         if len(phrase.text.split()) > 5 or any(c.isdigit() for c in phrase.text):
             raise ValueError("An acknowledgement should contain at most five words and no numbers.")
-        if INTERNAL_SPEECH.search(phrase.text):
+        if _mentions_internal_operations(phrase.text):
             raise ValueError("Acknowledgements must sound natural and omit internal operations.")
         raw = await tts.synthesize(phrase.text, phrase.language, voice)
         clip = Clip(**phrase.model_dump(), pcm=b64encode(raw).decode("ascii"))
@@ -119,7 +131,7 @@ async def publish(
     content = Bundle(
         voice=voice, tts_model=tts_model, tts_provider=tts_provider, pace=pace, clips=clips
     ).model_dump_json()
-    version = sha256(content.encode()).hexdigest()[:16]
+    version = sha256(content.encode()).hexdigest()[:BUNDLE_VERSION_LENGTH]
     directory.mkdir(parents=True, exist_ok=True)
     atomic_text(directory / f"{version}.json", content)
     atomic_text(directory / "active", version)
@@ -141,10 +153,10 @@ def load_bundle(directory: Path, version: str | None) -> Bundle | None:
     """Load the version frozen for a call, if an approved bundle was selected."""
     if version is None:
         return None
-    if not re.fullmatch(r"[0-9a-f]{16}", version):
+    if len(version) != BUNDLE_VERSION_LENGTH or not LOWER_HEX_DIGITS.issuperset(version):
         raise ValueError("Invalid acknowledgement version.")
     raw = (directory / f"{version}.json").read_bytes()
-    if sha256(raw).hexdigest()[:16] != version:
+    if sha256(raw).hexdigest()[:BUNDLE_VERSION_LENGTH] != version:
         raise ValueError("Acknowledgement bundle does not match its frozen version.")
     bundle = Bundle.model_validate_json(raw)
     for clip in bundle.clips:

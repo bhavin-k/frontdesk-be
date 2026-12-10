@@ -237,6 +237,16 @@ async def test_flows_voice_round_trip(
                 assert timing["per_question_limit_seconds"] is None
                 assert state["question_mix"] == session.question_mix()
                 assert (timing["remaining_seconds"] is None) == session.in_opening
+            if tool == "revisit_question":
+                revisit = next(
+                    item["function"]["parameters"]
+                    for item in request["tools"]
+                    if item["function"]["name"] == tool
+                )
+                progress = state["service_progress"]
+                assert revisit["required"] == ["position"]
+                assert session.question.position not in progress["revisit_targets"]
+                assert progress["previous_question_position"] == session.question.position - 1
             if state.get("answer_lookup_completed"):
                 assert "check_answer" not in {item.name for item in context.tools.standard_tools}
             if rejected := state.get("rejected_progress_tools"):
@@ -619,8 +629,6 @@ async def test_flows_voice_round_trip(
         )
         await hear("The questions share 5 minutes.")
         assert session.question.position == 2
-        await say("Are we on question two?", "screen_question", "revisit_question", position=2)
-        await hear("We're on question 2 of 3.")
         assert session.question_presented and session.question.position == 2
         await say(
             "Did you get my first answer?",
@@ -632,7 +640,11 @@ async def test_flows_voice_round_trip(
         await hear("Yes, I have your earlier answer.")
         assert session.question.position == 2
         await say(
-            "I'd like to add to my first answer.", "screen_question", "revisit_question", position=1
+            "I'd like to add to my first answer.",
+            "screen_question",
+            "revisit_question",
+            position=2,
+            next_decision=("revisit_question", {"position": 1}),
         )
         await hear(q1)
         await say(
@@ -671,7 +683,18 @@ async def test_flows_voice_round_trip(
         assert session.question.position == 3 and not session.awaiting_answer_completion
         assert session.remaining_follow_ups(3) == 2
         await say(
-            "Can we go back to question two?", "screen_question", "revisit_question", position=2
+            "Can we go back?",
+            "screen_question",
+            "revisit_question",
+            repeat_decision=True,
+        )
+        await hear("Which question would you like to go back to?")
+        assert session.question.position == 3
+        await say(
+            "Can we go back to question two?",
+            "screen_question",
+            "revisit_question",
+            next_decision=("revisit_question", {"position": 2}),
         )
         await hear(q2)
         await say(

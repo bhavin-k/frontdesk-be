@@ -140,7 +140,12 @@ class ContinueAnswer(Contract):
     acknowledgement: ShortText | None = Field(default=None, max_length=100)
 
 
-class RevisitQuestion(QuestionLookup):
+class RevisitQuestion(Contract):
+    position: int = Field(
+        ge=1,
+        le=30,
+        description="The destination question number from service_progress.revisit_targets.",
+    )
     acknowledgement: ShortText | None = Field(default=None, max_length=100)
 
 
@@ -375,8 +380,12 @@ TOOL_SCHEMAS: dict[str, tuple[type[Contract], str]] = {
     ),
     "revisit_question": (
         RevisitQuestion,
-        "Return to the requested earlier question, including a confirmed one they want to add "
-        "to. Use this only when the caller explicitly wants to return to a different question.",
+        "Return to the question the caller explicitly wants to revisit, including a confirmed "
+        "answer they want to expand. Set position to that destination from "
+        "service_progress.revisit_targets. For 'the previous question', use "
+        "service_progress.previous_question_position. Read recent caller turns together if "
+        "they name the target in one turn and say 'to elaborate' in the next. Use "
+        "describe_progress for questions about the active position.",
     ),
     "reply_to_question": (
         ScreenReply,

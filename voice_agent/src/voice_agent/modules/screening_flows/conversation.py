@@ -216,6 +216,11 @@ class Conversation:
         if session.in_opening:
             data["opening_prompt_delivered"] = session.opening_prompt_delivered
         elif session.phase is Phase.SCREENING:
+            question = session.question
+            active_position = question.position if question else None
+            revisit_targets = sorted(
+                (session.confirmed | set(session.revisitable_positions)) - {active_position}
+            )
             data["screening_data"] = self._screening_data
             data["service_progress"] = {
                 **session.progress(
@@ -225,6 +230,13 @@ class Conversation:
                 ),
                 "answer_confirmation_heard": session.answer_confirmation_heard,
                 "replying_to_follow_up": session.replying_to_follow_up,
+                "revisit_targets": revisit_targets,
+                "previous_question_position": max(
+                    (position for position in revisit_targets if position < active_position),
+                    default=None,
+                )
+                if active_position is not None
+                else None,
                 "questions_remaining_after_current": self._questions_after_current(),
                 "remaining_time_seconds": self._remaining_seconds(),
             }
@@ -305,7 +317,7 @@ class Conversation:
         finally:
             self.session.tool_pending = False
 
-    async def _repair(self, message: str) -> Result:
+    async def _repair(self, message: str, *, fallback: str | None = None) -> Result:
         session = self.session
         self._log_action("screening_action_rejected", reason=message)
         if self._repair_guidance is None or self._repair_guidance[0] != session.turn:
@@ -313,6 +325,10 @@ class Conversation:
             return {"ok": False, "guidance": message}, None
         if session.in_opening:
             return await self._repeat_opening(FlowArgs())
+        if fallback is not None:
+            if self._reply():
+                await self.voice.say(fallback)
+            return {"ok": False}, NO_RESPONSE
         question = session.question
         if question and question.position not in self._recovered_questions and self._reply():
             self._recovered_questions.add(question.position)
@@ -969,16 +985,37 @@ class Conversation:
         return {"ok": True}, NO_RESPONSE
 
     async def _revisit(self, args: FlowArgs) -> Result:
-        action = RevisitQuestion.model_validate(args)
-        if self.session.question and action.position == self.session.question.position:
-            return await self._describe_progress(FlowArgs())
-        if await self.session.revisit(action.position, allow_addition=True) is not None:
-            self._log_action("screening_question_revisited")
-            return await self._question(
-                _complete_line(action.acknowledgement)
-                or ("ज़रूर।" if self.session.hindi else "Of course, let's go back to that question.")
-            )
-        return await self._describe_progress(FlowArgs())
+        session = self.session
+        current = session.question
+        position = current.position if current else None
+        try:
+            action = RevisitQuestion.model_validate(args)
+        except ValidationError:
+            return await self._repair_revisit()
+        target = action.position
+        if target == position or await session.revisit(target, allow_addition=True) is None:
+            return await self._repair_revisit(target)
+
+        self._log_action(
+            "screening_question_revisited", question_position=position, target_position=target
+        )
+        return await self._question(
+            _complete_line(action.acknowledgement)
+            or ("ज़रूर।" if session.hindi else "Of course, let's go back to that question.")
+        )
+
+    async def _repair_revisit(self, target: int | None = None) -> Result:
+        self._log_action("screening_revisit_rejected", target_position=target)
+        return await self._repair(
+            "Use the latest request and recent caller turns to choose the intended destination "
+            "from service_progress.revisit_targets. If they are asking where they are, use "
+            "describe_progress. If they want the current question repeated, use reply_to_question.",
+            fallback=(
+                "आप किस सवाल पर वापस जाना चाहेंगे?"
+                if self.session.hindi
+                else "Which question would you like to go back to?"
+            ),
+        )
 
     async def _screen_reply(self, args: FlowArgs) -> Result:
         action = ScreenReply.model_validate(args)

@@ -1,6 +1,5 @@
 """Local service settings loaded without exposing credential values."""
 
-import re
 from pathlib import Path
 from typing import Final, Literal
 from urllib.parse import urlsplit
@@ -24,12 +23,20 @@ SCREENING_TIMEZONE = ZoneInfo("Asia/Kolkata")
 OPENING_ALLOWANCE_SECONDS = 90
 FINAL_ANSWER_GRACE_SECONDS = 8
 FIXTURE_TENANT_SLUG = "standalone-voice-fixture"
+INDIA_DIALING_PREFIX = "+91"
+INDIA_NATIONAL_NUMBER_LENGTH = 10
 
 
 def india_phone(value: str, *, live: bool) -> str:
     """Check the dialing format and, for live calls, validate the Indian number."""
-    normalized = re.sub(r"[\s()-]", "", value)
-    if not re.fullmatch(r"\+91[0-9]{10}", normalized):
+    normalized = "".join(char for char in value if not char.isspace() and char not in "()-")
+    digits = normalized.removeprefix(INDIA_DIALING_PREFIX)
+    if (
+        digits == normalized
+        or len(digits) != INDIA_NATIONAL_NUMBER_LENGTH
+        or not digits.isascii()
+        or not digits.isdigit()
+    ):
         raise ValueError("An Indian +91 number is required.")
     if live and not phonenumbers.is_valid_number(phonenumbers.parse(normalized, "IN")):
         raise ValueError("The live Indian number is invalid.")

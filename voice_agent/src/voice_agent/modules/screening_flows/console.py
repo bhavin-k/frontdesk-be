@@ -23,6 +23,7 @@ LOG_FIELDS = (
     "cached",
     "question_position",
     "current_position",
+    "target_position",
     "resolved_count",
     "resolution",
     "reason",
