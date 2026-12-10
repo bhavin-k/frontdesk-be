@@ -16,6 +16,26 @@ The [internal company workspace guide](docs/company-workspace.md) covers the new
 
 The API handles authenticated requests and queues work in PostgreSQL. Run the worker as a separate process to sync mailboxes, process CVs, and run retention jobs. The worker records results and retries temporary failures.
 
+## Local voice screening
+
+The standalone service uses Pipecat Flows and its own local PostgreSQL database. Copy
+`voice_agent/env.example` to `voice_agent/.env` on first setup. Set `VOICE_DEV_PG_PASSWORD`
+and both database URLs for `127.0.0.1:55432/frontdesk_voice_dev`. Use `frontdesk_owner`
+with the Compose password for migration and `frontdesk_voice` with a separate password for
+the service. URL-encode passwords in DSNs. Bootstrap creates the service login and grants its
+permissions. Keep `VOICE_AGENT_MODE=fake` for local tests without a carrier.
+
+```powershell
+docker compose --env-file voice_agent/.env -f compose.voice-dev.yml up -d --wait
+uv sync --locked --project voice_agent
+uv run --locked --project voice_agent voice-agent bootstrap
+uv run --locked --project voice_agent voice-agent run --port 8080
+```
+
+Check `http://127.0.0.1:8080/readyz` for worker and schema readiness. The voice bootstrap
+targets the dedicated voice database. Use the recruitment migration commands below for the
+main backend database.
+
 ## Folder structure
 
 ```text

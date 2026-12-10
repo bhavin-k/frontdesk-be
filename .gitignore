@@ -64,3 +64,5 @@ docs/*
 !docs/job-openings.md
 !docs/phase2-operations.md
 !docs/company-workspace.md
+data
+/output/
