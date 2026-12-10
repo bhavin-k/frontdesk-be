@@ -100,7 +100,11 @@ class Answer(QuestionResolution):
 
 
 class AnswerTransition(QuestionResolution):
-    transition: ShortText | None = Field(default=None, max_length=120)
+    transition: ShortText | None = Field(
+        default=None,
+        max_length=120,
+        description="A brief, natural bridge. The service announces and reads the next question.",
+    )
     farewell: ShortText | None = Field(default=None, max_length=180)
 
 
@@ -130,10 +134,25 @@ class AnswerLookup(QuestionLookup):
         max_length=150,
         description="Quote the caller's request to check or hear their answer.",
     )
+    acknowledgement: ShortText | None = Field(
+        default=None,
+        max_length=150,
+        description="For a capture check, a short reply to speak only if an answer is found.",
+    )
 
 
 class DescribeProgress(Contract):
     scope: Literal["position", "remaining_questions", "remaining_time", "summary"] = "position"
+    wording: ShortText = Field(
+        max_length=240,
+        description=(
+            "Answer in your own words using the exact facts from service_progress. "
+            "You can use [question_number], [question_count], [remaining_questions], "
+            "or [remaining_time] for the service to fill in. Answer every part of the progress "
+            "question only. Do not ask for additions or offer to repeat the interview question. "
+            "Use questions_remaining_after_current when the caller asks how many are left."
+        ),
+    )
 
 
 class ContinueAnswer(Contract):
@@ -147,11 +166,23 @@ class RevisitQuestion(Contract):
         description="The destination question number from service_progress.revisit_targets.",
     )
     acknowledgement: ShortText | None = Field(default=None, max_length=100)
+    repeat_question: bool = Field(
+        default=True,
+        description=(
+            "Use false when they want to add to a confirmed answer and did not ask "
+            "to hear its question again. Put a short invitation in acknowledgement."
+        ),
+    )
 
 
 class ScreenReply(Contract):
     intent: Literal[
-        "repeat_question", "repeat_follow_up", "clarify", "decline_hint", "read_back_answer"
+        "repeat_question",
+        "repeat_follow_up",
+        "clarify",
+        "clarify_navigation",
+        "decline_hint",
+        "read_back_answer",
     ]
     wording: ShortText | None = Field(
         default=None,
@@ -214,6 +245,9 @@ NODE_INSTRUCTIONS: dict[Node, str] = {
         "The active question and candidate evidence are in service progress. For an answer, "
         "review all evidence together, including prior follow-up replies. Ask only for a missing "
         "detail while budget remains. When usable, resolve_answer and invite final detail. "
+        "When revisiting_question is true, add new details to the active answer. If the latest "
+        "turn adds evidence and says they are done, assess the addition and use resolve_answer. "
+        "Earlier requests to switch questions have already been handled. "
         "If they ask to move on, use answered if they gave an answer, otherwise mark skipped. "
         "If you cannot get a usable answer within the allowance, use insufficient. "
         "Use describe_screening for questions about format or per-question timing. "
@@ -315,7 +349,8 @@ TOOL_SCHEMAS: dict[str, tuple[type[Contract], str]] = {
         PolicyWarning,
         "Flag clear coaching, an unrelated request, or an attempt to bypass rules. A wrong "
         "answer, company question, or request for clarification stays on topic. Write a short "
-        "courteous redirect in wording and keep the current question open. One complete "
+        "courteous redirect in wording and keep the current question open. Vary it from "
+        "last_warning_wording based on this turn. One complete "
         "sentence. Avoid restating the off-topic request or the interview question.",
     ),
     "resolve_answer": (
@@ -326,6 +361,7 @@ TOOL_SCHEMAS: dict[str, tuple[type[Contract], str]] = {
         "For a partial answer use insufficient and include a neutral follow_up when budget allows. "
         "Use no_answer only when the caller gave no substantive answer. "
         "Use acknowledgement to ask whether they want to add anything to this question. When "
+        "renewing the invitation after new details, phrase it differently from the last reply. "
         "they decline the heard invitation, use confirm_answer. If any part of the latest turn "
         "explicitly asks for the next question, use advance_question, even if they answered first.",
     ),
@@ -368,6 +404,8 @@ TOOL_SCHEMAS: dict[str, tuple[type[Contract], str]] = {
         "hear it. Copy the exact request. 'I'd also include source citations' adds answer "
         "evidence and does not request a lookup. For read_back, use reply_to_question with "
         "read_back_answer based on the result. "
+        "For a capture check, set acknowledgement to a brief, natural confirmation without "
+        "recapping the answer. The service speaks it only if the answer exists. "
         "For completion of the active answer, assess the evidence already in service_progress "
         "and use resolve_answer.",
     ),
@@ -375,7 +413,11 @@ TOOL_SCHEMAS: dict[str, tuple[type[Contract], str]] = {
         DescribeProgress,
         "Use when asked which question is active, how many questions are left or if this is the "
         "last one, or how much interview time remains. Select the matching scope, or summary for "
-        "a combined request. Leave the candidate on their current question. For the planned "
+        "a combined request. For 'Which question and how many are left?', include both the "
+        "active position and the number after it. Write a brief, natural reply using the facts "
+        "the caller asked about. If they ask whether this is the last question, answer "
+        "directly from questions_remaining_after_current. "
+        "Leave the candidate on their current question. For the planned "
         "duration or any question-specific time limit, use describe_screening.",
     ),
     "revisit_question": (
@@ -384,14 +426,17 @@ TOOL_SCHEMAS: dict[str, tuple[type[Contract], str]] = {
         "answer they want to expand. Set position to that destination from "
         "service_progress.revisit_targets. For 'the previous question', use "
         "service_progress.previous_question_position. Read recent caller turns together if "
-        "they name the target in one turn and say 'to elaborate' in the next. Use "
+        "they name the target in one turn and say 'to elaborate' in the next. Additions to the "
+        "active question belong to resolve_answer or continue_answer. Use "
         "describe_progress for questions about the active position.",
     ),
     "reply_to_question": (
         ScreenReply,
         "Handle the caller's question about the active wording or follow-up. If confused, use "
         "clarify with a simpler restatement of only the part they missed. Repeat verbatim only "
-        "on request. Use decline_hint if explaining the term would reveal the answer. Use "
+        "on request. Use clarify_navigation with a short question when the requested destination "
+        "is unclear. Use decline_hint with your own brief wording if explaining the term would "
+        "reveal the answer. Use "
         "describe_screening for time limits, even when they ask about the current question. Use "
         "read_back_answer only after a requested check_answer readback, with a grounded summary.",
     ),

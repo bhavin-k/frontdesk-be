@@ -65,22 +65,18 @@ from voice_agent.modules.screening_flows.process import explain_process, screeni
 logger = logging.getLogger(__name__)
 MAX_GENERAL_QUESTIONS = 3
 ACTIVE_ANSWER_CONTEXT_TURNS = 32
+MAX_RECENT_REPLY_CHARS = 240
 SCREENING_DURATION_TOKEN = "[screening_duration]"
 REMAINING_TIME_TOKEN = "[remaining_time]"
+QUESTION_NUMBER_TOKEN = "[question_number]"
+QUESTION_COUNT_TOKEN = "[question_count]"
+REMAINING_QUESTIONS_TOKEN = "[remaining_questions]"
 type Result = ConsolidatedFunctionResult
 
 
 def _complete_line(text: str | None) -> str | None:
     """Use a generated line only when the provider finished the sentence."""
     return text if text and text.endswith((".", "?", "!", "।")) else None
-
-
-def _question_bridge(text: str | None) -> str | None:
-    """Keep the generated bridge clear of backend-owned question labels."""
-    spoken = _complete_line(text)
-    if spoken and ("question" in spoken.casefold() or "सवाल" in spoken):
-        return None
-    return spoken
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,7 +186,14 @@ class Conversation:
         node = self.flow.current_node
         data: dict[str, object] = {
             "active_node": node,
-            "node_instructions": NODE_INSTRUCTIONS.get(Node(node), "") if node else "",
+            "node_instructions": (
+                NODE_INSTRUCTIONS.get(Node(node), "") + " "
+                "Write a brief response to the latest caller turn. Use last_agent_reply "
+                "to avoid repeating an acknowledgement or prompt they already heard."
+            )
+            if node
+            else "",
+            "last_agent_reply": (session.last_agent_reply or "")[:MAX_RECENT_REPLY_CHARS],
             "screening_process_facts": screening_process_facts(session),
             "last_language_wording": self._last_language_wording,
             **session.language_state(),
@@ -218,9 +221,7 @@ class Conversation:
         elif session.phase is Phase.SCREENING:
             question = session.question
             active_position = question.position if question else None
-            revisit_targets = sorted(
-                (session.confirmed | set(session.revisitable_positions)) - {active_position}
-            )
+            revisit_targets = session.revisit_targets
             data["screening_data"] = self._screening_data
             data["service_progress"] = {
                 **session.progress(
@@ -404,7 +405,7 @@ class Conversation:
         self.voice.start()
         if self.session.resolved:
             return await self._question(number=True)
-        return await self._question(_question_bridge(action.acknowledgement) or "", number=True)
+        return await self._question(_complete_line(action.acknowledgement) or "", number=True)
 
     async def _repeat_opening(self, _args: FlowArgs) -> Result:
         if self._reply():
@@ -668,22 +669,14 @@ class Conversation:
             return await self._question()
         previous = session.current_follow_up
         if previous and action.prompt.casefold().split() == previous.casefold().split():
-            action = FollowUp(position=action.position, prompt=self._neutral_follow_up())
+            return await self._repair(
+                "Ask for a different missing detail based on what the candidate just said."
+            )
         if not session.request_follow_up(action):
             return await self._repair("Use the active question and its remaining follow-up budget.")
         self._log_action("screening_followup_asked")
         self._follow_up_return = Node.QUESTION
         return self._say_at(Node.FOLLOW_UP, action.prompt)
-
-    def _neutral_follow_up(self) -> str:
-        if self.session.hindi:
-            general = "क्या आप अपने तरीके के बारे में थोड़ा और बता सकते हैं?"
-            example = "क्या आप अपने तरीके का एक उदाहरण दे सकते हैं?"
-        else:
-            general = "Could you explain a little more about how you'd approach that?"
-            example = "Could you give one example of what you'd do?"
-        previous = (self.session.current_follow_up or "").casefold().split()
-        return example if previous == general.casefold().split() else general
 
     def _answer_prompt(self) -> str:
         return (
@@ -725,12 +718,8 @@ class Conversation:
             wording = action.follow_up
             if wording and wording.endswith("?"):
                 return await self._ask_follow_up(FlowArgs(position=action.position, prompt=wording))
-            if self._repair_guidance and self._repair_guidance[0] == session.turn:
-                return await self._ask_follow_up(
-                    FlowArgs(position=action.position, prompt=self._neutral_follow_up())
-                )
             return await self._repair(
-                "Ask for one missing detail before moving on from a partial answer."
+                "Write one neutral follow-up about a missing detail before advancing."
             )
         if action.status == "answered" and not session.answer_evidence(self._non_answer_turns):
             return await self._repair(
@@ -744,9 +733,18 @@ class Conversation:
             )
         invitation = action.acknowledgement
         if not invitation or not invitation.endswith("?"):
-            invitation = self._answer_prompt()
-        else:
-            invitation = invitation.rsplit(". ", 1)[-1].rsplit("। ", 1)[-1]
+            return await self._repair(
+                "Supply a short, natural question in acknowledgement inviting any final detail."
+            )
+        previous_invitation = session.answer_addition_prompt
+        if (
+            session.answer_confirmation_heard
+            and previous_invitation
+            and invitation.casefold().split() == previous_invitation.casefold().split()
+        ):
+            return await self._repair(
+                "Acknowledge the latest addition and use fresh wording for the follow-up."
+            )
         return self._invite_additions(invitation)
 
     def _invite_additions(self, prompt: str) -> Result:
@@ -791,8 +789,8 @@ class Conversation:
         if session.question is None or session.question.position != action.position:
             return await self._repair("Confirm the active question only.")
         if not session.answer_confirmation_heard:
-            if session.awaiting_answer_completion:
-                return self._invite_additions(self._answer_prompt())
+            if invitation := session.answer_addition_prompt:
+                return self._invite_additions(invitation)
             return await self._repair("First ask whether the candidate wants to add anything.")
         latest = self.flow.state.get("latest_caller_turn")
         if not isinstance(latest, str) or action.request.casefold() not in latest.casefold():
@@ -858,7 +856,7 @@ class Conversation:
         prefix = (
             self.session.skip_notice()
             if decision.status == "skipped"
-            else _question_bridge(transition) or ("धन्यवाद।" if self.session.hindi else "Thanks.")
+            else _complete_line(transition) or ""
         )
         return await self._question(prefix, number=True, farewell=farewell)
 
@@ -878,6 +876,10 @@ class Conversation:
                 "added detail to the current answer, use resolve_answer to renew the invitation."
             )
         action = AnswerLookup.model_validate(args)
+        if not action.read_back and not _complete_line(action.acknowledgement):
+            return await self._repair(
+                "For a capture check, supply a short acknowledgement to use only if verified."
+            )
         position = action.position or (session.question.position if session.question else None)
         if position is None:
             return {"ok": False}, NO_RESPONSE
@@ -914,11 +916,8 @@ class Conversation:
             self._readback_turn = session.turn
             return {"ok": True, "answer": answer, "next_action": "read_back_answer"}, None
         if answer["status"] == "answered" and self._reply():
-            await self.voice.say(
-                "जी, आपका पिछला जवाब दर्ज है। हम इसी सवाल पर आगे बढ़ते हैं।"
-                if session.hindi
-                else "Yes, I have your earlier answer. We can continue with this question."
-            )
+            if action.acknowledgement:
+                await self.voice.say(action.acknowledgement)
             return {"ok": True}, NO_RESPONSE
         return {
             "ok": True,
@@ -953,35 +952,29 @@ class Conversation:
             parts.append(f"{seconds} {'second' if seconds == 1 else 'seconds'}")
         return " and ".join(parts)
 
-    def _time_left(self) -> str:
-        duration = self._duration_words(self._remaining_seconds())
-        return f"लगभग {duration} बचे हैं।" if self.session.hindi else f"About {duration} left."
-
     async def _describe_progress(self, args: FlowArgs) -> Result:
-        scope = DescribeProgress.model_validate(args).scope
+        action = DescribeProgress.model_validate(args)
         session = self.session
-        if (question := session.question) is None or not self._reply():
+        if (question := session.question) is None:
             return {"ok": False}, NO_RESPONSE
-        total = len(session.snapshot.questions)
-        parts = []
-        if scope in {"position", "summary"}:
-            parts.append(
-                f"हम {total} में से सवाल {question.position} पर हैं।"
-                if session.hindi
-                else f"We're on question {question.position} of {total}."
+        reply = action.wording
+        values = {
+            QUESTION_NUMBER_TOKEN: str(question.position),
+            QUESTION_COUNT_TOKEN: str(len(session.snapshot.questions)),
+            REMAINING_QUESTIONS_TOKEN: str(self._questions_after_current()),
+            REMAINING_TIME_TOKEN: self._duration_words(self._remaining_seconds()),
+        }
+        for token, value in values.items():
+            reply = reply.replace(token, value)
+        previous = session.last_agent_reply
+        if previous and reply.casefold().split() == previous.casefold().split():
+            return await self._repair(
+                "Answer each part of the latest progress request in fresh words. "
+                "If asked how many are left, give questions_remaining_after_current."
             )
-        if scope in {"remaining_questions", "summary"}:
-            remaining = self._questions_after_current()
-            if remaining == 0:
-                parts.append("यह आख़िरी सवाल है।" if session.hindi else "This is the last question.")
-            elif session.hindi:
-                parts.append(f"इसके बाद {remaining} सवाल बाकी हैं।")
-            else:
-                unit = "question" if remaining == 1 else "questions"
-                parts.append(f"{remaining} more {unit} after this one.")
-        if scope in {"remaining_time", "summary"}:
-            parts.append(self._time_left())
-        await self.voice.say(" ".join(parts))
+        if not self._reply():
+            return {"ok": False}, NO_RESPONSE
+        await self.voice.say(reply)
         return {"ok": True}, NO_RESPONSE
 
     async def _revisit(self, args: FlowArgs) -> Result:
@@ -993,23 +986,30 @@ class Conversation:
         except ValidationError:
             return await self._repair_revisit()
         target = action.position
-        if target == position or await session.revisit(target, allow_addition=True) is None:
+        acknowledgement = _complete_line(action.acknowledgement)
+        invite_only = target in session.confirmed and not action.repeat_question
+        if invite_only and not acknowledgement:
+            return await self._repair("Write a brief invitation to add to the earlier answer.")
+        if (
+            target not in session.revisit_targets
+            or await session.revisit(target, allow_addition=True) is None
+        ):
             return await self._repair_revisit(target)
 
         self._log_action(
             "screening_question_revisited", question_position=position, target_position=target
         )
-        return await self._question(
-            _complete_line(action.acknowledgement)
-            or ("ज़रूर।" if session.hindi else "Of course, let's go back to that question.")
-        )
+        if invite_only and acknowledgement:
+            return self._say_at(Node.QUESTION, acknowledgement)
+        return await self._question(acknowledgement or "")
 
     async def _repair_revisit(self, target: int | None = None) -> Result:
         self._log_action("screening_revisit_rejected", target_position=target)
         return await self._repair(
             "Use the latest request and recent caller turns to choose the intended destination "
             "from service_progress.revisit_targets. If they are asking where they are, use "
-            "describe_progress. If they want the current question repeated, use reply_to_question.",
+            "describe_progress. If the destination is unclear, use reply_to_question with "
+            "clarify_navigation and write a brief question.",
             fallback=(
                 "आप किस सवाल पर वापस जाना चाहेंगे?"
                 if self.session.hindi
@@ -1029,8 +1029,11 @@ class Conversation:
                 self._readback_turn = None
                 await self.voice.say(action.wording)
             return {"ok": True}, NO_RESPONSE
-        if action.intent == "clarify" and not action.wording:
-            return await self._repair("Explain the part the caller asked about in simpler terms.")
+        if (
+            action.intent in {"clarify", "clarify_navigation", "decline_hint"}
+            and not action.wording
+        ):
+            return await self._repair("Write a short reply that addresses the caller's request.")
         if not self._reply():
             return {"ok": False}, NO_RESPONSE
         if action.intent == "clarify" and action.wording:
@@ -1043,13 +1046,11 @@ class Conversation:
                 )
                 return self._say_at(Node.FOLLOW_UP, action.wording)
             return await self._question(action.wording)
-        elif action.intent == "decline_hint":
+        elif action.intent == "decline_hint" and action.wording:
             self._log_action("screening_hint_declined")
-            await self.voice.say(
-                "जवाब अपने शब्दों में बताइए।"
-                if session.hindi
-                else "I can clarify the wording. I'd like to hear your own approach."
-            )
+            await self.voice.say(action.wording)
+        elif action.intent == "clarify_navigation" and action.wording:
+            await self.voice.say(action.wording)
         elif action.intent == "repeat_follow_up" and session.current_follow_up:
             await self.voice.say(session.current_follow_up)
         else:
@@ -1084,8 +1085,8 @@ class Conversation:
             return {"ok": False}, NO_RESPONSE
         question = session.question
         reminder: str | None
-        if session.awaiting_answer_completion:
-            reminder = self._answer_prompt()
+        if session.answer_addition_prompt:
+            reminder = session.answer_addition_prompt
         elif session.current_follow_up:
             reminder = session.current_follow_up
         else:

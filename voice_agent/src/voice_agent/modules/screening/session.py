@@ -123,6 +123,7 @@ class ScreeningSession:
         self._evidence_by_position: dict[int, list[TranscriptTurn]] = {}
         self._late_evidence: dict[int, list[int]] = {}
         self._completion: AnswerCompletion | None = None
+        self.last_agent_reply: str | None = None
         self._last_answer_turn = 0
         self._last_review_turn: int | None = None
         self._last_resolution: QuestionResolution | None = None
@@ -195,6 +196,13 @@ class ScreeningSession:
             if question.position in self._saved_progress and question.position not in self.confirmed
         ]
 
+    @property
+    def revisit_targets(self) -> list[int]:
+        """Return resolved questions other than the active one that can be reopened."""
+        current = self.question
+        active_position = current.position if current else None
+        return sorted((self.confirmed | set(self.revisitable_positions)) - {active_position})
+
     def introduce_question(self, position: int) -> bool:
         """Reserve the spoken question number for its initial introduction."""
         if position in self._introduced_positions:
@@ -215,7 +223,10 @@ class ScreeningSession:
             ):
                 return None
             self._revisit_position = selected
-            self._asked_position = None
+            # A confirmed question was already heard, even if its repeat is interrupted.
+            self._asked_position = selected if addition else None
+            if addition:
+                self._evidence_by_position.setdefault(selected, [])
             self._completion = None
             return selected
 
@@ -227,7 +238,7 @@ class ScreeningSession:
 
     @property
     def question_presented(self) -> bool:
-        """Check whether the current approved question was spoken without interruption."""
+        """Check whether the active question has been heard and can receive evidence."""
         question = self.question
         return bool(question and question.position == self._asked_position)
 
@@ -235,6 +246,11 @@ class ScreeningSession:
     def awaiting_answer_completion(self) -> bool:
         """Tell the model whether it already invited additions to this answer."""
         return self._completion is not None
+
+    @property
+    def answer_addition_prompt(self) -> str | None:
+        """Return the RP wording used for the active completion invitation."""
+        return self._completion.message if self._completion else None
 
     @property
     def answer_confirmation_heard(self) -> bool:
@@ -312,6 +328,7 @@ class ScreeningSession:
             ),
             "current_question": current.model_dump(exclude={"rubric"}) if current else None,
             "revisitable_positions": self.revisitable_positions,
+            "revisiting_question": self._revisit_position is not None,
             "question_presented": self.question_presented,
             "awaiting_answer_completion": self.awaiting_answer_completion,
             "answer_addition_prompt": self._completion.message if self._completion else None,
@@ -749,6 +766,8 @@ class ScreeningSession:
             )
             await self.store.transcript(self.attempt, transcript)
             self._sequence += 1
+            if speaker == "agent" and not interrupted:
+                self.last_agent_reply = value
             if (
                 speaker == "agent"
                 and not interrupted
