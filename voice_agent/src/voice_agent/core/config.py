@@ -1,0 +1,120 @@
+"""Local service settings loaded without exposing credential values."""
+
+import re
+from pathlib import Path
+from typing import Final, Literal
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+import phonenumbers
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+SERVICE_ROOT = Path(__file__).resolve().parents[3]
+STT_MODEL: Final = "saaras:v4"
+RP_MODEL = "sarvam-105b-conversations"
+TTS_MODEL: Final = "bulbul:v4-flash"
+DEFAULT_TTS_PACE = 0.88
+type ProviderName = Literal["sarvam", "openai", "cartesia"]
+type ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh", "max"]
+GRADING_MODEL = "sarvam-105b"
+SECONDS_PER_MINUTE = 60
+MAX_CALL_SECONDS = 30 * SECONDS_PER_MINUTE
+SCREENING_TIMEZONE = ZoneInfo("Asia/Kolkata")
+OPENING_ALLOWANCE_SECONDS = 90
+FINAL_ANSWER_GRACE_SECONDS = 8
+FIXTURE_TENANT_SLUG = "standalone-voice-fixture"
+
+
+def india_phone(value: str, *, live: bool) -> str:
+    """Check the dialing format and, for live calls, validate the Indian number."""
+    normalized = re.sub(r"[\s()-]", "", value)
+    if not re.fullmatch(r"\+91[0-9]{10}", normalized):
+        raise ValueError("An Indian +91 number is required.")
+    if live and not phonenumbers.is_valid_number(phonenumbers.parse(normalized, "IN")):
+        raise ValueError("The live Indian number is invalid.")
+    return normalized
+
+
+class Settings(BaseSettings):
+    """Configure the standalone service and its explicitly enabled live mode."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="VOICE_AGENT_",
+        env_file=SERVICE_ROOT / ".env",
+        env_ignore_empty=True,
+        extra="ignore",
+    )
+    mode: Literal["fake", "live"] = "fake"
+    database_url: SecretStr | None = None
+    migration_database_url: SecretStr | None = None
+    plivo_auth_id: str = Field(default="", max_length=128)
+    plivo_auth_token: SecretStr | None = None
+    plivo_from_number: str = ""
+    test_numbers: str = ""
+    internal_token: SecretStr | None = Field(default=None, min_length=32)
+    credential_key: SecretStr | None = None
+    public_origin: str = ""
+    sarvam_api_key: SecretStr | None = None
+    openai_api_key: SecretStr | None = None
+    cartesia_api_key: SecretStr | None = None
+    sarvam_voice: str = Field(default="shubh_enhi_ads", min_length=1, max_length=40)
+    acknowledgement_dir: Path = SERVICE_ROOT / "var" / "acknowledgements"
+
+    @model_validator(mode="after")
+    def validate_live(self) -> "Settings":
+        """Require the carrier configuration before a live worker can start."""
+        if self.mode != "live":
+            return self
+        if not all(
+            (
+                self.plivo_auth_id,
+                self.plivo_auth_token,
+                self.plivo_from_number,
+                self.test_numbers,
+                self.public_origin,
+            )
+        ):
+            raise ValueError("Live mode requires Plivo, a public origin and test numbers.")
+        india_phone(self.plivo_from_number, live=True)
+        if not self.allowed_destinations():
+            raise ValueError("Set at least one opted-in test destination.")
+        origin = urlsplit(self.public_origin)
+        if (
+            origin.scheme != "https"
+            or not origin.hostname
+            or origin.username
+            or origin.password
+            or origin.path
+            or origin.query
+            or origin.fragment
+        ):
+            raise ValueError("Use a public HTTPS origin without a path or trailing slash.")
+        return self
+
+    def allowed_destinations(self) -> set[str]:
+        """Read the explicitly opted-in test destinations."""
+        return {
+            india_phone(number, live=True)
+            for number in self.test_numbers.split(",")
+            if number.strip()
+        }
+
+    def secret_database_url(self, *, owner: bool = False) -> str:
+        """Resolve a DSN and limit the standalone service to its local database."""
+        secret = self.migration_database_url if owner else self.database_url
+        if secret is None:
+            raise ValueError("Set the standalone voice database URL in voice_agent/.env.")
+        value = secret.get_secret_value()
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme != "postgresql"
+            or parsed.hostname not in {"127.0.0.1", "localhost"}
+            or parsed.path not in {"/frontdesk_voice_dev", "/frontdesk_voice_test"}
+            or not parsed.username
+            or parsed.query
+        ):
+            raise ValueError("Use the dedicated local Frontdesk voice PostgreSQL database.")
+        if not owner and parsed.username != "frontdesk_voice":
+            raise ValueError("The voice runtime requires the restricted frontdesk_voice login.")
+        return value

@@ -1,0 +1,51 @@
+[project]
+name = "frontdesk-voice-agent"
+version = "0.1.0"
+description = "Standalone outbound screening for Indian phone numbers"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "cryptography>=46,<51",
+    "fastapi==0.162.0",
+    "httpx==0.28.1",
+    "loguru==0.7.3",
+    "phonenumbers==9.0.42",
+    "pipecat-ai[sarvam,websocket]==1.17.0",
+    "plivo==4.63.1",
+    "psycopg[binary]==3.3.7",
+    "pydantic>=2.14.4,<3",
+    "pydantic-settings==2.16.2",
+    "uvicorn==0.54.0",
+]
+
+[project.scripts]
+voice-agent = "voice_agent.cli:main"
+
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/voice_agent"]
+
+[dependency-groups]
+dev = ["mypy==2.4.1", "pytest==9.2.0", "pytest-asyncio>=1.3,<2", "ruff==0.17.3"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+packages = ["voice_agent"]
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: requires the dedicated PostgreSQL database"]

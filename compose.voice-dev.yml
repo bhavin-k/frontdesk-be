@@ -1,0 +1,19 @@
+name: frontdesk-voice-dev
+services:
+  db:
+    image: pgvector/pgvector:0.8.7-pg16-bookworm
+    environment:
+      POSTGRES_DB: frontdesk_voice_dev
+      POSTGRES_USER: frontdesk_owner
+      POSTGRES_PASSWORD: ${VOICE_DEV_PG_PASSWORD:?Set VOICE_DEV_PG_PASSWORD in voice_agent/.env}
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - voice-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U frontdesk_owner -d frontdesk_voice_dev"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+volumes:
+  voice-postgres:

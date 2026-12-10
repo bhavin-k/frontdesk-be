@@ -1,0 +1,70 @@
+{
+  "candidate_name": "Asha Test",
+  "company": "Frontdesk Test Company",
+  "role_title": "Backend Engineer",
+  "jd_summary": "Build Python APIs, work with PostgreSQL and troubleshoot service performance.",
+  "joining_policy": "The JD asks for a start within 60 calendar days of a written offer. A longer lead time can be reviewed by the recruiter. Early release counts only if confirmed by the current employer.",
+  "resume_summary": "Fictional candidate with experience building Python APIs and optimizing database queries.",
+  "company_facts": ["The test team works from Mumbai."],
+  "recruiter_instructions": "Confirm the candidate's notice period before asking for a start date. State the JD policy accurately. Keep confirmed release, tentative release and earliest start separate. Leave hiring decisions to the recruiter.",
+  "language": "en-IN",
+  "duration_seconds": 300,
+  "questions": [
+    {
+      "position": 1,
+      "prompt_text": "Tell me about one Python API you shipped. What problem did it solve, and what did you personally own?",
+      "allow_follow_up": true,
+      "category": "technical",
+      "answer_type": "text",
+      "rubric": [
+        {"description": "Describes a specific Python API and the problem it solved.", "points": 50},
+        {"description": "Identifies specific implementation or delivery work they personally owned.", "points": 50}
+      ]
+    },
+    {
+      "position": 2,
+      "prompt_text": "A PostgreSQL query got slower as more rows were added to a table. How would you find the cause and verify a fix?",
+      "allow_follow_up": true,
+      "category": "technical",
+      "answer_type": "text",
+      "rubric": [
+        {"description": "Identifies how to measure or inspect the query plan.", "points": 50},
+        {"description": "Describes a plausible fix and how to verify it.", "points": 50}
+      ]
+    },
+    {
+      "position": 3,
+      "prompt_text": "How would you test an endpoint that creates a record? Walk me through one success and one failure.",
+      "allow_follow_up": true,
+      "category": "technical",
+      "answer_type": "text",
+      "rubric": [
+        {"description": "Covers successful requests and the resulting database state.", "points": 50},
+        {"description": "Covers an invalid request or a write failure.", "points": 50}
+      ]
+    },
+    {
+      "position": 4,
+      "prompt_text": "What is your formal notice period, and has your employer confirmed a release date if you have already resigned?",
+      "allow_follow_up": true,
+      "category": "general",
+      "answer_type": "text",
+      "rubric": [
+        {"description": "States the formal notice period or clearly explains that none applies.", "points": 70},
+        {"description": "Clarifies whether resignation or early release is confirmed, tentative, or not applicable.", "points": 30}
+      ]
+    },
+    {
+      "position": 5,
+      "prompt_text": "Based on that notice period, what is your earliest realistic start date? The role asks for joining within 60 days of a written offer. Would you need any flexibility?",
+      "allow_follow_up": true,
+      "category": "general",
+      "answer_type": "text",
+      "rubric": [
+        {"description": "Provides a date or a clear relative start timeline.", "points": 60},
+        {"description": "Connects the timeline to the notice period or other actual constraints.", "points": 25},
+        {"description": "Clarifies timing against the written 60-day policy or identifies uncertainty for the recruiter.", "points": 15}
+      ]
+    }
+  ]
+}

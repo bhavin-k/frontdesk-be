@@ -40,8 +40,14 @@ def presentation(
         row = OpeningService.locked(session, opening_id, payload.expected_revision)
         row.details = {**row.details, "featured": payload.featured}
         row.revision += 1
-        audit(session, actor, tenant_id, "opening.featured_changed", row.id,
-              {"featured": payload.featured})
+        audit(
+            session,
+            actor,
+            tenant_id,
+            "opening.featured_changed",
+            row.id,
+            {"featured": payload.featured},
+        )
         session.flush()
         return OpeningService.read_session(session, row.id)
 

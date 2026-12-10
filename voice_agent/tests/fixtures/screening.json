@@ -1,0 +1,30 @@
+{
+  "candidate_name": "Asha Test",
+  "company": "Frontdesk Test Company",
+  "role_title": "Backend Engineer",
+  "jd_summary": "Build Python APIs and optimize PostgreSQL access.",
+  "resume_summary": "Fictional engineer who improved API response times.",
+  "company_facts": ["The test team works from Mumbai."],
+  "recruiter_instructions": "When allowed, ask how the result was measured.",
+  "language": "en-IN",
+  "questions": [
+    {
+      "position": 1,
+      "prompt_text": "What database change did you make and how did you measure its effect?",
+      "category": "technical",
+      "answer_type": "text",
+      "rubric": [
+        {"description": "Describes a specific database change.", "points": 50},
+        {"description": "Explains a measurement before and after the change.", "points": 50}
+      ],
+      "allow_follow_up": true
+    },
+    {
+      "position": 2,
+      "prompt_text": "Are you comfortable working from Mumbai?",
+      "category": "general",
+      "answer_type": "yes_no",
+      "rubric": [{"description": "Clearly confirms availability for the stated location.", "points": 100}]
+    }
+  ]
+}
