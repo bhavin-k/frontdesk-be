@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
     Frame,
@@ -52,6 +53,22 @@ async def has_speech(frame: Frame) -> bool:
     """Ignore punctuation-only recognizer placeholders."""
     return not isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame)) or any(
         character.isalnum() for character in frame.text
+    )
+
+
+def _restrict_revisit(tool: FunctionSchema, positions: list[int]) -> FunctionSchema:
+    """Advertise only the valid destinations while keeping the registered Flows handler."""
+    if tool.name != "revisit_question":
+        return tool
+    return FunctionSchema(
+        name=tool.name,
+        description=tool.description,
+        properties={
+            **tool.properties,
+            "position": {**tool.properties["position"], "enum": positions},
+        },
+        required=tool.required,
+        handler=tool.handler,
     )
 
 
@@ -164,9 +181,16 @@ class SharedTurnGuard(FrameProcessor):
             unavailable.add("check_answer")
         if session.replying_to_follow_up:
             unavailable.add("continue_answer")
-        if unavailable:
+        revisit_targets = session.revisit_targets
+        if not revisit_targets:
+            unavailable.add("revisit_question")
+        if unavailable or revisit_targets:
             tools = ToolsSchema(
-                [tool for tool in tools.standard_tools if tool.name not in unavailable],
+                [
+                    _restrict_revisit(tool, revisit_targets)
+                    for tool in tools.standard_tools
+                    if tool.name not in unavailable
+                ],
                 tools.custom_tools,
             )
         decision = CallerTurnContext(

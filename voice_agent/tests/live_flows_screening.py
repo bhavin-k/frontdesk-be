@@ -24,7 +24,7 @@ from voice_agent.cli import FAKE_NUMBER
 from voice_agent.core.config import ProviderName, Settings
 from voice_agent.modules.screening.contracts import CloseReason, FrozenConfig, ScreeningFixture
 from voice_agent.modules.screening.grading import GradeProvider, grade
-from voice_agent.modules.screening.session import ScreeningSession
+from voice_agent.modules.screening.session import Phase, ScreeningSession
 from voice_agent.modules.screening_flows import pipeline
 
 logger = logging.getLogger(__name__)
@@ -201,18 +201,38 @@ async def replay_saved_answer(caller: TextCaller, screening: dict) -> None:
 
 async def revisit_confirmed_answer(caller: TextCaller) -> None:
     """Resolve a spoken request to reopen a confirmed question and resume the interview."""
-    await begin(caller)
     session = caller.session
+    await caller.say("Yes, you are speaking with Asha.")
+    if session.phase is Phase.IDENTITY:
+        await caller.say("I confirm that I am Asha.")
+    assert session.phase is Phase.WILLINGNESS
+    await caller.say("I don't have any questions. Please continue with the consent step.")
+    assert session.opening_prompt_delivered
+    await caller.say("Yes, I agree to the screening and to keeping a transcript.")
+    assert session.screening_started_at is not None and session.question_presented
     await caller.say(
         "I built and owned the FastAPI service for a document assistant. It takes hours to "
         "search those files by hand. I added indexed retrieval so the API can return "
         "cited answers. Next question, please."
     )
     assert session.question.position == 2 and 1 in session.confirmed
+    position_reply = await caller.say("What question are we on now?")
+    assert any(value in position_reply.casefold() for value in ("2", "second", "question two"))
+    assert "?" not in position_reply
+    assert session.question.position == 2
+    combined_reply = await caller.say(
+        "Could you remind me which question this is and how many are left?"
+    )
+    assert any(value in combined_reply.casefold() for value in ("2", "second", "question two"))
+    assert "3" in combined_reply or "three" in combined_reply.casefold()
+    assert "?" not in combined_reply
+    assert combined_reply != position_reply and session.question.position == 2
 
     await caller.say("I'd like to go back to the first question so I can elaborate.")
     assert session.question.position == 1 and session.question_presented
-    await caller.say("I also measured recall on labelled queries. Next question, please.")
+    await caller.say("I also measured recall on labelled queries. That's all. Please add that.")
+    assert session.question.position == 1 and session.awaiting_answer_completion
+    await caller.say("No, nothing else to add.")
     assert session.question.position == 2 and 1 in session.confirmed
 
     await caller.say("I want to add something to the previous question.")

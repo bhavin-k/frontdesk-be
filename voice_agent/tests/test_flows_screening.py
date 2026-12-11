@@ -137,13 +137,14 @@ async def test_flows_voice_round_trip(
     synthesized: list[str] = []
     greeting_clipped = False
     invitation_clipped = False
+    revisit_clipped = False
 
     original_record = session.record
 
     async def record(
         speaker: Literal["candidate", "agent"], value: str, *, interrupted: bool = False
     ) -> None:
-        nonlocal greeting_clipped, invitation_clipped
+        nonlocal greeting_clipped, invitation_clipped, revisit_clipped
         if (
             scenario == "clipped_opening"
             and speaker == "agent"
@@ -163,6 +164,18 @@ async def test_flows_voice_round_trip(
             invitation_clipped = True
             await original_record(speaker, "That helps.", interrupted=True)
             heard.put_nowait("clipped invitation")
+            return
+        if (
+            scenario == "complete"
+            and speaker == "agent"
+            and not revisit_clipped
+            and value.startswith("We can return to your introduction.")
+            and session.question
+            and session.question.position == 1
+        ):
+            revisit_clipped = True
+            await original_record(speaker, "We can return to", interrupted=True)
+            heard.put_nowait("clipped repeat")
             return
         await original_record(speaker, value, interrupted=interrupted)
         if speaker == "agent" and not interrupted and value.strip():
@@ -216,6 +229,10 @@ async def test_flows_voice_round_trip(
                     == fixture.recruiter_instructions
                 )
                 assert state["company_facts"][0]["text"] == fixture.company_facts[0]
+                if not state["service_progress"]["revisit_targets"]:
+                    assert "revisit_question" not in {
+                        item.name for item in context.tools.standard_tools
+                    }
             else:
                 assert "screening_data" not in state
             if state["active_node"] == "verify_identity":
@@ -245,6 +262,7 @@ async def test_flows_voice_round_trip(
                 )
                 progress = state["service_progress"]
                 assert revisit["required"] == ["position"]
+                assert revisit["properties"]["position"]["enum"] == progress["revisit_targets"]
                 assert session.question.position not in progress["revisit_targets"]
                 assert progress["previous_question_position"] == session.question.position - 1
             if state.get("answer_lookup_completed"):
@@ -579,7 +597,7 @@ async def test_flows_voice_round_trip(
             status="answered",
             request="No.",
         )
-        await hear("Would you like to add anything to this question?")
+        await hear("Is there anything else you'd add?")
         await asyncio.sleep(1.1)
         assert session.question.position == 1 and not evidence.progress
         await say(
@@ -587,8 +605,12 @@ async def test_flows_voice_round_trip(
             "finish_answer",
             "describe_progress",
             scope="summary",
+            wording=(
+                "We're at question [question_number] of [question_count]. "
+                "There are [remaining_questions] more after this and [remaining_time] left."
+            ),
         )
-        await hear("We're on question 1 of 3. 2 more questions after this one. About 4 minutes")
+        await hear("We're at question 1 of 3. There are 2 more after this")
         assert not evidence.progress and session.awaiting_answer_completion
         await say(
             "I have another part to explain.",
@@ -614,12 +636,17 @@ async def test_flows_voice_round_trip(
             position=1,
             status="answered",
             request="Nothing more.",
-            transition="Let's move to the next one.",
+            transition="Let's go to the next question.",
         )
-        await hear(f"Let's move to the next one. Here's the second question. {q2}")
+        await hear(f"Let's go to the next question. Here's the second question. {q2}")
         assert synthesized.count("Just a moment.") == 1
-        await say("Is this the second question?", "screen_question", "describe_progress")
-        await hear("We're on question 2 of 3.")
+        await say(
+            "Is this the second question?",
+            "screen_question",
+            "describe_progress",
+            wording="Yes, this is question [question_number].",
+        )
+        await hear("Yes, this is question 2.")
         await say(
             "How much time do I have for each question?",
             "screen_question",
@@ -636,24 +663,38 @@ async def test_flows_voice_round_trip(
             "check_answer",
             position=1,
             request="Did you get my first answer?",
+            acknowledgement="Yes, I caught your first answer.",
         )
-        await hear("Yes, I have your earlier answer.")
+        await hear("Yes, I caught your first answer.")
         assert session.question.position == 2
         await say(
             "I'd like to add to my first answer.",
             "screen_question",
             "revisit_question",
             position=2,
-            next_decision=("revisit_question", {"position": 1}),
+            next_decision=(
+                "revisit_question",
+                {"position": 1, "acknowledgement": "We can return to your introduction."},
+            ),
         )
-        await hear(q1)
+        await hear("clipped repeat")
+        assert session.question.position == 1 and session.question_presented
         await say(
-            "I ran a separate load test as well. Let's move on.",
+            "I ran a separate load test as well. That's all. Please add that.",
             "screen_question",
-            "advance_question",
+            "resolve_answer",
             position=1,
             status="answered",
-            request="Let's move on.",
+            acknowledgement="Anything else you'd like to add?",
+        )
+        await hear("Anything else you'd like to add?")
+        await say(
+            "No, nothing else.",
+            "finish_answer",
+            "confirm_answer",
+            position=1,
+            status="answered",
+            request="No, nothing else.",
         )
         await hear(q2)
         await say(
@@ -686,9 +727,15 @@ async def test_flows_voice_round_trip(
             "Can we go back?",
             "screen_question",
             "revisit_question",
-            repeat_decision=True,
+            next_decision=(
+                "reply_to_question",
+                {
+                    "intent": "clarify_navigation",
+                    "wording": "Which earlier answer should we pick up?",
+                },
+            ),
         )
-        await hear("Which question would you like to go back to?")
+        await hear("Which earlier answer should we pick up?")
         assert session.question.position == 3
         await say(
             "Can we go back to question two?",
@@ -715,17 +762,23 @@ async def test_flows_voice_round_trip(
             request="Next question, please.",
             next_decision=(
                 "resolve_answer",
-                {"position": 3, "status": "answered", "evidence_turn": 999},
+                {
+                    "position": 3,
+                    "status": "answered",
+                    "evidence_turn": 999,
+                    "acknowledgement": "Is there another test case you'd like to mention?",
+                },
             ),
         )
-        await hear("Would you like to add anything to this question?")
+        await hear("Is there another test case you'd like to mention?")
         await say(
             "Is this the last question?",
             "finish_answer",
             "describe_progress",
             scope="remaining_questions",
+            wording="Yes, this is your final one.",
         )
-        await hear("This is the last question.")
+        await hear("Yes, this is your final one.")
         await say(
             "Can you repeat my answer?",
             "finish_answer",
@@ -837,7 +890,7 @@ async def test_flows_voice_round_trip(
             "I built an API.",
             "I measured p95 after deploying the API. That completes my answer.",
             "I also compared the measurements against a baseline.",
-            "I ran a separate load test as well. Let's move on.",
+            "I ran a separate load test as well. That's all. Please add that.",
         }
         assert evidence.progress[2].status == "answered"
         assert any(
