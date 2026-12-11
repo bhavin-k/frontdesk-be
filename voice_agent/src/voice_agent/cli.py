@@ -33,7 +33,8 @@ from voice_agent.core.config import (
     Settings,
     india_phone,
 )
-from voice_agent.main import build_worker, create_app
+from voice_agent.core.observability import shutdown
+from voice_agent.main import build_worker, connect_observability, create_app
 from voice_agent.modules.screening.acknowledgement import (
     PhraseDraft,
     ProposedPhrases,
@@ -228,12 +229,16 @@ async def execute(args: argparse.Namespace, settings: Settings) -> None:
         case "run-offline":
             if settings.mode != "fake":
                 raise ValueError("run-offline requires VOICE_AGENT_MODE=fake.")
-            async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
-                _, worker = build_worker(settings, client)
-                while await worker.one(DIAL_JOBS):
-                    continue
-                while await worker.one(GRADE_JOBS):
-                    continue
+            telemetry = connect_observability(settings)
+            try:
+                async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+                    _, worker = build_worker(settings, client, telemetry)
+                    while await worker.one(DIAL_JOBS):
+                        continue
+                    while await worker.one(GRADE_JOBS):
+                        continue
+            finally:
+                await asyncio.to_thread(shutdown, telemetry)
             write_result({"status": "processed_due_fake_jobs"})
         case "frp-draft" | "frp-publish":
             await frp(settings, args)

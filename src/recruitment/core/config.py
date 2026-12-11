@@ -1,6 +1,7 @@
 import base64
 import json
 from decimal import Decimal
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -8,11 +9,17 @@ from uuid import UUID
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
-from recruitment.domain.usage import ModelRate
+from recruitment.common.models.usage import ModelRate
 
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 LLMAPIFormat = Literal["responses", "chat_completions"]
 LLMOutputMode = Literal["json_schema", "json_object", "text"]
+
+
+def is_local_postgres_host(hostname: str | None, *, local_docker: bool = False) -> bool:
+    return hostname in {"localhost", "127.0.0.1", "::1"} or (
+        local_docker and hostname == "frontdesk-postgres"
+    )
 
 
 class Settings(BaseSettings):
@@ -35,6 +42,7 @@ class Settings(BaseSettings):
         return init_settings, env_settings, dotenv_settings, file_secret_settings
 
     environment: Literal["development", "test", "production"] = "development"
+    local_docker: bool = False
     database_url: SecretStr
     auth_database_url: SecretStr
     worker_database_url: SecretStr
@@ -45,7 +53,13 @@ class Settings(BaseSettings):
     cv_token_ceiling: int = Field(default=20_000, ge=1, le=200_000)
     llm_request_tokens: int = Field(default=32_768, ge=1024, le=1_000_000)
     llm_output_tokens: int = Field(default=3072, ge=128, le=65_536)
-    ocr_models_dir: str = ".local/paddleocr"
+    sarvam_api_key: SecretStr | None = None
+    langfuse_public_key: SecretStr | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_base_url: str = "https://cloud.langfuse.com"
+    langfuse_environment: str | None = None
+    phase2_database_url: SecretStr | None = None
+    phase2_asset_dir: Path = Path(".local/phase2-documents")
     llm_provider: str = Field(default="openai", min_length=1, max_length=200, pattern=r"\S")
     llm_base_url: str = OPENAI_BASE_URL
     llm_api_key: SecretStr | None = None
@@ -119,7 +133,9 @@ class Settings(BaseSettings):
             raise ValueError("Use a provider name; select local fakes with provider_mode instead.")
         return value
 
-    @field_validator("llm_api_key", "openai_api_key", mode="before")
+    @field_validator(
+        "llm_api_key", "openai_api_key", "sarvam_api_key", "phase2_database_url", mode="before"
+    )
     @classmethod
     def empty_ai_key_is_unset(cls, value: object) -> object:
         raw = value.get_secret_value() if isinstance(value, SecretStr) else value
@@ -223,6 +239,27 @@ class Settings(BaseSettings):
         if self.llm_api_format != "auto":
             return self.llm_api_format
         return "responses" if self.llm_base_url == OPENAI_BASE_URL else "chat_completions"
+
+    @model_validator(mode="after")
+    def phase2_uses_local_postgres(self) -> "Settings":
+        if self.phase2_database_url:
+            urls = (
+                self.phase2_database_url,
+                self.database_url,
+                self.auth_database_url,
+                self.worker_database_url,
+                self.dispatcher_database_url,
+            )
+            if any(
+                not is_local_postgres_host(
+                    urlsplit(url.get_secret_value()).hostname, local_docker=self.local_docker
+                )
+                for url in urls
+            ):
+                raise ValueError(
+                    "Phase 2 requires local PostgreSQL for intake and legacy services."
+                )
+        return self
 
     def llm_key(self) -> SecretStr | None:
         if self.llm_api_key and self.llm_api_key.get_secret_value():

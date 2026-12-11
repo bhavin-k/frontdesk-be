@@ -30,10 +30,22 @@ def upgrade_database(revision: str = "head") -> None:
             if not versions:
                 occupied = connection.scalar(
                     text("""
+                    WITH public_objects AS (
+                        SELECT 'pg_class'::regclass AS catalog, oid FROM pg_class
+                        WHERE relnamespace='public'::regnamespace
+                        UNION ALL
+                        SELECT 'pg_proc'::regclass, oid FROM pg_proc
+                        WHERE pronamespace='public'::regnamespace
+                    )
                     SELECT EXISTS (
-                        SELECT 1 FROM pg_class WHERE relnamespace='public'::regnamespace
-                    ) OR EXISTS (
-                        SELECT 1 FROM pg_proc WHERE pronamespace='public'::regnamespace
+                        SELECT FROM public_objects AS object
+                        WHERE NOT EXISTS (
+                            SELECT FROM pg_depend AS dep
+                            JOIN pg_extension AS ext ON ext.oid = dep.refobjid
+                            WHERE dep.classid = object.catalog AND dep.objid = object.oid
+                                AND dep.refclassid = 'pg_extension'::regclass
+                                AND dep.deptype = 'e' AND ext.extname IN ('vector', 'btree_gist')
+                        )
                     )
                 """)
                 )

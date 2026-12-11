@@ -111,7 +111,7 @@ class Attempts:
                 tenant_id,
                 "dial_attempt",
                 key,
-                {"attempt_id": str(attempt_id)},
+                {"attempt_id": str(attempt_id), "screening_id": str(screening_id)},
             )
         return attempt_id
 
@@ -165,7 +165,7 @@ class Attempts:
                 attempt.tenant_id,
                 "reconcile_call",
                 f"reconcile:{attempt.id}",
-                {"attempt_id": str(attempt.id)},
+                {"attempt_id": str(attempt.id), "screening_id": str(attempt.screening_id)},
                 delay=timedelta(seconds=5),
                 max_attempts=6,
             )

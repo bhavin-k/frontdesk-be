@@ -145,6 +145,24 @@ class Screenings:
                 ),
             )
 
+    async def transcript_since(
+        self, attempt: Attempt, since: datetime, *, limit: int
+    ) -> list[TranscriptTurn]:
+        """Read saved turns for this call after the candidate gave consent."""
+        async with self.db.transaction() as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT sequence_no, speaker, spoken_at, turn_text, interrupted
+                    FROM call_transcript_turns
+                    WHERE (tenant_id, attempt_id) = (%s, %s) AND spoken_at >= %s
+                    ORDER BY sequence_no LIMIT %s
+                    """,
+                    (attempt.tenant_id, attempt.id, since, limit),
+                )
+            ).fetchall()
+        return [TranscriptTurn.model_validate(row) for row in rows]
+
     async def save_progress(
         self, attempt: Attempt, progress: QuestionProgress, *, previous: QuestionProgress | None
     ) -> bool:

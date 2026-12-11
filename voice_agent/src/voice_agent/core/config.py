@@ -53,6 +53,10 @@ class Settings(BaseSettings):
         extra="ignore",
     )
     mode: Literal["fake", "live"] = "fake"
+    langfuse_public_key: SecretStr | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_base_url: str = "https://cloud.langfuse.com"
+    langfuse_environment: str | None = None
     database_url: SecretStr | None = None
     migration_database_url: SecretStr | None = None
     plivo_auth_id: str = Field(default="", max_length=128)

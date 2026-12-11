@@ -7,7 +7,7 @@ The [internal company workspace guide](docs/company-workspace.md) covers the new
 ## What works today
 
 - Business accounts, recruiter access, and job openings with versioned requirements.
-- CV uploads and configured Gmail or Outlook intake, with duplicate detection, local PaddleOCR for PDF, Word, JPEG and PNG files.
+- CV uploads and configured Gmail or Outlook intake, with duplicate detection, Sarvam visual transcription for PDF, Word, JPEG and PNG files.
 - A role-agnostic CV profile and one fit result per opening that was active when the CV arrived.
 - Recruiter Select and Reject decisions, with configurable retention for candidate data.
 - An opt-in email scheduling pilot for one test business. Recruiters can review screening threads and bookings in **Screening calls**.
@@ -36,15 +36,17 @@ Check `http://127.0.0.1:8080/readyz` for worker and schema readiness. The voice 
 targets the dedicated voice database. Use the recruitment migration commands below for the
 main backend database.
 
+Configure optional [Langfuse tracing for voice screening and Phase 2](docs/phase2-operations.md#trace-phase-2-and-voice-screening-in-langfuse).
+
 ## Folder structure
 
 ```text
 src/recruitment/
-  api/        FastAPI routes and request schemas
-  services/   Workflows for intake, matching, and review
-  domain/     Rules for scoring, evidence, and retention
+  app.py      FastAPI application and route registration
+  modules/    Feature-owned routes, controllers, models, schemas and services
+  common/     Shared API helpers, database models and services
   ports/      Interfaces for providers and the job queue
-  adapters/   PostgreSQL, mailbox, AI, and document integrations
+
   jobs/       Worker dispatch and job handling
   core/       Settings and shared backend utilities
   prompts/    AI prompt templates

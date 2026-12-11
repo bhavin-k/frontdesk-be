@@ -36,7 +36,8 @@ dist/
 *.whl
 
 # Local tests and fixtures (excluded from version control by request)
-tests/
+/tests/*
+!/tests/test_phase2_*.py
 **/__tests__/
 *.test.*
 *.spec.*

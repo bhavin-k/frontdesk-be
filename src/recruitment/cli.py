@@ -4,17 +4,17 @@ import time
 
 import uvicorn
 
-from recruitment.adapters.db.session import Database
-from recruitment.adapters.providers import Providers
-from recruitment.adapters.queue import PostgresJobQueue
+from recruitment.common.services.providers import Providers
+from recruitment.common.services.sqlalchemy_database import Database
 from recruitment.core.config import Settings
 from recruitment.core.logging import configure_provider_logging
-from recruitment.jobs.runner import Worker
+from recruitment.modules.workflow.adapters.queue import PostgresJobQueue
+from recruitment.modules.workflow.services.runner import Worker
 
 
 def api() -> None:
     uvicorn.run(
-        "recruitment.api.app:create_app",
+        "recruitment.app:create_app",
         factory=True,
         host="127.0.0.1",
         port=8000,

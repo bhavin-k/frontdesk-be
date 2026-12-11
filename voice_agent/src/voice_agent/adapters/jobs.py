@@ -63,7 +63,9 @@ class Jobs:
                     updated_at = now()
                 FROM ready WHERE (j.tenant_id, j.id) = (ready.tenant_id, ready.id)
                 RETURNING j.id, j.tenant_id, j.job_type, j.payload, j.attempt_count,
-                    j.max_attempts, j.lease_token
+                    j.max_attempts, j.lease_token, GREATEST(
+                        0, EXTRACT(EPOCH FROM (statement_timestamp()-j.run_at))*1000
+                    )::bigint AS queue_delay_ms
             """,
                     (FIXTURE_TENANT_SLUG, list(job_types), timedelta(seconds=LEASE_SECONDS)),
                 )

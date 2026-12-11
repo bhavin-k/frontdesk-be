@@ -1,0 +1,200 @@
+from typing import Literal
+from uuid import UUID, uuid5
+
+from psycopg import sql
+
+from recruitment.common.models.database import Row
+from recruitment.common.models.pagination import page_result
+from recruitment.common.services.database import SharedDatabase, lock
+from recruitment.core.errors import AppError
+from recruitment.modules.audit.models.events import AuditEvent, append
+from recruitment.modules.bulk_intake.models.records import missing
+from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
+from recruitment.modules.cv_matching.schemas.assessment import REVIEW_THRESHOLD, enters_review
+from recruitment.modules.cv_matching.services.matching import pair_is_current
+from recruitment.modules.hr_review.schemas.decision import DecideMatch
+
+MATCHES = """
+    SELECT m.resume_revision_id,m.job_revision_id,m.resume_revision_id AS id,
+      m.status,m.score,m.reason,m.evidence,m.model_id,m.rubric_version,m.created_at,
+      m.scored_at,r.candidate_id,j.opening_id,
+      coalesce(j.extracted_data->'facts'->>'title',o.title) AS title,
+      coalesce(nullif(r.extracted_data->'facts'->>'name',''),c.full_name) AS full_name,
+      r.source_asset_id AS cv_file_id,j.source_asset_id AS jd_file_id,
+      (r.is_searchable AND j.is_searchable AND o.status='open'
+                AND (o.deadline_at IS NULL OR o.deadline_at>now())) AS active,
+      decision.value AS decision,decision.value IS NOT NULL AS decided
+    FROM frontdesk.cv_matches m
+    JOIN frontdesk.resume_revisions r ON (r.tenant_id,r.id)=(m.tenant_id,m.resume_revision_id)
+    JOIN frontdesk.job_revisions j ON (j.tenant_id,j.id)=(m.tenant_id,m.job_revision_id)
+    JOIN frontdesk.job_openings o ON (o.tenant_id,o.id)=(j.tenant_id,j.opening_id)
+    JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(r.tenant_id,r.candidate_id)
+    LEFT JOIN LATERAL (
+        SELECT after_data->>'decision' AS value FROM frontdesk.audit_events a
+        WHERE a.tenant_id=m.tenant_id AND a.event_type='phase2.match.decided'
+          AND a.after_data->>'cv'=m.resume_revision_id::text
+          AND a.after_data->>'jd'=m.job_revision_id::text LIMIT 1
+    ) decision ON true
+    WHERE m.tenant_id=%s AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
+"""
+
+
+class HRReview:
+    def __init__(self, database: SharedDatabase) -> None:
+        self.database = database
+
+    def matches(self, tenant: UUID, limit: int, offset: int, *, mode: str = "pending") -> list[Row]:
+        result = self.matches_page(tenant, limit, offset, mode=mode)
+        return [dict(item) for item in result["items"]]
+
+    def matches_page(
+        self,
+        tenant: UUID,
+        limit: int,
+        offset: int,
+        *,
+        mode: str = "pending",
+        sort: Literal["score", "date"] = "score",
+        direction: Literal["asc", "desc"] = "desc",
+        jd: UUID | None = None,
+        cv: UUID | None = None,
+        run: UUID | None = None,
+    ) -> Row:
+        if mode == "history":
+            filtering = sql.SQL("status='scored'")
+        elif mode == "uncertain":
+            filtering = sql.SQL("status='needs_review' AND active")
+        else:
+            filtering = sql.SQL("status='scored' AND score>%s AND active AND NOT decided")
+        order = sql.SQL("{} {} NULLS LAST,resume_revision_id,job_revision_id").format(
+            sql.SQL("coalesce(scored_at,created_at)" if sort == "date" else "score"),
+            sql.SQL("ASC" if direction == "asc" else "DESC"),
+        )
+        values = (tenant, REVIEW_THRESHOLD) if mode == "pending" else (tenant,)
+        query = sql.SQL("""
+            SELECT * FROM ({query}) AS matches WHERE {filtering}
+                AND (%s::uuid IS NULL OR job_revision_id=%s)
+                AND (%s::uuid IS NULL OR resume_revision_id=%s)
+                AND (%s::text IS NULL OR EXISTS (
+                    SELECT 1 FROM frontdesk.audit_events e WHERE e.tenant_id=%s
+                      AND e.event_type IN (
+                          'phase2.cv_matching.selected','phase2.jd_matching.selected'
+                      )
+                      AND e.after_data->>'job'=%s
+                      AND ((e.event_type='phase2.cv_matching.selected'
+                            AND e.target_id=matches.resume_revision_id
+                            AND (e.after_data->'targets' ? matches.job_revision_id::text
+                              OR e.after_data->'uncertain_targets' ? matches.job_revision_id::text))
+                        OR (e.event_type='phase2.jd_matching.selected'
+                            AND e.target_id=matches.job_revision_id
+                            AND (e.after_data->'targets' ? matches.resume_revision_id::text
+                              OR e.after_data->'uncertain_targets'
+                                   ? matches.resume_revision_id::text)
+                        ))
+                ))
+        """).format(query=sql.SQL(MATCHES), filtering=filtering)
+        run_key = str(run) if run is not None else None
+        with self.database.transaction() as connection:
+            return page_result(
+                connection,
+                query,
+                (*values, jd, jd, cv, cv, run_key, tenant, run_key),
+                order,
+                limit,
+                offset,
+            )
+
+    def details(self, tenant: UUID, cv: UUID, jd: UUID) -> Row:
+        with self.database.transaction() as connection:
+            row = connection.execute(
+                MATCHES + " AND m.resume_revision_id=%s AND m.job_revision_id=%s",
+                (tenant, cv, jd),
+            ).fetchone()
+        if row is None:
+            raise missing()
+        row["actionable"] = (
+            row["status"] == "scored"
+            and row["score"] is not None
+            and row["active"]
+            and not row["decided"]
+            and enters_review(row["score"])
+        )
+        return row
+
+    def decide(self, identity: ActorIdentity, cv: UUID, jd: UUID, decision: DecideMatch) -> Row:
+        tenant = identity.tenant_id
+        audit_id = uuid5(cv, str(jd))
+        with self.database.transaction() as connection:
+            member = ensure_member(connection, identity)
+            lock(connection, f"phase2-decision:{tenant}:{audit_id}")
+            previous = connection.execute(
+                """SELECT id,after_data,reason,occurred_at,actor_member_id
+                   FROM frontdesk.audit_events WHERE tenant_id=%s AND id=%s
+                     AND event_type='phase2.match.decided'""",
+                (tenant, audit_id),
+            ).fetchone()
+            if previous:
+                if previous["after_data"]["decision"] != decision.decision:
+                    raise AppError("MATCH_ALREADY_REVIEWED", "A decision already exists.", 409)
+                return previous
+            row = connection.execute(
+                MATCHES + " AND m.resume_revision_id=%s AND m.job_revision_id=%s",
+                (tenant, cv, jd),
+            ).fetchone()
+            if not row:
+                raise missing()
+            if (
+                row["status"] != "scored"
+                or not enters_review(row["score"])
+                or not pair_is_current(connection, tenant, cv, jd)
+            ):
+                raise AppError("MATCH_NOT_ELIGIBLE", "This match is no longer in HR review.", 409)
+            application_id = None
+            if decision.decision == "accept":
+                app = connection.execute(
+                    """INSERT INTO frontdesk.applications
+                       (tenant_id,candidate_id,opening_id,resume_revision_id,job_revision_id,
+                        stage,shortlisted_by_member_id,shortlisted_at)
+                       VALUES (%s,%s,%s,%s,%s,'shortlisted',%s,now())
+                       ON CONFLICT (tenant_id,candidate_id,opening_id)
+                         WHERE stage NOT IN ('rejected','withdrawn','archived')
+                       DO UPDATE SET
+                         stage=CASE WHEN applications.stage='review' THEN 'shortlisted'
+                                    ELSE applications.stage END,
+                         shortlisted_by_member_id=CASE WHEN applications.stage='review' THEN
+                            EXCLUDED.shortlisted_by_member_id
+                            ELSE applications.shortlisted_by_member_id END,
+                         resume_revision_id=CASE WHEN applications.stage='review' THEN
+                            EXCLUDED.resume_revision_id ELSE applications.resume_revision_id END,
+                         job_revision_id=CASE WHEN applications.stage='review' THEN
+                            EXCLUDED.job_revision_id ELSE applications.job_revision_id END,
+                         shortlisted_at=CASE WHEN applications.stage='review' THEN now()
+                                            ELSE applications.shortlisted_at END,
+                         updated_at=now()
+                       RETURNING id""",
+                    (tenant, row["candidate_id"], row["opening_id"], cv, jd, member),
+                ).fetchone()
+                application_id = str(app["id"]) if app else None
+            audit = {
+                "decision": decision.decision,
+                "cv": str(cv),
+                "jd": str(jd),
+                "application_id": application_id,
+                "score": str(row["score"]),
+            }
+            result = append(
+                connection,
+                AuditEvent(
+                    audit_id,
+                    tenant,
+                    member,
+                    "phase2.match.decided",
+                    "cv_match",
+                    audit_id,
+                    audit,
+                    decision.reason.strip(),
+                ),
+            )
+            if result is None:
+                raise missing()
+            return result

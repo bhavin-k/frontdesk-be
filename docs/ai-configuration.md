@@ -1,23 +1,13 @@
 # Configure CV processing
 
-The worker reads CVs with local CPU PaddleOCR. The parser turns the raw text into one role-agnostic CV profile. The matcher grades evidence against the saved JD checklist from the CV's arrival time. Backend code calculates fit, score, matched and missing requirements, the experience check, and the explanation. Recruiters see coverage and evidence alongside the score.
+The worker extracts visible native text and transcribes rendered pages with Sarvam. The parser turns the raw text into one role-agnostic CV profile. The matcher grades evidence against the saved JD checklist from the CV's arrival time. Backend code calculates fit, score, matched and missing requirements, the experience check, and the explanation. Recruiters see coverage and evidence alongside the score.
 
-## Install PaddleOCR for the worker
+## Set up document rendering and transcription
 
-From the backend folder, run:
-
-~~~powershell
-uv sync --frozen --extra ocr
-~~~
-
-The extra pins PaddleOCR 3.7.0 and PaddlePaddle 3.3.1. Use Python 3.13 on a platform with a compatible CPU wheel, such as Windows x64 or Linux x64. Download the two official inference archives and extract their directories into the worker's `RECRUITMENT_OCR_MODELS_DIR`, which defaults to `.local/paddleocr` relative to the backend working directory.
-
-| Archive | SHA-256 |
-| --- | --- |
-| [PP-OCRv5 mobile detection](https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/PP-OCRv5_mobile_det_infer.tar) | 50446e5d01ac2a73d5319c89513281f6578414c888c602f9af13f93feefffc58 |
-| [PP-OCRv5 English mobile recognition](https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/en_PP-OCRv5_mobile_rec_infer.tar) | e595b4cf2ffad19fbb5a61ba345d63939577a3ab8717b6e5995642590c9101b4 |
-
-Keep each archive's `*_infer` directory and its inference files. The worker loads those files from disk. Start [ClamAV and the document converter](phase2-operations.md) to scan files and convert DOC or DOCX inputs to PDF before OCR.
+Start ClamAV and the document converter using the existing Compose services. Set
+`RECRUITMENT_SARVAM_API_KEY` in the private backend environment to enable GLM-5.3 Flash
+transcription of scanned pages. The worker reads available native text after visibility checks.
+Word files use the document converter before page processing.
 
 ## Set the LLM connection
 

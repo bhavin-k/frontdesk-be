@@ -42,11 +42,13 @@ FIELDS = (
     "requested_language",
     "active_language",
     "accepted",
+    "next_node",
 )
 EVENTS = {
     "screening_guard_checked",
     "screening_supervisor_routed",
     "screening_flow_tool_called",
+    "screening_flow_tool_result",
     "screening_call_ended",
     "pipecat_metric",
     "greeting_audio",

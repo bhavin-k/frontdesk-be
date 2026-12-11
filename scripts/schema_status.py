@@ -6,21 +6,7 @@ It reads backend/.env, connects with the worker role and changes nothing.
 
 from sqlalchemy import create_engine, pool, text
 
-from recruitment.adapters.db import (  # noqa: F401 - register every table
-    automation,
-    better_auth,
-    careers,
-    communications,
-    interviews,
-    matching,
-    offers,
-    openings,
-    phase2,
-    ranking,
-    screening,
-    workspace,
-)
-from recruitment.adapters.db.models import Base
+from recruitment.common.models.registry import MODEL_METADATA
 from recruitment.core.config import Settings
 
 
@@ -52,7 +38,7 @@ def main() -> None:
         present: dict[str, set[str]] = {}
         for table_name, column_name in rows:
             present.setdefault(table_name, set()).add(column_name)
-    for table in sorted(Base.metadata.tables.values(), key=lambda t: t.name):
+    for table in sorted(MODEL_METADATA.tables.values(), key=lambda t: t.name):
         if table.name not in present:
             missing_tables.append(table.name)
             continue
@@ -62,7 +48,7 @@ def main() -> None:
             if column.name not in present[table.name]
         )
     engine.dispose()
-    print(f"Tables checked: {len(Base.metadata.tables)}")
+    print(f"Tables checked: {len(MODEL_METADATA.tables)}")
     print("Missing tables:", ", ".join(missing_tables) or "none")
     print("Missing columns:", ", ".join(missing_columns) or "none")
     if missing_tables or missing_columns:

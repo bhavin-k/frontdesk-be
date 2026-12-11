@@ -23,7 +23,7 @@ def main() -> None:
             sys.executable,
             "-m",
             "uvicorn",
-            "recruitment.api.app:create_app",
+            "recruitment.app:create_app",
             "--factory",
             "--host",
             "127.0.0.1",

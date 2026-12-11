@@ -11,6 +11,7 @@ import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from langfuse import Langfuse
 from psycopg import Error as DatabaseError
 
 from voice_agent.adapters.attempts import Attempts
@@ -25,13 +26,16 @@ from voice_agent.api.calls import routes as call_routes
 from voice_agent.api.models import routes as model_routes
 from voice_agent.api.plivo import routes as plivo_routes
 from voice_agent.core.config import MAX_CALL_SECONDS, ProviderName, Settings
+from voice_agent.core.observability import connect, shutdown
 from voice_agent.modules.screening.worker import Worker
 from voice_agent.modules.screening_flows.carrier import FlowsCallService
 
 logger = logging.getLogger(__name__)
 
 
-def build_worker(settings: Settings, client: httpx.AsyncClient) -> tuple[Database, Worker]:
+def build_worker(
+    settings: Settings, client: httpx.AsyncClient, telemetry: Langfuse | None = None
+) -> tuple[Database, Worker]:
     """Build the worker and storage shared by the app and the CLI."""
     database = Database(settings.secret_database_url())
     screenings = Screenings(database)
@@ -42,6 +46,7 @@ def build_worker(settings: Settings, client: httpx.AsyncClient) -> tuple[Databas
     )
     voice = VoiceSettings(database, settings)
     calls = FlowsCallService(settings, Attempts(database), screenings, plivo, voice)
+    calls.telemetry = telemetry
 
     async def grader(provider: ProviderName) -> Sarvam | OpenAIText | None:
         if settings.mode != "live":
@@ -53,7 +58,16 @@ def build_worker(settings: Settings, client: httpx.AsyncClient) -> tuple[Databas
             return OpenAIText(key.get_secret_value(), client)
         return Sarvam(key.get_secret_value(), client)
 
-    return database, Worker(Jobs(database), calls, screenings, grader)
+    return database, Worker(Jobs(database), calls, screenings, grader, telemetry)
+
+
+def connect_observability(settings: Settings) -> Langfuse | None:
+    return connect(
+        settings.langfuse_public_key,
+        settings.langfuse_secret_key,
+        settings.langfuse_base_url,
+        settings.langfuse_environment or settings.mode,
+    )
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -68,6 +82,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             if not await db.ready():
                 raise RuntimeError("Apply the local frontdesk voice baseline before starting.")
+            worker.telemetry = worker.calls.telemetry = connect_observability(settings)
             tasks.extend(
                 asyncio.create_task(worker.run(types)) for types in (DIAL_JOBS, GRADE_JOBS)
             )
@@ -77,6 +92,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await client.aclose()
+            await asyncio.to_thread(shutdown, worker.telemetry)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(plivo_routes(settings, worker.calls))

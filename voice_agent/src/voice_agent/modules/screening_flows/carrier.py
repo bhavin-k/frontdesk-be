@@ -4,23 +4,33 @@ import asyncio
 import logging
 from contextlib import suppress
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import WebSocket
 from psycopg import Error as DatabaseError
+from pydantic import ValidationError
 
 from voice_agent.adapters.recordings import LocalRecording, RecordingAsset
 from voice_agent.core.config import TTS_MODEL
+from voice_agent.core.observability import Observation, annotate, screening_session, workflow
 from voice_agent.modules.screening.acknowledgement import load_bundle
 from voice_agent.modules.screening.call_service import CallService
 from voice_agent.modules.screening.closing import close_reason_text
-from voice_agent.modules.screening.contracts import Attempt, CloseReason, Outcome
+from voice_agent.modules.screening.contracts import Attempt, CloseReason, Outcome, TranscriptTurn
 from voice_agent.modules.screening.session import ScreeningSession
+from voice_agent.modules.screening.telemetry import (
+    MAX_TRANSCRIPT_TURNS,
+    call_output,
+    export_call_metrics,
+)
 from voice_agent.modules.screening.trace import CallTrace
 from voice_agent.modules.screening_flows.pipeline import run_flow_call
 
 logger = logging.getLogger(__name__)
 TRACE_FLUSH_SECONDS = 15
+TRANSCRIPT_READ_SECONDS = 2
+LOCAL_LANGFUSE_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class FlowsTrace(CallTrace):
@@ -51,6 +61,49 @@ class FlowsCallService(CallService):
             await websocket.close(code=1008)
             return
 
+        with workflow(
+            self.telemetry,
+            "voice.live",
+            flow="voice.screening",
+            session=screening_session(attempt.tenant_id, attempt.screening_id),
+            as_type="agent",
+            input_fields={"pipeline": "pipecat_flows"},
+        ) as observation:
+            if observation is not None:
+                logger.info(
+                    "voice_live_trace",
+                    extra={"attempt_id": str(attempt.id), "trace_id": observation.trace_id},
+                )
+            await self.run_stream(websocket, attempt, stream_id, observation)
+
+    async def _trace_turns(
+        self, attempt: Attempt, session: ScreeningSession | None, reason: str
+    ) -> tuple[list[TranscriptTurn], str]:
+        if reason == CloseReason.CONSENT_WITHDRAWN:
+            return [], "consent_withdrawn"
+        if session is None or session.screening_started_at is None:
+            return [], "screening_not_started"
+        if urlsplit(self.settings.langfuse_base_url).hostname not in LOCAL_LANGFUSE_HOSTS:
+            return [], "local_langfuse_required"
+        try:
+            async with asyncio.timeout(TRANSCRIPT_READ_SECONDS):
+                turns = await self.screenings.transcript_since(
+                    attempt, session.screening_started_at, limit=MAX_TRANSCRIPT_TURNS + 1
+                )
+        except (DatabaseError, TimeoutError, ValidationError):
+            logger.warning("langfuse_transcript_read_failed", extra={"attempt_id": str(attempt.id)})
+            return [], "unavailable"
+        return turns, "captured"
+
+    async def run_stream(
+        self,
+        websocket: WebSocket,
+        attempt: Attempt,
+        stream_id: str,
+        observation: Observation | None,
+    ) -> None:
+        plivo, call_id = self.plivo, attempt.provider_call_id
+        assert plivo is not None and call_id is not None
         carrier_end = asyncio.Event()
         self.active[attempt.id] = carrier_end
         session: ScreeningSession | None = None
@@ -77,9 +130,9 @@ class FlowsCallService(CallService):
             else:
                 logger.info("hangup_accepted", extra={"attempt_id": attempt_id})
 
-        async def flush() -> None:
+        async def flush(snapshot: dict[str, object] | None = None) -> None:
             try:
-                await self.attempts.save_trace(attempt, "live", trace.snapshot())
+                await self.attempts.save_trace(attempt, "live", snapshot or trace.snapshot())
             except DatabaseError:
                 logger.warning("call_trace_write_failed", extra={"attempt_id": attempt_id})
 
@@ -93,6 +146,15 @@ class FlowsCallService(CallService):
             stored = await self.voice.read()
             session = await self.new_session(attempt)
             config = session.snapshot.config
+            annotate(
+                observation,
+                input_fields={
+                    "pipeline": "pipecat_flows",
+                    "language": session.language,
+                    "duration_seconds": config.duration_seconds,
+                    "question_count": len(session.snapshot.questions),
+                },
+            )
             trace.add(
                 "models_selected",
                 models=config.models,
@@ -171,7 +233,8 @@ class FlowsCallService(CallService):
                         "reason_text": reason_text,
                     },
                 )
-                await flush()
+                snapshot = trace.snapshot()
+                await flush(snapshot)
                 closure: dict[str, object] = {"reason": reason, "reason_text": reason_text}
                 partial = None
                 if session is not None:
@@ -194,6 +257,23 @@ class FlowsCallService(CallService):
                 await self.attempts.finish(
                     attempt, outcome, recording=asset, closure=closure, partial=partial
                 )
+                if observation is not None:
+                    turns, transcript_status = await self._trace_turns(attempt, session, reason)
+                    annotate(
+                        observation,
+                        level="ERROR" if outcome == "failed" else None,
+                        status=reason,
+                        outcome=outcome,
+                        turns=session.turn if session else 0,
+                        output=call_output(
+                            trace,
+                            turns,
+                            outcome=outcome,
+                            reason=reason,
+                            transcript_status=transcript_status,
+                        ),
+                    )
+                    export_call_metrics(observation, trace, snapshot)
                 await self.save_carrier_trace(attempt)
             finally:
                 service_logger.removeHandler(trace)

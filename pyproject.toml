@@ -11,6 +11,7 @@ dependencies = [
     "google-auth==2.62.1",
     "google-auth-oauthlib==1.5.0",
     "httpx==0.28.1",
+    "langfuse==4.18.0",
     "msal==1.39.0",
     "olefile==0.47",
     "openai==3.42.1",
@@ -29,16 +30,11 @@ dependencies = [
     "uvicorn[standard]==0.54.0",
 ]
 
-[project.optional-dependencies]
-ocr = [
-    "numpy==2.3.5",
-    "paddleocr==3.7.0",
-    "paddlepaddle==3.3.1",
-]
-
 [project.scripts]
 recruitment-api = "recruitment.cli:api"
 recruitment-worker = "recruitment.cli:worker"
+recruitment-phase2-import = "recruitment.modules.bulk_intake.services.import_existing:main"
+recruitment-phase2-worker = "recruitment.modules.workflow.services.phase2_runner:main"
 
 [build-system]
 requires = ["hatchling==1.27.0"]
@@ -69,7 +65,7 @@ mypy_path = "src"
 exclude = ["alembic", "tests"]
 
 [[tool.mypy.overrides]]
-module = ["pymupdf.*", "paddleocr.*", "paddle.*", "olefile.*", "google.*", "google_auth_oauthlib.*", "msal.*"]
+module = ["pymupdf.*", "olefile.*", "google.*", "google_auth_oauthlib.*", "msal.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

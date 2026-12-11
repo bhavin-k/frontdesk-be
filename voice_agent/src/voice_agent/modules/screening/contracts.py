@@ -290,3 +290,4 @@ class Job(Contract):
     payload: dict[str, str]
     attempt_count: int
     max_attempts: int
+    queue_delay_ms: int | None = None

@@ -83,7 +83,7 @@ async def initialize_database(settings: Settings, schema_path: Path) -> None:
                 "SELECT to_regnamespace('frontdesk'), to_regclass('public.alembic_version')"
             )
         ).fetchone()
-        if row is None or row[1] is not None:
+        if row is None or (row[0] is None and row[1] is not None):
             raise RuntimeError("Refusing to apply the voice baseline to the recruitment database.")
         if row[0] is None:
             await connection.execute(schema_path.read_text(encoding="utf-8-sig"), prepare=False)

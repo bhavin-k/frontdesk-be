@@ -1,0 +1,132 @@
+name: recruitment-phase2
+
+x-runtime: &runtime
+  image: frontdesk-backend:local
+  pull_policy: never
+  env_file:
+    - path: ${FRONTDESK_BACKEND_ENV_FILE:-.env}
+      required: false
+  environment:
+    RECRUITMENT_LOCAL_DOCKER: "true"
+    RECRUITMENT_PROVIDER_MODE: ${FRONTDESK_PROVIDER_MODE:-real}
+    RECRUITMENT_DATABASE_URL: postgresql+psycopg://recruitment_api:${RECRUITMENT_DB_API_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
+    RECRUITMENT_AUTH_DATABASE_URL: postgresql+psycopg://recruitment_auth:${RECRUITMENT_DB_AUTH_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
+    RECRUITMENT_WORKER_DATABASE_URL: postgresql+psycopg://recruitment_worker:${RECRUITMENT_DB_WORKER_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
+    RECRUITMENT_DISPATCHER_DATABASE_URL: postgresql+psycopg://recruitment_dispatcher:${RECRUITMENT_DB_DISPATCHER_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
+    RECRUITMENT_PHASE2_DATABASE_URL: postgresql://frontdesk_recruitment:${FRONTDESK_PHASE2_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
+    RECRUITMENT_PHASE2_ASSET_DIR: /app/.local/documents
+    RECRUITMENT_SARVAM_API_KEY: ${RECRUITMENT_SARVAM_API_KEY:?Set the Sarvam API key in .env.docker}
+    RECRUITMENT_CLAMAV_HOST: clamav
+    RECRUITMENT_CLAMAV_PORT: "3310"
+    RECRUITMENT_DOCUMENT_CONVERTER_URL: http://conversion-gateway:8080
+    RECRUITMENT_PUBLIC_APP_URL: ${APP_BASE_URL:-http://localhost:3100}
+    RECRUITMENT_LANGFUSE_BASE_URL: ${FRONTDESK_LANGFUSE_URL:-http://host.docker.internal:3000}
+    RECRUITMENT_VOICE_AGENT_BASE_URL: ${FRONTDESK_VOICE_AGENT_URL:-http://host.docker.internal:8080}
+  volumes:
+    - ${FRONTDESK_ASSET_DIR:-./.local/phase2-documents}:/app/.local/documents
+  networks:
+    - default
+    - app
+    - conversion-entrypoint
+  restart: unless-stopped
+
+services:
+  frontdesk-postgres:
+    image: pgvector/pgvector:0.8.7-pg16-bookworm
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-frontdesk_voice_dev}
+      POSTGRES_USER: frontdesk_owner
+      POSTGRES_PASSWORD: ${FRONTDESK_POSTGRES_PASSWORD:?Run scripts/configure_docker.py}
+    ports:
+      - "127.0.0.1:${FRONTDESK_POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    networks:
+      - app
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    image: frontdesk-backend:local
+    build: .
+    command: ["python", "scripts/bootstrap_docker_database.py"]
+    environment:
+      RECRUITMENT_MIGRATION_DATABASE_URL: postgresql+psycopg://frontdesk_owner:${FRONTDESK_POSTGRES_PASSWORD_URL:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
+      RECRUITMENT_DB_API_PASSWORD: ${RECRUITMENT_DB_API_PASSWORD:?Run scripts/configure_docker.py}
+      RECRUITMENT_DB_AUTH_PASSWORD: ${RECRUITMENT_DB_AUTH_PASSWORD:?Run scripts/configure_docker.py}
+      RECRUITMENT_DB_WORKER_PASSWORD: ${RECRUITMENT_DB_WORKER_PASSWORD:?Run scripts/configure_docker.py}
+      RECRUITMENT_DB_DISPATCHER_PASSWORD: ${RECRUITMENT_DB_DISPATCHER_PASSWORD:?Run scripts/configure_docker.py}
+      FRONTDESK_PHASE2_PASSWORD: ${FRONTDESK_PHASE2_PASSWORD:?Run scripts/configure_docker.py}
+    networks:
+      - app
+    depends_on:
+      frontdesk-postgres:
+        condition: service_healthy
+
+  clamav:
+    extends:
+      file: compose.phase2.yml
+      service: clamav
+    profiles: !reset []
+
+  document-converter:
+    extends:
+      file: compose.phase2.yml
+      service: document-converter
+
+  conversion-gateway:
+    extends:
+      file: compose.phase2.yml
+      service: conversion-gateway
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  frontdesk-api:
+    <<: *runtime
+    command: ["uvicorn", "recruitment.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    ports:
+      - "127.0.0.1:${FRONTDESK_API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=4).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  worker:
+    <<: *runtime
+    command: ["recruitment-worker"]
+    depends_on: &worker-dependencies
+      frontdesk-api:
+        condition: service_healthy
+      clamav:
+        condition: service_healthy
+      conversion-gateway:
+        condition: service_healthy
+
+  phase2-worker:
+    <<: *runtime
+    command: ["recruitment-phase2-worker"]
+    depends_on: *worker-dependencies
+
+networks:
+  app:
+    name: ${FRONTDESK_DOCKER_NETWORK:-frontdesk-app}
+  conversion:
+    internal: true
+  conversion-entrypoint:
+
+volumes:
+  postgres:
+    external: true
+    name: ${FRONTDESK_POSTGRES_VOLUME:-frontdesk-voice-dev_voice-postgres}
+  clamav-signatures:

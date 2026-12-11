@@ -6,7 +6,7 @@ Connect Gmail or Microsoft mailboxes, start the document services and configure 
 
 Use fake providers and fictional CVs for local testing. Fake mailbox OAuth redirects within the local application, and the dashboard labels fake AI and mailbox modes.
 
-For real OAuth intake, configure `RECRUITMENT_MAILBOX_PROVIDER_MODE=real`, provider registrations, a public HTTPS callback host and the independent credential key ring. Configure `RECRUITMENT_PROVIDER_MODE=real` for AI, local PaddleOCR and ClamAV processing. Production rejects either fake mode.
+For real OAuth intake, configure `RECRUITMENT_MAILBOX_PROVIDER_MODE=real`, provider registrations, a public HTTPS callback host and the independent credential key ring. Configure `RECRUITMENT_PROVIDER_MODE=real` for AI, Sarvam vision and ClamAV processing. Production rejects either fake mode.
 
 The API and worker read `.env` from the backend working directory. Process environment variables take precedence. Dedicated tests use their own database and provider settings. Store provider credentials in the server environment or a secret manager.
 
@@ -111,12 +111,72 @@ docker compose -f compose.phase2.yml up -d
 
 The compose file pins Gotenberg `8.39.0` and Nginx `1.28.0` by digest. A loopback-only gateway on port 8300 forwards conversion and health requests to the internal converter. Gotenberg uses a private internal network, a read-only filesystem and bounded temporary storage. Chromium routes, download-from and outbound webhooks are disabled. See [Gotenberg configuration](https://gotenberg.dev/docs/configuration) for these flags and [the gateway decision](adr/0011-isolated-document-conversion.md) for the network boundary.
 
+For a Phase 2 test, start or reconcile the converter and scanner together and check the gateway.
+
+```powershell
+docker compose --progress plain -f compose.phase2.yml --profile scanner up -d --wait
+Invoke-RestMethod http://127.0.0.1:8300/health
+```
+
 Point `RECRUITMENT_DOCUMENT_CONVERTER_URL` at that private service. Keep it inaccessible from public traffic. The worker converts legacy DOC and DOCX requiring OCR, validates the resulting PDF, scans it and stores it as a PostgreSQL derivative. Originals retain their 10 MB limit; converted PDFs have a 20 MB/100-page limit. Conversion failures enter review.
 
-[Configure PaddleOCR and both LLM stages](ai-configuration.md) before processing real CVs.
+[Configure Sarvam vision and both LLM stages](ai-configuration.md) before processing real CVs.
 
 ## Inspect failures and retention
 
 Use **Integrations**, **Email intake**, **Review queue** and candidate details to inspect progress. The mailbox scheduler catches up every 15 minutes and flags an hour without a successful sync. Workers retry bounded transient failures; expired grants require reauthorization. Processing errors never finalize rejection.
 
 A CV with an unreadable document, invalid profile or failed match remains available for recruiter review. The worker saves successful opening results so retries can resume without rescoring them.
+
+
+## Enable bulk intake on local Docker PostgreSQL
+
+Use the existing pgvector database on port 55432. Verify the pinned voice volume and
+back it up before applying any data import. Apply `database/frontdesk/003_recruitment_access.sql`
+as its schema owner, then set the password for `frontdesk_recruitment` with psql's interactive
+password command. Use that login in `RECRUITMENT_PHASE2_DATABASE_URL`. Point the legacy
+application and auth connections at local PostgreSQL as well. Their existing tables continue to
+serve SMTP and mailbox workflows while Phase 2 uses the shared voice schema.
+Apply `database/frontdesk/004_archive_match_cleanup.sql` as the same owner to enable Archive
+deletion of linked matches and applications without screening history.
+
+Set the private `RECRUITMENT_SARVAM_API_KEY` for Clef, Flash, High, and
+EmbeddingGemma 2. Phase 2 sends redacted search text for embeddings. PostgreSQL stores
+the 768-dimensional results in the existing 1,536-dimensional columns with zero padding.
+The Phase 2 worker queues a refresh of searchable CV and JD revisions with prior
+Ollama embeddings when it starts. The refresh updates the derived vectors and preserves
+previous grades and publication dates.
+Run `uv run --frozen recruitment-phase2-worker` as a separate process. The Review dashboard
+links to bulk intake once Phase 2 is configured.
+
+Run `uv run --frozen recruitment-phase2-import --tenant <uuid> --admin-user <uuid>`
+to reconcile existing identities and openings with a read-only preview. Review the counts
+and collisions, then add `--apply` after taking the backup. Repeat with the same tenant to
+reconcile added records. Once an opening is imported, use Phase 2 to edit its canonical revision.
+
+The import reports candidates without an email for HR review. The current CVs and prior legacy
+application scores remain accessible in the existing dashboard. HR can upload the CV to create
+a searchable Phase 2 revision.
+
+## Trace Phase 2 and voice screening in Langfuse
+
+In the backend `.env`, set `RECRUITMENT_LANGFUSE_PUBLIC_KEY`,
+`RECRUITMENT_LANGFUSE_SECRET_KEY`, and `RECRUITMENT_LANGFUSE_BASE_URL` for the Phase 2 worker.
+In `voice_agent/.env`, set the corresponding `VOICE_AGENT_LANGFUSE_*` values for the
+standalone voice service. Use your project’s regional Cloud URL or the URL of your self-hosted
+Langfuse server. Both services can use the same project. The optional
+`*_LANGFUSE_ENVIRONMENT` separates deployments. Phase 2 defaults to its application
+environment and voice defaults to its `fake` or `live` mode. Restart the worker and voice
+service after configuring keys. Both services run with tracing disabled when keys are absent.
+
+Filter for the `phase2.workflow` or `voice.screening` tag. Phase 2 groups document activity
+by an opaque session identifier and links matching jobs across the durable queue. Its spans show
+queue delay, rendering, Clef decisions, extraction, embeddings, shortlist counts, and whether a
+grade reached HR review. Voice groups dialing, media, and grading by screening. Its media span
+reports measured first-audio and provider timings, and its model usage spans include tokens
+when the provider reports them. Live model usage is aggregated by model. Post-call grading has
+one timed generation per request. Call cost estimates use the existing voice metering rates.
+
+Trace metadata excludes document text and images, CV or JD scores, names and contact details,
+prompts, transcripts, call audio, and recordings. Test the connection with fictional documents
+and a fake screening before using the project for normal traffic.

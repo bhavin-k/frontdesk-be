@@ -18,6 +18,7 @@ from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
 from voice_agent.core.config import SCREENING_TIMEZONE, SECONDS_PER_MINUTE
+from voice_agent.core.observability import annotate, observe
 from voice_agent.modules.screening.acknowledgement import AcknowledgementTool, with_acknowledgement
 from voice_agent.modules.screening.contracts import (
     CloseReason,
@@ -1200,12 +1201,7 @@ class Conversation:
             contract, description = TOOL_SCHEMAS[name]
             properties, required = tool_parameters(contract)
 
-            async def execute(args: FlowArgs, flow: FlowManager) -> Result:
-                if flow.current_node != node or self.session.end_reason is not None:
-                    return {"ok": False, "reason": "stale_node"}, NO_RESPONSE
-                if not self.consume_action(node, name, args):
-                    return {"ok": False, "reason": "superseded_action"}, NO_RESPONSE
-                self._log_action("screening_flow_tool_called", node=node.value, action=name)
+            async def invoke(args: FlowArgs) -> Result:
                 if self._readback_turn == self.session.turn and name not in {
                     "reply_to_question",
                     "withdraw_consent",
@@ -1232,6 +1228,39 @@ class Conversation:
                     return await self._repair(
                         "Use the published tool fields and the recorded answer evidence.",
                     )
+
+            async def execute(args: FlowArgs, flow: FlowManager) -> Result:
+                if flow.current_node != node or self.session.end_reason is not None:
+                    return {"ok": False, "reason": "stale_node"}, NO_RESPONSE
+                if not self.consume_action(node, name, args):
+                    return {"ok": False, "reason": "superseded_action"}, NO_RESPONSE
+                self._log_action("screening_flow_tool_called", node=node.value, action=name)
+                with observe(
+                    f"voice.tool.{name}",
+                    as_type="tool",
+                    input_fields={
+                        "node": node.value,
+                        "turn": self.session.turn,
+                        "argument_fields": sorted(properties.keys() & args.keys()),
+                        "arguments": {
+                            field: args[field]
+                            for field in properties.keys() & args.keys()
+                            if type(args[field]) in {int, bool}
+                        },
+                    },
+                ) as observation:
+                    result, transition = await invoke(args)
+                    accepted = isinstance(result, dict) and result.get("ok") is True
+                    next_node = transition.get("name") if isinstance(transition, dict) else None
+                    annotate(observation, output={"ok": accepted, "next_node": next_node})
+                    self._log_action(
+                        "screening_flow_tool_result",
+                        node=node.value,
+                        action=name,
+                        accepted=accepted,
+                        next_node=next_node,
+                    )
+                    return result, transition
 
             return FlowsFunctionSchema(
                 name,

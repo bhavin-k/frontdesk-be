@@ -87,6 +87,13 @@ async def exercise(tmp_path: Path) -> None:
         evidence = await first.screenings.answer_turns(attempt, [1, *first_answer.evidence_turns])
         assert [item.turn for item in evidence] == first_answer.evidence_turns
         assert evidence[0].text == "I added an index and measured p95 before and after the change."
+        _, transcripts, _, _ = await first.screenings.evidence(attempt.tenant_id, screening)
+        expected = [
+            turn for turn in transcripts[attempt.id] if turn.sequence_no >= evidence[0].turn
+        ]
+        turns = await first.screenings.transcript_since(attempt, expected[0].spoken_at, limit=2)
+        assert len(turns) == 2
+        assert turns == expected[:2]
         await attempts.finish(attempt, "completed")
         await attempts.save_trace(attempt, "live", {"events": [{"event": "test_metric"}]})
         await attempts.save_trace(attempt, "carrier", {"billed_duration": 0})

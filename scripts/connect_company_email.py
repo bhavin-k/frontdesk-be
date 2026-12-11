@@ -8,13 +8,13 @@ from uuid import UUID, uuid4
 from dotenv import dotenv_values
 from sqlalchemy import select
 
-from recruitment.adapters.db.phase2 import Mailbox
-from recruitment.adapters.db.session import Database
-from recruitment.adapters.mail_runtime import MailboxRuntime
+from recruitment.common.services.sqlalchemy_database import Database
 from recruitment.core.config import Settings
-from recruitment.services.auth import Principal
-from recruitment.services.mailboxes import MailboxService
-from recruitment.services.tenancy import TenancyService
+from recruitment.modules.auth.services.auth import Principal
+from recruitment.modules.company.services.tenancy import TenancyService
+from recruitment.modules.email.adapters.mail_runtime import MailboxRuntime
+from recruitment.modules.email.models.phase2 import Mailbox
+from recruitment.modules.email.services.mailboxes import MailboxService
 
 
 def main() -> None:

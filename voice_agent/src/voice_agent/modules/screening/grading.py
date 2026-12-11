@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from voice_agent.adapters.screenings import QuestionGrade, Screenings
 from voice_agent.core.config import SCREENING_TIMEZONE, ProviderName, ReasoningEffort
+from voice_agent.core.observability import annotate, observe, token_usage
 from voice_agent.modules.screening.contracts import (
     AnswerStatus,
     ConfirmedAnswer,
@@ -296,6 +297,46 @@ def local_call_times(
     return local
 
 
+async def propose_grades(
+    provider: GradeProvider,
+    model: str,
+    prompt: str,
+    data: object,
+    *,
+    provider_name: ProviderName,
+    reasoning: ReasoningEffort | None,
+    retry: bool = False,
+) -> tuple[ProposedGrades, dict[str, object]]:
+    with observe(
+        "voice.post_call_grader",
+        model=model,
+        input_fields={"provider": provider_name, "reasoning_effort": reasoning, "retry": retry},
+        provider=provider_name,
+        reasoning_effort=reasoning,
+        retry=retry,
+    ) as observation:
+        result, trace = await provider.propose(model, prompt, data, reasoning=reasoning)
+        annotate(
+            observation,
+            usage=token_usage(trace.get("usage")),
+            output={
+                "proposals": [
+                    {
+                        "question_position": item.position,
+                        "status": item.status,
+                        "awards": item.awards,
+                        "evidence_turns": item.evidence_turns,
+                    }
+                    for item in result.grades
+                ],
+            },
+            estimated_inr=trace.get("estimated_inr"),
+            provider_latency_ms=trace.get("latency_ms"),
+            returned_grades=len(result.grades),
+        )
+        return result, trace
+
+
 async def grade(
     store: Screenings,
     job: Job,
@@ -316,10 +357,12 @@ async def grade(
     trace = None
     if answers and provider:
         windows = answer_evidence(answers, turns)
-        proposals, trace = await provider.propose(
+        proposals, trace = await propose_grades(
+            provider,
             model,
             prompt,
             grading_input(answers, turns, windows, config.joining_policy, call_times_ist),
+            provider_name=config.grader_provider,
             reasoning=config.grader_reasoning,
         )
         returned = {proposal.position for proposal in proposals.grades}
@@ -327,11 +370,14 @@ async def grade(
         if missing:
             positions = {answer.question.position for answer in missing}
             try:
-                extra, retry_trace = await provider.propose(
+                extra, retry_trace = await propose_grades(
+                    provider,
                     model,
                     prompt,
                     grading_input(missing, turns, windows, config.joining_policy, call_times_ist),
+                    provider_name=config.grader_provider,
                     reasoning=config.grader_reasoning,
+                    retry=True,
                 )
                 proposals.grades.extend(
                     proposal for proposal in extra.grades if proposal.position in positions

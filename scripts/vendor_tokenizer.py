@@ -12,7 +12,7 @@ EXPECTED = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
 
 
 def main() -> None:
-    destination = Path(__file__).resolve().parents[1] / "src/recruitment/assets"
+    destination = Path(__file__).resolve().parents[1] / "src/recruitment/common/resources"
     destination.mkdir(parents=True, exist_ok=True)
     content = urllib.request.urlopen(URL, timeout=60).read()
     if hashlib.sha256(content).hexdigest() != EXPECTED:

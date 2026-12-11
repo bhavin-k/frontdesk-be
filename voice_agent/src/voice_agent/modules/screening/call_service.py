@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import WebSocket
+from langfuse import Langfuse
 from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
@@ -16,6 +17,7 @@ from voice_agent.adapters.plivo import TERMINAL_CARRIER_STATES, DialRejected, Pl
 from voice_agent.adapters.screenings import Screenings
 from voice_agent.adapters.voice_settings import VoiceSettings
 from voice_agent.core.config import Settings, india_phone
+from voice_agent.core.observability import annotate, observe
 from voice_agent.modules.screening.contracts import Attempt, Job, Outcome
 from voice_agent.modules.screening.session import ScreeningSession
 from voice_agent.prompts.loader import validate_screening_prompts
@@ -41,6 +43,7 @@ class CallService(ABC):
             plivo,
         )
         self.voice = voice
+        self.telemetry: Langfuse | None = None
         self.active: dict[UUID, asyncio.Event] = {}
 
     async def dial(self, job: Job, attempt_id: UUID) -> None:
@@ -85,17 +88,21 @@ class CallService(ABC):
         if self.plivo is None:
             await self.fake(attempt)
             return
-        try:
-            request_id = await self.plivo.dial(
-                attempt.id, destination, screening.config.duration_seconds
-            )
-        except DialRejected:
-            await self.attempts.finish(attempt, "failed")
-            return
-        except (httpx.HTTPError, ValidationError):
-            logger.info("dial_outcome_unknown", extra={"attempt_id": str(attempt.id)})
-        else:
-            await self.attempts.note_request(attempt, request_id)
+        with observe("voice.carrier_dial", as_type="tool", provider="plivo") as observation:
+            try:
+                request_id = await self.plivo.dial(
+                    attempt.id, destination, screening.config.duration_seconds
+                )
+            except DialRejected:
+                annotate(observation, level="ERROR", status="dial_rejected")
+                await self.attempts.finish(attempt, "failed")
+                return
+            except (httpx.HTTPError, ValidationError):
+                annotate(observation, level="WARNING", status="dial_outcome_unknown")
+                logger.info("dial_outcome_unknown", extra={"attempt_id": str(attempt.id)})
+            else:
+                await self.attempts.note_request(attempt, request_id)
+                annotate(observation, output={"submitted": True})
         await self.attempts.schedule_reconciliation(attempt)
 
     async def reconcile(self, job: Job, attempt_id: UUID) -> bool:
@@ -107,10 +114,16 @@ class CallService(ABC):
             return True
         provider_status = None
         if self.plivo is not None and attempt.provider_call_id:
-            try:
-                provider_status = await self.plivo.status(attempt.provider_call_id)
-            except (httpx.HTTPError, ValueError):
-                logger.warning("carrier_status_unavailable", extra={"attempt_id": str(attempt.id)})
+            with observe(
+                "voice.carrier_status", as_type="retriever", provider="plivo"
+            ) as observation:
+                try:
+                    provider_status = await self.plivo.status(attempt.provider_call_id)
+                except (httpx.HTTPError, ValueError):
+                    annotate(observation, level="WARNING", status="carrier_status_unavailable")
+                    logger.warning(
+                        "carrier_status_unavailable", extra={"attempt_id": str(attempt.id)}
+                    )
         if provider_status == "active":
             return True
         if provider_status is not None and provider_status in TERMINAL_CARRIER_STATES:

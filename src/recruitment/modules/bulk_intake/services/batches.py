@@ -1,0 +1,238 @@
+import hashlib
+from pathlib import PurePath
+from uuid import UUID
+
+from psycopg import sql
+from psycopg.types.json import Jsonb
+
+from recruitment.common.models.database import Row
+from recruitment.common.models.pagination import PageQuery, page_order, page_result
+from recruitment.common.services.database import LocalAssets, SharedDatabase, lock
+from recruitment.core.errors import AppError
+from recruitment.modules.audit.models.events import AuditEvent, append
+from recruitment.modules.bulk_intake.models.records import (
+    BATCH_EVENT,
+    JOB_PREFIX,
+    enqueue,
+    manifest_id,
+    missing,
+    read_asset,
+    read_batch,
+    update_asset,
+)
+from recruitment.modules.bulk_intake.schemas.batch import CreateBatch
+from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
+from recruitment.modules.candidates.models.profiles import normalize_phone
+from recruitment.modules.document_processing.adapters.documents import DOCX, MAX_BYTES, PDF
+
+MIME_BY_EXT = {".pdf": PDF, ".docx": DOCX}
+
+
+class BulkIntake:
+    def __init__(self, database: SharedDatabase, storage: LocalAssets) -> None:
+        self.database = database
+        self.storage = storage
+
+    def create(self, identity: ActorIdentity, request: CreateBatch) -> Row:
+        manifest = request.model_dump(mode="json")
+        tenant = identity.tenant_id
+        with self.database.transaction() as connection:
+            actor = ensure_member(connection, identity)
+            lock(connection, f"phase2-batch:{tenant}:{request.id}")
+            append(
+                connection,
+                AuditEvent(
+                    request.id, tenant, actor, BATCH_EVENT, "document_batch", request.id, manifest
+                ),
+            )
+            saved = read_batch(connection, tenant, request.id)["after_data"]
+            if saved != manifest:
+                raise AppError("IDEMPOTENCY_CONFLICT", "A different batch uses this ID.", 409)
+        return self.batch(tenant, request.id)
+
+    def batch(self, tenant: UUID, batch: UUID) -> Row:
+        with self.database.transaction() as connection:
+            manifest = read_batch(connection, tenant, batch)["after_data"]
+            assets = connection.execute(
+                """SELECT id, metadata FROM frontdesk.assets
+                   WHERE tenant_id = %s AND metadata->>'phase2_batch' = %s
+                   """,
+                (tenant, str(batch)),
+            ).fetchall()
+        states = {str(row["id"]): row["metadata"] for row in assets}
+        files = []
+        for index, descriptor in enumerate(manifest["files"]):
+            file = str(manifest_id(batch, index))
+            state = states.get(file, {})
+            issue = descriptor_issue(descriptor)
+            files.append(
+                {
+                    "id": file,
+                    "name": "Deleted file"
+                    if state.get("status") == "deleted"
+                    else descriptor["name"],
+                    "status": state.get("status", "rejected" if issue else "awaiting_upload"),
+                    "code": state.get("code", issue),
+                    "retryable": state.get("retryable", False),
+                    "revision_id": state.get("revision_id"),
+                    "opening_id": state.get("opening_id"),
+                }
+            )
+        return {"id": batch, "kind": manifest["kind"], "files": files}
+
+    def recent(self, tenant: UUID) -> list[Row]:
+        with self.database.transaction() as connection:
+            return connection.execute(
+                """SELECT id,occurred_at,after_data->>'kind' AS kind,
+                          jsonb_array_length(after_data->'files') AS file_count
+                   FROM frontdesk.audit_events WHERE tenant_id=%s AND event_type=%s
+                   ORDER BY occurred_at DESC,id DESC LIMIT 30""",
+                (tenant, BATCH_EVENT),
+            ).fetchall()
+
+    def recent_page(self, tenant: UUID, filters: PageQuery) -> Row:
+        with self.database.transaction() as connection:
+            return page_result(
+                connection,
+                sql.SQL("""SELECT id,occurred_at,after_data->>'kind' AS kind,
+                                  jsonb_array_length(after_data->'files') AS file_count
+                           FROM frontdesk.audit_events WHERE tenant_id=%s AND event_type=%s"""),
+                (tenant, BATCH_EVENT),
+                page_order("occurred_at", filters.direction),
+                filters.limit,
+                filters.offset,
+            )
+
+    def upload(self, identity: ActorIdentity, batch: UUID, file: UUID, content: bytes) -> Row:
+        tenant = identity.tenant_id
+        with self.database.transaction() as connection:
+            actor = ensure_member(connection, identity)
+            manifest = read_batch(connection, tenant, batch)["after_data"]
+            descriptor = next(
+                (
+                    item
+                    for index, item in enumerate(manifest["files"])
+                    if manifest_id(batch, index) == file
+                ),
+                None,
+            )
+            if descriptor is None:
+                raise missing()
+            if descriptor_issue(descriptor) or len(content) != descriptor["size"]:
+                raise AppError("FILE_SIZE_OR_TYPE", "Upload the PDF or DOCX selected for this row.")
+            fingerprint = hashlib.sha256(content).digest()
+            lock(connection, f"phase2-file:{tenant}:{file}")
+            existing = connection.execute(
+                "SELECT sha256 FROM frontdesk.assets WHERE tenant_id = %s AND id = %s",
+                (tenant, file),
+            ).fetchone()
+            if existing:
+                if existing["sha256"] != fingerprint:
+                    raise AppError("IDEMPOTENCY_CONFLICT", "This row already contains a file.", 409)
+            else:
+                mime_type = MIME_BY_EXT[PurePath(descriptor["name"]).suffix.casefold()]
+                kind = manifest["kind"]
+                try:
+                    self.storage.write(tenant, file, content)
+                except OSError as exc:
+                    raise AppError(
+                        "ASSET_STORAGE", "The document could not be stored.", 503
+                    ) from exc
+                connection.execute(
+                    """INSERT INTO frontdesk.assets
+                       (tenant_id,id,kind,storage_backend,bucket,object_key,original_filename,
+                        mime_type,byte_length,sha256,metadata,retention_expires_at)
+                       SELECT id,%s,%s,'local','phase2',%s,%s,%s,%s,%s,%s,
+                              now() + candidate_retention_days * interval '1 day'
+                       FROM frontdesk.tenants WHERE id = %s""",
+                    (
+                        file,
+                        kind,
+                        f"{tenant}/{file}",
+                        descriptor["name"],
+                        mime_type,
+                        len(content),
+                        fingerprint,
+                        Jsonb(
+                            {
+                                "phase2_batch": str(batch),
+                                "status": "queued",
+                                "member_id": str(actor),
+                            }
+                        ),
+                        tenant,
+                    ),
+                )
+                enqueue(
+                    connection,
+                    tenant,
+                    "index_jd" if kind == "jd" else "match_cv",
+                    f"parse:{file}",
+                    {"action": "parse", "file": str(file)},
+                )
+        return self.batch(tenant, batch)
+
+    def details(self, tenant: UUID, file: UUID) -> Row:
+        with self.database.transaction() as connection:
+            row = read_asset(connection, tenant, file)
+        metadata = row["metadata"]
+        return {
+            "id": file,
+            "kind": row["kind"],
+            "name": row["original_filename"],
+            "batch_id": metadata.get("phase2_batch"),
+            "page_count": len(metadata.get("pages", [])),
+            "phone_e164": (
+                normalize_phone((metadata.get("facts") or {}).get("phone") or "") or None
+                if row["kind"] == "cv"
+                else None
+            ),
+            **{
+                field: metadata.get(field)
+                for field in (
+                    "status",
+                    "code",
+                    "retryable",
+                    "facts",
+                    "pages",
+                    "revision_id",
+                    "opening_id",
+                )
+            },
+        }
+
+    def retry(self, tenant: UUID, file: UUID) -> Row:
+        with self.database.transaction() as connection:
+            lock(connection, f"phase2-tenant:{tenant}")
+            asset = read_asset(connection, tenant, file, for_update=True)
+            if asset["metadata"].get("retryable") is True:
+                failed_job = asset["metadata"].get("failed_job") or f"parse:{file}"
+                job = connection.execute(
+                    """UPDATE frontdesk.workflow_jobs
+                       SET status='queued', run_at=now(), attempt_count=0,
+                           completed_at=NULL, last_error_code=NULL, updated_at=now()
+                       WHERE tenant_id=%s AND dedupe_key=%s AND status='failed'
+                       RETURNING id""",
+                    (tenant, f"{JOB_PREFIX}{failed_job}"),
+                ).fetchone()
+                if job is not None:
+                    if failed_job.startswith("publish:"):
+                        status = "publishing"
+                    elif failed_job.startswith(("index-cv:", "retrieve-cv:", "rematch-cv:")):
+                        status = "matching"
+                    else:
+                        status = "queued"
+                    update_asset(
+                        connection, tenant, file, status=status, code=None, retryable=False
+                    )
+        return self.details(tenant, file)
+
+
+def descriptor_issue(file: Row) -> str | None:
+    if file["size"] == 0:
+        return "EMPTY_DOCUMENT"
+    if file["size"] > MAX_BYTES:
+        return "FILE_SIZE"
+    if PurePath(file["name"]).suffix.casefold() not in MIME_BY_EXT:
+        return "UNSUPPORTED_FILE"
+    return None
