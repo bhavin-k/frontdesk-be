@@ -23,20 +23,28 @@ MATCHES = """
       r.source_asset_id AS cv_file_id,j.source_asset_id AS jd_file_id,
       (r.is_searchable AND j.is_searchable AND o.status='open'
                 AND (o.deadline_at IS NULL OR o.deadline_at>now())) AS active,
-      decision.value AS decision,decision.value IS NOT NULL AS decided
+      decision.value AS decision,decision.value IS NOT NULL AS decided,
+      decision.source AS decision_source
     FROM frontdesk.cv_matches m
     JOIN frontdesk.resume_revisions r ON (r.tenant_id,r.id)=(m.tenant_id,m.resume_revision_id)
     JOIN frontdesk.job_revisions j ON (j.tenant_id,j.id)=(m.tenant_id,m.job_revision_id)
     JOIN frontdesk.job_openings o ON (o.tenant_id,o.id)=(j.tenant_id,j.opening_id)
     JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(r.tenant_id,r.candidate_id)
     LEFT JOIN LATERAL (
-        SELECT after_data->>'decision' AS value FROM frontdesk.audit_events a
+        SELECT after_data->>'decision' AS value,after_data->>'source' AS source
+        FROM frontdesk.audit_events a
         WHERE a.tenant_id=m.tenant_id AND a.event_type='phase2.match.decided'
           AND a.after_data->>'cv'=m.resume_revision_id::text
           AND a.after_data->>'jd'=m.job_revision_id::text LIMIT 1
     ) decision ON true
     WHERE m.tenant_id=%s AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
 """
+
+
+def _review_action(row: Row) -> Literal["queue", "manual_review"] | None:
+    if row["status"] != "scored" or row["score"] is None or not row["active"] or row["decided"]:
+        return None
+    return "queue" if enters_review(row["score"]) else "manual_review"
 
 
 class HRReview:
@@ -112,13 +120,9 @@ class HRReview:
             ).fetchone()
         if row is None:
             raise missing()
-        row["actionable"] = (
-            row["status"] == "scored"
-            and row["score"] is not None
-            and row["active"]
-            and not row["decided"]
-            and enters_review(row["score"])
-        )
+        action = _review_action(row)
+        row["actionable"] = action == "queue"
+        row["manual_accept_available"] = action == "manual_review"
         return row
 
     def decide(self, identity: ActorIdentity, cv: UUID, jd: UUID, decision: DecideMatch) -> Row:
@@ -143,12 +147,13 @@ class HRReview:
             ).fetchone()
             if not row:
                 raise missing()
-            if (
-                row["status"] != "scored"
-                or not enters_review(row["score"])
-                or not pair_is_current(connection, tenant, cv, jd)
-            ):
-                raise AppError("MATCH_NOT_ELIGIBLE", "This match is no longer in HR review.", 409)
+            source = "manual_review" if decision.manual_review else "queue"
+            if decision.manual_review and decision.decision != "accept":
+                raise AppError("INVALID_MANUAL_DECISION", "Manual review can only shortlist.", 422)
+            if _review_action(row) != source or not pair_is_current(connection, tenant, cv, jd):
+                raise AppError(
+                    "MATCH_NOT_ELIGIBLE", "This match is unavailable for this decision.", 409
+                )
             application_id = None
             if decision.decision == "accept":
                 app = connection.execute(
@@ -181,6 +186,7 @@ class HRReview:
                 "jd": str(jd),
                 "application_id": application_id,
                 "score": str(row["score"]),
+                "source": source,
             }
             result = append(
                 connection,

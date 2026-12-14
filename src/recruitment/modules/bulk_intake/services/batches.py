@@ -23,6 +23,7 @@ from recruitment.modules.bulk_intake.models.records import (
 from recruitment.modules.bulk_intake.schemas.batch import CreateBatch
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.candidates.models.profiles import normalize_phone
+from recruitment.modules.cv_matching.schemas.assessment import documented_experience
 from recruitment.modules.document_processing.adapters.documents import DOCX, MAX_BYTES, PDF
 
 MIME_BY_EXT = {".pdf": PDF, ".docx": DOCX}
@@ -186,6 +187,9 @@ class BulkIntake:
                 normalize_phone((metadata.get("facts") or {}).get("phone") or "") or None
                 if row["kind"] == "cv"
                 else None
+            ),
+            "experience": (
+                documented_experience(metadata.get("facts")) if row["kind"] == "cv" else None
             ),
             **{
                 field: metadata.get(field)

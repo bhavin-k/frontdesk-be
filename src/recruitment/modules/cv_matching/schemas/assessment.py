@@ -1,9 +1,9 @@
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from recruitment.modules.document_processing.schemas.documents import (
     Contract,
@@ -16,11 +16,15 @@ FINAL_CANDIDATES = 5
 REVIEW_THRESHOLD = Decimal("75.00")
 EXPERIENCE_GRACE = 6
 SCORE_PRECISION = Decimal("0.01")
+MAX_UNRELATED_ROLE_PERCENT = 29
+MIN_TRANSFERABLE_ROLE_OVERLAP = 50
+MIN_CLEAR_ROLE_OVERLAP = 70
+RoleAlignment = Literal["equivalent", "related", "adjacent", "unrelated", "uncertain"]
 
 
 class RoleAssessment(Contract):
     revision_id: UUID
-    role: Literal["equivalent", "related", "adjacent", "unrelated", "uncertain"]
+    role: RoleAlignment
     percent: int = Field(ge=0, le=100)
     rationale: str
     relevant_employment: list[int]
@@ -30,10 +34,22 @@ class RoleAssessments(Contract):
     items: list[RoleAssessment]
 
 
+def role_for_matching(assessment: RoleAssessment) -> RoleAlignment:
+    if assessment.role != "unrelated":
+        return assessment.role
+    if assessment.percent >= MIN_TRANSFERABLE_ROLE_OVERLAP and assessment.relevant_employment:
+        return "related" if assessment.percent >= MIN_CLEAR_ROLE_OVERLAP else "adjacent"
+    if assessment.percent <= MAX_UNRELATED_ROLE_PERCENT and not assessment.relevant_employment:
+        return "unrelated"
+    return "uncertain"
+
+
 class ProjectAssessment(Contract):
     revision_id: UUID
     depth: Literal["concrete", "partial", "unsupported"]
     rationale: str
+    project_index: int | None = Field(default=None, ge=0)
+    role_percent: int | None = Field(default=None, ge=0, le=100)
 
 
 class ProjectAssessments(Contract):
@@ -79,6 +95,19 @@ def documented_months(
             continue
         months.update(range(start, end))
     return len(months), uncertain
+
+
+def documented_experience(data: object) -> dict[str, int | bool] | None:
+    if data is None:
+        return None
+    try:
+        facts = DocumentFacts.model_validate(data)
+    except ValidationError:
+        return None
+    if not facts.employment:
+        return None
+    months, uncertain = documented_months(facts, datetime.now(UTC).date())
+    return {"months": months, "dates_incomplete": uncertain}
 
 
 def eligible_experience(

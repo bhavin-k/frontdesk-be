@@ -8,6 +8,7 @@ from recruitment.modules.bulk_intake.models.records import missing
 from recruitment.modules.bulk_intake.schemas.catalog import CVCatalogQuery
 from recruitment.modules.candidates.models.profiles import normalize_phone
 from recruitment.modules.cv_matching.models.match_runs import match_runs
+from recruitment.modules.cv_matching.schemas.assessment import documented_experience
 
 ACCEPTED_OPENINGS = sql.SQL("""
     SELECT jsonb_agg(
@@ -87,6 +88,7 @@ def cv_revision(connection: Connection, tenant: UUID, revision: UUID) -> Row:
         raise missing()
     row["kind"] = "cv"
     row["phone_e164"] = normalize_phone((row["facts"] or {}).get("phone") or "") or None
+    row["experience"] = documented_experience(row["facts"])
     runs = match_runs(connection, tenant, revision, cv=True)
     row["match_run"] = runs[0] if runs else None
     return row

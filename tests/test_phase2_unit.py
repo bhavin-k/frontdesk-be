@@ -13,10 +13,14 @@ from recruitment.modules.cv_matching.adapters.embeddings import (
     padded_vector,
 )
 from recruitment.modules.cv_matching.schemas.assessment import (
+    MatchGrade,
     RoleAssessment,
+    documented_experience,
     eligible_experience,
     enters_review,
+    role_for_matching,
 )
+from recruitment.modules.cv_matching.services.matching import facts_for, verify_grade_evidence
 from recruitment.modules.document_processing.adapters.documents import PDF
 from recruitment.modules.document_processing.schemas.documents import DocumentFacts, Employment
 from recruitment.modules.document_processing.services.render_process import (
@@ -96,6 +100,103 @@ def test_only_a_persisted_score_above_75_enters_review():
     assert not enters_review(Decimal("75.00"))
     assert not enters_review(Decimal("75.004"))
     assert enters_review(Decimal("75.01"))
+
+
+@pytest.mark.parametrize(
+    ("model_role", "score", "relevant_employment", "expected"),
+    [
+        ("unrelated", 0, [], "unrelated"),
+        ("unrelated", 0, [0], "uncertain"),
+        ("unrelated", 29, [], "unrelated"),
+        ("unrelated", 30, [0], "uncertain"),
+        ("unrelated", 49, [0], "uncertain"),
+        ("unrelated", 50, [0], "adjacent"),
+        ("unrelated", 62, [0, 1], "adjacent"),
+        ("unrelated", 62, [], "uncertain"),
+        ("unrelated", 69, [0], "adjacent"),
+        ("unrelated", 70, [0], "related"),
+        ("unrelated", 80, [0, 1], "related"),
+        ("unrelated", 85, [0], "related"),
+        ("unrelated", 85, [], "uncertain"),
+        ("equivalent", 92, [0], "equivalent"),
+        ("uncertain", 75, [0], "uncertain"),
+    ],
+)
+def test_contradictory_role_label_cannot_veto_strong_overlap(
+    model_role, score, relevant_employment, expected
+):
+    assessment = RoleAssessment(
+        revision_id=uuid4(),
+        role=model_role,
+        percent=score,
+        rationale="Assess the work described in the CV.",
+        relevant_employment=relevant_employment,
+    )
+    assert role_for_matching(assessment) == expected
+
+
+def test_canonical_documented_experience_counts_overlaps_once_and_flags_unclear_dates():
+    cv = facts(
+        employment=[
+            employment("2024-01", "2024-04"),
+            employment("2024-03", "2024-06"),
+            employment("2024-07", None),
+        ]
+    )
+    assert documented_experience(cv.model_dump()) == {"months": 5, "dates_incomplete": True}
+    assert documented_experience(facts().model_dump()) is None
+
+
+def test_existing_cv_uses_visible_dates_when_extraction_missed_them():
+    engineer = employment(None, None).model_copy(update={"role": "Software Engineer"})
+    intern = engineer.model_copy(update={"role": "Software Engineer Intern"})
+    cv = facts(employment=[engineer, intern])
+    page_text = (
+        "Experience\nSoftware Engineer            Jul 2026 - Present\nBuilt REST APIs\n"
+        "Software Engineer Intern\nJan 2026 – Jul 2026\nBuilt REST APIs"
+    )
+    row = {
+        "candidate_id": uuid4(),
+        "extracted_data": {"facts": cv.model_dump(), "pages": [{"number": 1, "text": page_text}]},
+    }
+    resolved = facts_for(row)
+    first, second = resolved.employment
+    assert (first.start_month, first.end_month, first.current) == ("2026-07", None, True)
+    assert (second.start_month, second.end_month, second.current) == ("2026-01", "2026-07", False)
+    assert first.evidence.quote in page_text and second.evidence.quote in page_text
+    role = RoleAssessment(
+        revision_id=uuid4(),
+        role="related",
+        percent=85,
+        rationale="Both roles documented API work.",
+        relevant_employment=[0, 1],
+    )
+    status, evidence = eligible_experience(
+        resolved, facts(minimum_months=12), role, date(2026, 12, 14)
+    )
+    assert status == "pass" and evidence["total_months"] == 11
+    ambiguous_header = "\nSoftware Engineer            Jan 2024 - Apr 2024"
+    row["extracted_data"]["pages"][0]["text"] += ambiguous_header
+    assert facts_for(row).employment[0].start_month is None
+
+
+def test_grade_keeps_grounded_quotes_and_requires_source_evidence():
+    grade = MatchGrade.model_validate(
+        {
+            "score": "78.25",
+            "reason": "Documented API work.",
+            "evidence": [
+                {"page": 1, "quote": "Designed an async backend"},
+                {"page": 2, "quote": "Built REST APIs"},
+            ],
+            "gaps": [],
+        }
+    )
+    verified = verify_grade_evidence(grade, {1: "CV Overview", 2: "Built REST APIs for orders"})
+    assert verified.score == grade.score
+    assert [(item.page, item.quote) for item in verified.evidence] == [(2, "Built REST APIs")]
+    with pytest.raises(ProviderError, match="UNSUPPORTED_GRADE_EVIDENCE"):
+        verify_grade_evidence(grade, {1: "Built REST APIs for orders"})
 
 
 def test_pdf_preview_uses_visible_page_coordinates_only():

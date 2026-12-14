@@ -46,7 +46,12 @@ from recruitment.modules.cv_matching.schemas.assessment import (
     ProjectAssessments,
     RoleAssessments,
 )
-from recruitment.modules.cv_matching.services.matching import Matcher, query_terms
+from recruitment.modules.cv_matching.services.matching import (
+    GRADE_RUBRIC_VERSION,
+    Matcher,
+    query_terms,
+    save_pairs,
+)
 from recruitment.modules.cv_matching.services.rematch import request_rematch
 from recruitment.modules.document_processing.adapters.documents import PDF
 from recruitment.modules.hr_review.schemas.decision import DecideMatch
@@ -67,7 +72,19 @@ class Documents:
         document = (
             facts(minimum_months=36, relevant_months=36)
             if kind == "jd"
-            else facts(phone="+91 98765 43210", employment=[employment("2021-01", "2024-01")])
+            else facts(
+                phone="+91 98765 43210",
+                employment=[employment("2021-01", "2024-01")],
+                projects=[
+                    {
+                        "name": "Order tracking",
+                        "contribution": "Designed order endpoints",
+                        "implementation": "Built REST APIs",
+                        "outcome": "Orders tracked",
+                        "evidence": {"page": 1, "quote": "Built REST APIs"},
+                    }
+                ],
+            )
         )
         return document, [Page(number=1, text="Built REST APIs")]
 
@@ -82,6 +99,9 @@ class Embeddings:
 
 
 class Decisions(SarvamDocuments):
+    role_label = "equivalent"
+    role_percent = 95
+
     def generate(self, result, instruction, content, **options):
         import json
 
@@ -92,8 +112,8 @@ class Decisions(SarvamDocuments):
                     "items": [
                         {
                             "revision_id": item["revision_id"],
-                            "role": "equivalent",
-                            "percent": 95,
+                            "role": self.role_label,
+                            "percent": self.role_percent,
                             "rationale": "Equivalent API work.",
                             "relevant_employment": [0],
                         }
@@ -109,6 +129,8 @@ class Decisions(SarvamDocuments):
                             "revision_id": item["revision_id"],
                             "depth": "concrete",
                             "rationale": "API ownership.",
+                            "project_index": 0,
+                            "role_percent": 80,
                         }
                         for item in data["compare"]
                     ]
@@ -124,6 +146,11 @@ class Decisions(SarvamDocuments):
                 "gaps": [],
             }
         )
+
+
+class ContradictoryRoleDecisions(Decisions):
+    role_label = "unrelated"
+    role_percent = 0
 
 
 @pytest.fixture
@@ -201,12 +228,13 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
     storage = LocalAssets(tmp_path)
     intake = BulkIntake(database, storage)
     reviews = HRReview(database)
+    model = ContradictoryRoleDecisions(None, 1)
     worker = JobWorker(
         database,
         storage,
         Documents(),
         Embeddings(),
-        Matcher(database, Decisions(None, 1), Embeddings()),
+        Matcher(database, model, Embeddings()),
     )
 
     def upload(kind, name):
@@ -238,6 +266,7 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
     file, info = upload("cv", "candidate.pdf")
     assert info["status"] == "identity_review"
     assert info["phone_e164"] == "+919876543210"
+    assert info["experience"] == {"months": 36, "dates_incomplete": False}
     cv_revision_id = CandidateIntake(database).confirm(
         owner.tenant_id, file, ConfirmIdentity(name="Candidate Person", email="cv@example.com")
     )
@@ -252,11 +281,18 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
     assert worker.run_once()
     (result,) = reviews.matches(owner.tenant_id, 20, 0)
     assert float(result["score"]) == 75.01
+    assert result["evidence"][0]["role"] == "related"
+    assert result["evidence"][0]["model_role"] == "unrelated"
+    assert result["evidence"][0]["model_role_percent"] == 0
+    assert result["evidence"][0]["role_evidence"] == "project"
+    assert result["evidence"][0]["role_citation"] == {"page": 1, "quote": "Built REST APIs"}
     assert not reviews.matches(other.tenant_id, 20, 0)
     cv, jd = result["resume_revision_id"], result["job_revision_id"]
     assert cv == cv_revision_id
     with database.transaction() as connection:
-        finished = cv_revision(connection, owner.tenant_id, cv)["match_run"]
+        detail = cv_revision(connection, owner.tenant_id, cv)
+        assert detail["experience"] == info["experience"]
+        finished = detail["match_run"]
         assert (finished["status"], finished["graded"], finished["matched"]) == ("complete", 1, 1)
         assert finished["completed_at"] >= finished["started_at"]
         assert not match_runs(connection, other.tenant_id, cv, cv=True)
@@ -272,6 +308,10 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
         below_cutoff = match_runs(connection, owner.tenant_id, cv, cv=True)[0]
         assert (below_cutoff["graded"], below_cutoff["matched"], below_cutoff["ready"]) == (1, 0, 0)
     assert not reviews.matches(owner.tenant_id, 20, 0)
+    boundary_match = reviews.details(owner.tenant_id, cv, jd)
+    assert not boundary_match["actionable"] and boundary_match["manual_accept_available"]
+    with pytest.raises(AppError, match="unavailable"):
+        reviews.decide(owner, cv, jd, action)
     with database.transaction() as connection:
         connection.execute(
             "UPDATE frontdesk.cv_matches SET score=75.01 WHERE tenant_id=%s", (owner.tenant_id,)
@@ -333,7 +373,15 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
     assert historical["decided"]
     assert historical["title"] == "Backend Engineer"
 
+    model.role_percent = 62
     with database.transaction() as connection:
+        save_pairs(
+            connection,
+            owner.tenant_id,
+            [],
+            [(cv, revision, {"kind": "retrieval", "rank": 1, "role": "uncertain"})],
+            reverse=False,
+        )
         request = uuid4()
         queued_rematch = request_rematch(connection, owner, cv, request)
         assert request_rematch(connection, owner, cv, request) == queued_rematch
@@ -354,6 +402,8 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
         owner.tenant_id, 20, 0, mode="history", cv=cv, run=queued_rematch["id"]
     )["items"]
     assert fresh_pair["job_revision_id"] == revision
+    assert fresh_pair["evidence"][0]["role"] == "adjacent"
+    assert fresh_pair["rubric_version"] == GRADE_RUBRIC_VERSION
     assert reviews.details(owner.tenant_id, cv, jd)["decision"] == "accept"
     with database.transaction() as connection:
         latest = match_runs(connection, owner.tenant_id, cv, cv=True)[0]
@@ -400,6 +450,33 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
     assert intake.recent_page(owner.tenant_id, PageQuery(limit=1, offset=3))["total"] == 3
 
     with database.transaction() as connection:
+        connection.execute(
+            "UPDATE frontdesk.cv_matches SET score=65 WHERE tenant_id=%s AND job_revision_id=%s",
+            (owner.tenant_id, next_revision),
+        )
+    low_grade = reviews.details(owner.tenant_id, cv, next_revision)
+    assert not low_grade["actionable"] and low_grade["manual_accept_available"]
+    assert not reviews.matches_page(owner.tenant_id, 20, 0, jd=next_revision)["items"]
+    manual = DecideMatch(decision="accept", reason="Technical review passed.", manual_review=True)
+    with pytest.raises(AppError, match="not found"):
+        reviews.decide(other, cv, next_revision, manual)
+    manual_reject = DecideMatch(
+        decision="reject", reason="Insufficient evidence.", manual_review=True
+    )
+    with pytest.raises(AppError, match="only shortlist"):
+        reviews.decide(owner, cv, next_revision, manual_reject)
+    result = reviews.decide(owner, cv, next_revision, manual)
+    assert reviews.decide(owner, cv, next_revision, manual) == result
+    assert result["reason"] == "Technical review passed."
+    assert result["actor_member_id"] == owner.member_id
+    assert result["after_data"]["source"] == "manual_review"
+    assert result["after_data"]["score"] == "65.00"
+    shortlisted = reviews.details(owner.tenant_id, cv, next_revision)
+    assert shortlisted["score"] == low_grade["score"] and shortlisted["decision"] == "accept"
+    assert not shortlisted["manual_accept_available"]
+    assert shortlisted["decision_source"] == "manual_review"
+
+    with database.transaction() as connection:
         pending = request_rematch(connection, owner, cv, uuid4())
     lease = worker.claim()
     assert lease is not None and lease.id == pending["id"]
@@ -419,7 +496,7 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
         assert (cv_impact["can_delete"], cv_impact["matches"], cv_impact["applications"]) == (
             True,
             3,
-            1,
+            2,
         )
         with pytest.raises(AppError, match="changed"):
             request_deletion(connection, owner, "cv", file, NO_LINKS)
@@ -444,15 +521,13 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
         )
     assert worker.run_once()
     with database.transaction() as connection:
-        assert cv_revision(connection, owner.tenant_id, cv)["accepted"] == []
-        assert (
-            connection.execute(
-                "SELECT stage FROM frontdesk.applications WHERE tenant_id=%s", (owner.tenant_id,)
-            ).fetchall()
-            == []
-        )
+        (remaining_shortlist,) = cv_revision(connection, owner.tenant_id, cv)["accepted"]
+        assert remaining_shortlist["job_revision_id"] == str(next_revision)
+        assert connection.execute(
+            "SELECT stage FROM frontdesk.applications WHERE tenant_id=%s", (owner.tenant_id,)
+        ).fetchall() == [{"stage": "shortlisted"}]
         assert JobIndex(database).draft(owner.tenant_id, next_job)["published"]
-        remaining = DeleteConfirmation(confirmed=True, matches=1, applications=0)
+        remaining = DeleteConfirmation(confirmed=True, matches=1, applications=1)
         assert request_deletion(connection, owner, "cv", file, remaining)["status"] == "queued"
     assert worker.run_once()
     assert not storage.path(owner.tenant_id, file).exists()

@@ -21,6 +21,9 @@ from recruitment.modules.document_processing.schemas.documents import (
     PageTranscript,
 )
 from recruitment.modules.document_processing.services.document_processing import prepare_pdf
+from recruitment.modules.document_processing.services.employment_dates import (
+    recover_employment_dates,
+)
 from recruitment.modules.document_processing.services.render_process import render_pages
 
 TEXT_LAYER_MISMATCH_WORDS = 4
@@ -161,4 +164,8 @@ class DocumentProcessor:
             quote = normalized(citation.quote)
             if not quote or quote not in source.get(citation.page, ""):
                 raise ProviderError("UNSUPPORTED_EXTRACTION_EVIDENCE", retryable=True)
+        if kind == "cv":
+            facts = recover_employment_dates(
+                facts, {page.number: page.text for page in pages if page.number is not None}
+            )
         return facts, pages

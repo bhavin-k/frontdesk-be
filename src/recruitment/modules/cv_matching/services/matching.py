@@ -1,5 +1,5 @@
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -15,23 +15,31 @@ from recruitment.modules.cv_matching.adapters.embeddings import EMBEDDING_VERSIO
 from recruitment.modules.cv_matching.models.revisions import retrieve, revision_row
 from recruitment.modules.cv_matching.schemas.assessment import (
     FINAL_CANDIDATES,
+    MIN_CLEAR_ROLE_OVERLAP,
+    MIN_TRANSFERABLE_ROLE_OVERLAP,
     ROLE_CANDIDATES,
     MatchGrade,
+    ProjectAssessment,
     ProjectAssessments,
     RoleAssessment,
     RoleAssessments,
     eligible_experience,
     enters_review,
     grade_score,
+    role_for_matching,
 )
 from recruitment.modules.cv_matching.services.match_tracing import ranked_documents
 from recruitment.modules.document_processing.schemas.documents import DocumentFacts
+from recruitment.modules.document_processing.services.employment_dates import (
+    recover_employment_dates,
+)
 from recruitment.modules.document_processing.services.processor import normalized, prompt
 
 ROLE_ORDER = {"equivalent": 0, "related": 1, "adjacent": 2}
 PROJECT_ORDER = {"concrete": 0, "partial": 1, "unsupported": 2}
 ASSESSMENT_BATCH_SIZE = 8
 SEARCH_CHAR_BUDGET = 10_000
+GRADE_RUBRIC_VERSION = "phase2-grade-v3"
 EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}")
 PHONE = re.compile(r"(?<!\w)\+?\d(?:[ .()\-]*\d){8,14}(?!\w)")
 
@@ -91,7 +99,12 @@ def query_terms(facts: DocumentFacts, *, redact: bool = False) -> str:
 
 
 def facts_for(row: Row) -> DocumentFacts:
-    return DocumentFacts.model_validate(row["extracted_data"]["facts"])
+    document = row["extracted_data"]
+    facts = DocumentFacts.model_validate(document["facts"])
+    if "candidate_id" not in row or not facts.employment:
+        return facts
+    pages = {page["number"]: page["text"] for page in document.get("pages", [])}
+    return recover_employment_dates(facts, pages)
 
 
 def compact(facts: DocumentFacts) -> Row:
@@ -157,7 +170,7 @@ class Matcher:
         *,
         reverse: bool,
         on_retrieved: Callable[[int], None] | None = None,
-        new_pairs_only: bool = False,
+        rematch: bool = False,
     ) -> tuple[Row, list[tuple[UUID, UUID, Row]], list[tuple[UUID, UUID, Row]]]:
         direction = "jd_to_cv" if reverse else "cv_to_jd"
         with observe(
@@ -169,9 +182,7 @@ class Matcher:
                 "grading_limit": FINAL_CANDIDATES,
             },
         ) as selection:
-            return self._shortlist(
-                tenant, revision, reverse, on_retrieved, selection, new_pairs_only
-            )
+            return self._shortlist(tenant, revision, reverse, on_retrieved, selection, rematch)
 
     def _shortlist(
         self,
@@ -180,7 +191,7 @@ class Matcher:
         reverse: bool,
         on_retrieved: Callable[[int], None] | None,
         selection: Observation | None,
-        new_pairs_only: bool,
+        rematch: bool,
     ) -> tuple[Row, list[tuple[UUID, UUID, Row]], list[tuple[UUID, UUID, Row]]]:
         with self.database.transaction() as connection:
             source = revision_row(connection, tenant, revision, cv=not reverse)
@@ -215,12 +226,13 @@ class Matcher:
                     jobs=not reverse,
                 )
                 tracked: set[UUID] = set()
-                if new_pairs_only and not reverse and rows:
+                if rematch and not reverse and rows:
                     tracked = {
                         row["job_revision_id"]
                         for row in connection.execute(
                             """SELECT job_revision_id FROM frontdesk.cv_matches
                                WHERE tenant_id=%s AND resume_revision_id=%s
+                                 AND NOT (status='needs_review' AND score IS NULL)
                                  AND job_revision_id=ANY(%s)""",
                             (tenant, revision, [row["id"] for row in rows]),
                         ).fetchall()
@@ -264,19 +276,23 @@ class Matcher:
             )
             if any(index < 0 or index >= len(cv.employment) for index in role.relevant_employment):
                 raise ProviderError("INVALID_ROLE_ASSESSMENT", retryable=True)
+            alignment = role_for_matching(role)
             result, evidence = eligible_experience(cv, jd, role, datetime.now(UTC).date())
             context = {
                 "kind": "retrieval",
                 "role_percent": role.percent,
-                "role": role.role,
+                "role": alignment,
+                "model_role": role.role,
+                "model_role_percent": role.percent,
                 "role_reason": role.rationale,
                 "experience": result,
                 **evidence,
                 "rank": rank,
             }
-            if role.role == "unrelated" or result == "below":
+            can_check_project = result == "pass" and bool(cv.projects)
+            if result == "below" or (alignment == "unrelated" and not can_check_project):
                 decision = "filtered"
-            elif role.role == "uncertain" or result == "uncertain":
+            elif result == "uncertain" or (alignment == "uncertain" and not cv.projects):
                 uncertain.append(pair(revision, other, context, reverse))
                 decision = "needs_review"
             else:
@@ -286,32 +302,44 @@ class Matcher:
                 decisions[other] = {
                     "revision_id": str(other),
                     "retrieval_rank": rank,
-                    "role": role.role,
+                    "role": alignment,
+                    "model_role": role.role,
+                    "model_role_percent": role.percent,
                     "role_match_percent": role.percent,
                     "experience": result,
                     **evidence,
                     "decision": decision,
                 }
-        finalists = list(selected)
-        for start in range(0, len(finalists), ASSESSMENT_BATCH_SIZE):
-            batch = finalists[start : start + ASSESSMENT_BATCH_SIZE]
-            grades = self.sarvam.generate(
-                ProjectAssessments,
-                prompt("phase2-project-v1.txt"),
-                [data_part(self.assessment_input(source_facts, candidates, batch, reverse))],
-            )
-            if not complete_ids([item.revision_id for item in grades.items], batch):
-                raise ProviderError("INVALID_PROJECT_ASSESSMENT", retryable=True)
-            for item in grades.items:
-                selected[item.revision_id].update(
-                    project_depth=item.depth, project_reason=item.rationale
-                )
+        for item in self._assess_projects(source_facts, candidates, list(selected), reverse):
+            other = item.revision_id
+            context = selected[other]
+            context.update(project_depth=item.depth, project_reason=item.rationale)
+            if selection is not None:
+                decisions[other]["project_depth"] = item.depth
+            if context["role"] in ROLE_ORDER:
+                continue
+            cv = candidates[other] if reverse else source_facts
+            if (support := _project_role_evidence(item, cv)) is None:
+                selected.pop(other)
+                decision = "filtered"
+                if context["role"] == "uncertain":
+                    uncertain.append(pair(revision, other, context, reverse))
+                    decision = "needs_review"
                 if selection is not None:
-                    decisions[item.revision_id]["project_depth"] = item.depth
+                    decisions[other]["decision"] = decision
+                continue
+            context.update(support, role_reason=item.rationale)
+            if selection is not None:
+                decisions[other].update(
+                    role=support["role"],
+                    role_match_percent=support["role_percent"],
+                    role_evidence="project",
+                )
+        finalists = list(selected)
         finalists.sort(
             key=lambda other: (
-                ROLE_ORDER[selected[other]["role"]],
                 PROJECT_ORDER[selected[other]["project_depth"]],
+                ROLE_ORDER[selected[other]["role"]],
                 -selected[other]["role_percent"],
                 selected[other]["rank"],
                 str(other),
@@ -338,6 +366,26 @@ class Matcher:
             [pair(revision, other, selected[other], reverse) for other in finalists],
             uncertain,
         )
+
+    def _assess_projects(
+        self,
+        source: DocumentFacts,
+        candidates: dict[UUID, DocumentFacts],
+        eligible: list[UUID],
+        reverse: bool,
+    ) -> list[ProjectAssessment]:
+        assessments = []
+        for start in range(0, len(eligible), ASSESSMENT_BATCH_SIZE):
+            batch = eligible[start : start + ASSESSMENT_BATCH_SIZE]
+            result = self.sarvam.generate(
+                ProjectAssessments,
+                prompt("phase2-project-v1.txt"),
+                [data_part(self.assessment_input(source, candidates, batch, reverse))],
+            )
+            if not complete_ids([item.revision_id for item in result.items], batch):
+                raise ProviderError("INVALID_PROJECT_ASSESSMENT", retryable=True)
+            assessments.extend(result.items)
+        return assessments
 
     @staticmethod
     def assessment_input(
@@ -371,30 +419,61 @@ class Matcher:
         }
         grade = self.sarvam.generate(
             MatchGrade,
-            prompt("phase2-grade-v1.txt"),
+            prompt(f"{GRADE_RUBRIC_VERSION}.txt"),
             [
                 data_part(
                     {
                         "cv_pages": [{"page": page, "text": text} for page, text in pages.items()],
                         "jd_text": jd["description_text"],
                         "approved_jd": compact(facts_for(jd)),
-                        "eligibility": context["evidence"] if context else [],
+                        "eligibility": [
+                            item
+                            for item in (context["evidence"] if context else [])
+                            if item.get("kind") == "retrieval"
+                        ],
                     }
                 )
             ],
             final=True,
             max_tokens=16_384,
         )
-        if any(
-            normalized(item.quote) not in normalized(pages.get(item.page, ""))
-            for item in grade.evidence
-        ):
-            raise ProviderError("UNSUPPORTED_GRADE_EVIDENCE", retryable=True)
-        return grade
+        return verify_grade_evidence(grade, pages)
+
+
+def verify_grade_evidence(grade: MatchGrade, pages: Mapping[int, str]) -> MatchGrade:
+    source = {page: normalized(text) for page, text in pages.items()}
+    verified = [
+        item
+        for item in grade.evidence
+        if (quote := normalized(item.quote)) and quote in source.get(item.page, "")
+    ]
+    if not verified:
+        raise ProviderError("UNSUPPORTED_GRADE_EVIDENCE", retryable=True)
+    if len(verified) != len(grade.evidence):
+        return grade.model_copy(update={"evidence": verified})
+    return grade
 
 
 def complete_ids(actual: list[UUID], expected: list[UUID]) -> bool:
     return len(actual) == len(expected) and set(actual) == set(expected)
+
+
+def _project_role_evidence(item: ProjectAssessment, cv: DocumentFacts) -> Row | None:
+    index, percent = item.project_index, item.role_percent
+    if (
+        item.depth != "concrete"
+        or index is None
+        or index >= len(cv.projects)
+        or percent is None
+        or percent < MIN_TRANSFERABLE_ROLE_OVERLAP
+    ):
+        return None
+    return {
+        "role": "related" if percent >= MIN_CLEAR_ROLE_OVERLAP else "adjacent",
+        "role_percent": percent,
+        "role_evidence": "project",
+        "role_citation": cv.projects[index].evidence.model_dump(mode="json"),
+    }
 
 
 def pair(source: UUID, other: UUID, context: Row, reverse: bool) -> tuple[UUID, UUID, Row]:
@@ -422,20 +501,26 @@ def save_pairs(
     uncertain: list[tuple[UUID, UUID, Row]],
     *,
     reverse: bool,
-    new_pairs_only: bool = False,
+    rematch: bool = False,
 ) -> list[UUID]:
     targets = []
     for status, entries in (("queued", pairs), ("needs_review", uncertain)):
         for cv, jd, context in entries:
             if not pair_is_current(connection, tenant, cv, jd):
                 continue
-            inserted = connection.execute(
+            saved = connection.execute(
                 """INSERT INTO frontdesk.cv_matches
                    (tenant_id,resume_revision_id,job_revision_id,status,retrieval_rank,evidence)
-                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING status""",
-                (tenant, cv, jd, status, context["rank"], Jsonb([context])),
+                   VALUES (%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (tenant_id,resume_revision_id,job_revision_id) DO UPDATE
+                   SET status=EXCLUDED.status,retrieval_rank=EXCLUDED.retrieval_rank,
+                       evidence=EXCLUDED.evidence
+                   WHERE %s AND cv_matches.status='needs_review' AND EXCLUDED.status='queued'
+                     AND cv_matches.score IS NULL
+                   RETURNING status""",
+                (tenant, cv, jd, status, context["rank"], Jsonb([context]), rematch),
             ).fetchone()
-            if inserted and status == "queued":
+            if saved and status == "queued":
                 enqueue(
                     connection,
                     tenant,
@@ -443,7 +528,7 @@ def save_pairs(
                     f"grade:{cv}:{jd}",
                     {"action": "grade", "cv": str(cv), "jd": str(jd)},
                 )
-            if status == "queued" and (inserted or not new_pairs_only):
+            if status == "queued" and (saved or not rematch):
                 targets.append(cv if reverse else jd)
     return targets
 
@@ -462,14 +547,16 @@ def save_grade(
     evidence = [item.model_dump(mode="json") for item in grade.evidence]
     result = connection.execute(
         """UPDATE frontdesk.cv_matches SET status='scored',score=%s,reason=%s,
-                  evidence=evidence || %s,model_id='glm5.3',prompt_version='phase2-grade-v1',
-                  rubric_version='phase2-grade-v1',scored_at=now()
+                  evidence=evidence || %s,model_id='glm5.3',prompt_version=%s,
+                  rubric_version=%s,scored_at=now()
            WHERE tenant_id=%s AND resume_revision_id=%s AND job_revision_id=%s
              AND status='queued'""",
         (
             grade_score(grade.score),
             grade.reason,
             Jsonb([*evidence, {"kind": "gaps", "items": grade.gaps}]),
+            GRADE_RUBRIC_VERSION,
+            GRADE_RUBRIC_VERSION,
             tenant,
             cv,
             jd,

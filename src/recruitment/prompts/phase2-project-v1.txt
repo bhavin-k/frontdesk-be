@@ -4,5 +4,15 @@ source if source_type=cv, otherwise it is the compared item. Use concrete for a 
 with clear problem, implementation and practical use of tools or methods. Use partial for
 specific but incomplete responsibility or application evidence, and unsupported for keyword-only
 or missing evidence. For engineering, consider whether the implementation supports the problem
-described. An unreported numeric outcome is not required. Return exactly one result per compared
-revision ID.
+described. Consider relevant initiatives documented anywhere in the CV, including Experience,
+Research, Publications, Achievements, Education, and Projects. Assess the candidate's own
+contribution and how they applied tools or methods. Treat repeated descriptions of the same
+initiative as one piece of evidence. Assess the underlying problem, approach, and delivered result.
+A comparable implementation earns credit across different tools or platforms. Missing metrics,
+configuration details, or named tools can be verified later. Credit only what the CV supports.
+
+When a project in the CV's projects array establishes practical role overlap, give its zero-based
+project_index and an independent role_percent. Use 50–69 for a concrete approach that transfers to
+the JD's work and 70 or above for substantial direct overlap. If the CV shows keywords alone, or the
+project solves a different problem with no meaningful transfer, leave both fields null. Return
+exactly one result per compared revision ID.

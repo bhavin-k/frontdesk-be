@@ -8,3 +8,19 @@ and empty lists for unstated collections. Dates must be YYYY-MM with month evide
 for year-only or uncertain dates and use current=true only if explicitly ongoing. Include
 uncertain facts in missing. The summary is a short overview. Capture details in fields with
 their evidence and keep the original transcription available for review.
+
+For each employment entry, read the job heading and date range, including dates aligned to
+the right margin or wrapped onto the next line. Use that heading or date range as employment
+evidence when both dates are printed. A responsibility bullet is separate from the date range.
+
+Read all sections before extracting projects. For a CV, capture distinct technical initiatives
+wherever the candidate describes them, including Experience, Research, Publications, Achievements,
+Education, and Projects. Include the candidate's documented contribution and technical approach.
+Merge repeat mentions of the same work without inventing a result or treating ordinary duties as
+named projects.
+
+Each evidence quote must be one short, contiguous passage copied exactly from a single cited
+page. Prefer a self-contained phrase or sentence of 5 to 20 words. Preserve every character in
+the excerpt, including punctuation and separators. Never stitch passages together, skip
+intermediate words, paraphrase, or add ellipses. Use a shorter exact passage if a longer excerpt
+would combine separate bullets or lines.

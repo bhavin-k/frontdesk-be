@@ -267,7 +267,7 @@ class JobWorker:
         elif action in {"retrieve_cv", "retrieve_jd"}:
             revision = UUID(payload["revision"])
             reverse = action == "retrieve_jd"
-            new_pairs_only = bool(payload.get("rematch"))
+            rematch = bool(payload.get("rematch"))
             if lease.attempts > 1:
                 with self.owned(lease) as connection:
                     if resume_selection(
@@ -293,7 +293,7 @@ class JobWorker:
                 revision,
                 reverse=reverse,
                 on_retrieved=report_checked,
-                new_pairs_only=new_pairs_only,
+                rematch=rematch,
             )
             with self.owned(lease) as connection:
                 targets = save_pairs(
@@ -302,7 +302,7 @@ class JobWorker:
                     pairs,
                     uncertain,
                     reverse=reverse,
-                    new_pairs_only=new_pairs_only,
+                    rematch=rematch,
                 )
                 record_progress(
                     connection,

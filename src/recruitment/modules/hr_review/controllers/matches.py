@@ -45,7 +45,7 @@ def decide(cv: UUID, jd: UUID, payload: DecideMatch, hr: HR, feature: Feature) -
         "phase2.record_review_decision",
         hr.tenant_id,
         cv,
-        input_fields={"decision": payload.decision},
+        input_fields={"decision": payload.decision, "manual_review": payload.manual_review},
     ) as observation:
         result = feature.review.decide(hr, cv, jd, payload)
         annotate(observation, output={"recorded": True})
