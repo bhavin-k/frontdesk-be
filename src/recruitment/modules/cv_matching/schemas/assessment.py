@@ -71,6 +71,10 @@ def enters_review(score: Decimal) -> bool:
     return grade_score(score) > REVIEW_THRESHOLD
 
 
+def minimum_accepted_months(required: int) -> int:
+    return max(0, required - EXPERIENCE_GRACE)
+
+
 def _month(value: str) -> int:
     year, month = map(int, value.split("-"))
     return year * 12 + month - 1
@@ -127,7 +131,7 @@ def eligible_experience(
             (total, jd.minimum_months, total_uncertain),
             (relevant, jd.relevant_months, relevant_uncertain),
         )
-        if required is not None and actual < max(0, required - EXPERIENCE_GRACE)
+        if required is not None and actual < minimum_accepted_months(required)
     ]
     if not failures:
         return "pass", evidence

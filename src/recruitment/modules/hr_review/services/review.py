@@ -13,9 +13,10 @@ from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ens
 from recruitment.modules.cv_matching.schemas.assessment import REVIEW_THRESHOLD, enters_review
 from recruitment.modules.cv_matching.services.matching import pair_is_current
 from recruitment.modules.hr_review.schemas.decision import DecideMatch
+from recruitment.modules.hr_review.services.evidence_review import evidence_review
 
-MATCHES = """
-    SELECT m.resume_revision_id,m.job_revision_id,m.resume_revision_id AS id,
+MATCH_FIELDS = """
+      m.resume_revision_id,m.job_revision_id,m.resume_revision_id AS id,
       m.status,m.score,m.reason,m.evidence,m.model_id,m.rubric_version,m.created_at,
       m.scored_at,r.candidate_id,j.opening_id,
       coalesce(j.extracted_data->'facts'->>'title',o.title) AS title,
@@ -25,6 +26,8 @@ MATCHES = """
                 AND (o.deadline_at IS NULL OR o.deadline_at>now())) AS active,
       decision.value AS decision,decision.value IS NOT NULL AS decided,
       decision.source AS decision_source
+"""
+MATCH_FROM = """
     FROM frontdesk.cv_matches m
     JOIN frontdesk.resume_revisions r ON (r.tenant_id,r.id)=(m.tenant_id,m.resume_revision_id)
     JOIN frontdesk.job_revisions j ON (j.tenant_id,j.id)=(m.tenant_id,m.job_revision_id)
@@ -38,6 +41,14 @@ MATCHES = """
           AND a.after_data->>'jd'=m.job_revision_id::text LIMIT 1
     ) decision ON true
     WHERE m.tenant_id=%s AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
+"""
+MATCHES = f"SELECT {MATCH_FIELDS} {MATCH_FROM}"
+MATCH_DETAILS = f"""
+    SELECT {MATCH_FIELDS},
+      CASE WHEN m.status='needs_review' AND m.score IS NULL THEN r.extracted_data END AS cv_review,
+      CASE WHEN m.status='needs_review' AND m.score IS NULL THEN j.extracted_data END AS jd_review
+    {MATCH_FROM}
+    AND m.resume_revision_id=%s AND m.job_revision_id=%s
 """
 
 
@@ -114,12 +125,19 @@ class HRReview:
 
     def details(self, tenant: UUID, cv: UUID, jd: UUID) -> Row:
         with self.database.transaction() as connection:
-            row = connection.execute(
-                MATCHES + " AND m.resume_revision_id=%s AND m.job_revision_id=%s",
-                (tenant, cv, jd),
-            ).fetchone()
+            row = connection.execute(MATCH_DETAILS, (tenant, cv, jd)).fetchone()
         if row is None:
             raise missing()
+        cv_review = row.pop("cv_review")
+        jd_review = row.pop("jd_review")
+        if row["status"] == "needs_review" and row["score"] is None:
+            context = next(
+                (entry for entry in row["evidence"] if entry.get("kind") == "retrieval"), None
+            )
+            if context is not None:
+                row["evidence_review"] = evidence_review(
+                    context, cv_review or {}, jd_review or {}, row["created_at"]
+                )
         action = _review_action(row)
         row["actionable"] = action == "queue"
         row["manual_accept_available"] = action == "manual_review"

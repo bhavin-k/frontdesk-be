@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import uuid4
 
@@ -22,12 +22,17 @@ from recruitment.modules.cv_matching.schemas.assessment import (
 )
 from recruitment.modules.cv_matching.services.matching import facts_for, verify_grade_evidence
 from recruitment.modules.document_processing.adapters.documents import PDF
-from recruitment.modules.document_processing.schemas.documents import DocumentFacts, Employment
+from recruitment.modules.document_processing.schemas.documents import (
+    DocumentFacts,
+    Employment,
+    Evidence,
+)
 from recruitment.modules.document_processing.services.render_process import (
     render_pages,
     render_preview,
 )
 from recruitment.modules.document_processing.services.visibility import visible_pages
+from recruitment.modules.hr_review.services.evidence_review import evidence_review
 
 
 def facts(**fields):
@@ -178,6 +183,69 @@ def test_existing_cv_uses_visible_dates_when_extraction_missed_them():
     ambiguous_header = "\nSoftware Engineer            Jan 2024 - Apr 2024"
     row["extracted_data"]["pages"][0]["text"] += ambiguous_header
     assert facts_for(row).employment[0].start_month is None
+
+
+def test_evidence_review_uses_saved_month_counts_and_quotes_both_revisions():
+    employment_quote = "Software Development Engineer   January 2021 - June 2021"
+    requirement = "Minimum 4 years of experience in Python backend development."
+    cv = facts(
+        employment=[
+            employment(None, None).model_copy(
+                update={
+                    "evidence": Evidence(page=1, quote=employment_quote),
+                }
+            ),
+        ]
+    ).model_dump()
+    cv_document = {
+        "facts": cv,
+        "pages": [
+            {
+                "number": 1,
+                "text": employment_quote
+                + "\nSoftware Development Engineer   July 2022 - June 2023",
+            }
+        ],
+    }
+    jd_document = {
+        "facts": facts(required=[requirement]).model_dump(),
+        "pages": [{"number": 1, "text": "Job title"}, {"number": 2, "text": requirement}],
+    }
+    context = {
+        "experience": "uncertain",
+        "total_months": 42,
+        "minimum_months": 48,
+        "relevant_months": 7,
+        "required_relevant_months": 48,
+    }
+    review = evidence_review(context, cv_document, jd_document, datetime(2026, 12, 15, tzinfo=UTC))
+    assert review["experience_checks"] == [
+        {
+            "kind": "relevant",
+            "documented_months": 7,
+            "required_months": 48,
+            "accepted_months": 42,
+            "requirement": {"quote": requirement, "page": 2},
+        }
+    ]
+    assert review["date_excerpts"] == [{"page": 1, "quote": employment_quote}]
+    assert review["jd_page_count"] == 2
+
+
+def test_evidence_review_does_not_link_a_recruiter_edit_to_older_pdf_wording():
+    edited_requirement = "Minimum 2 years of experience in FastAPI backend development."
+    jd_document = {
+        "facts": facts(required=[edited_requirement]).model_dump(),
+        "pages": [
+            {"number": 1, "text": "Minimum 4 years of experience in Python backend development."}
+        ],
+    }
+    context = {"experience": "uncertain", "relevant_months": 7, "required_relevant_months": 24}
+    review = evidence_review(context, {}, jd_document, datetime(2026, 12, 15, tzinfo=UTC))
+    assert review["experience_checks"][0]["requirement"] == {
+        "quote": edited_requirement,
+        "page": None,
+    }
 
 
 def test_grade_keeps_grounded_quotes_and_requires_source_evidence():
