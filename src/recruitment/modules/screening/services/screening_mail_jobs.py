@@ -3,15 +3,24 @@ from uuid import UUID
 
 from recruitment.common.models.database import Row
 from recruitment.common.services.database import SharedDatabase, lock
+from recruitment.common.services.sarvam import SarvamDocuments
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
 from recruitment.modules.bulk_intake.models.records import enqueue
+from recruitment.modules.cv_matching.services.matching import facts_for, scrub
 from recruitment.modules.email.adapters.composio import mailer
 from recruitment.modules.screening.services.booking_tokens import (
     INVITE_LIFETIME,
     IST,
     booking_token,
     token_hash,
+)
+from recruitment.modules.screening.services.information import (
+    MAX_INFORMATION_FOLLOW_UPS,
+    extract_answers,
+    open_information_handoff,
+    request_body,
+    save_answers,
 )
 from recruitment.modules.screening.services.outreach import (
     candidate_thread,
@@ -22,6 +31,8 @@ from recruitment.modules.screening.services.outreach import (
 DAILY_INVITES = 20
 DAILY_SCREENING_EMAILS = 40
 MAIL_MODE_RETRY_SECONDS = 300
+BOOKING_EMAILS = {"invite", "rebook", "followup1", "followup2"}
+BOOKING_EMAIL_PREFIXES = ("reply_booking:", "away_resume:", "details_complete:", "rebook:")
 
 
 class MailDeferred(Exception):
@@ -48,6 +59,40 @@ def can_send(thread: Row) -> bool:
 class ScreeningMailJobs:
     def __init__(self, database: SharedDatabase, settings: Settings) -> None:
         self.database, self.settings = database, settings
+
+    def prepare_information(
+        self, tenant: UUID, screening: UUID, message: UUID, sarvam: SarvamDocuments
+    ) -> None:
+        """Check the saved CV for opening-specific answers before the first email."""
+        with self.database.transaction() as connection:
+            thread = candidate_thread(connection, tenant, screening)
+            if not thread or thread["information_prepared"] or not can_send(thread):
+                return
+            resume = connection.execute(
+                """SELECT r.extracted_data FROM frontdesk.resume_revisions r
+                   JOIN frontdesk.email_messages m ON m.tenant_id=r.tenant_id
+                   WHERE r.tenant_id=%s AND r.id=%s AND m.id=%s AND m.thread_id=%s
+                     AND m.kind='invite' AND m.delivery_status='queued'""",
+                (tenant, thread["resume_revision_id"], message, thread["email_thread_id"]),
+            ).fetchone()
+        if not resume:
+            return
+        fields = [
+            field for field in thread["information_pending"] if field not in {"phone", "full_name"}
+        ]
+        source = "\n".join(page["text"] for page in resume["extracted_data"].get("pages", []))
+        answers = extract_answers(sarvam, fields, scrub(source, facts_for(resume)))
+        for field, value in resume["extracted_data"].get("candidate_note_answers", {}).items():
+            if field in fields:
+                if field not in answers:
+                    answers[field] = value
+                elif answers[field].casefold() != value.casefold():
+                    del answers[field]
+        with self.database.transaction() as connection:
+            lock(connection, f"phase2-tenant:{tenant}")
+            current = candidate_thread(connection, tenant, screening)
+            if current and not current["information_prepared"] and can_send(current):
+                save_answers(connection, tenant, current, answers)
 
     def settle(self, tenant: UUID, message: UUID, status: str, code: str | None = None) -> None:
         with self.database.transaction() as connection:
@@ -90,6 +135,32 @@ class ScreeningMailJobs:
                 )
                 return
             reconcile = record["delivery_status"] in {"sending", "unknown"}
+            kind = record["kind"]
+            booking_email = kind in BOOKING_EMAILS or kind.startswith(BOOKING_EMAIL_PREFIXES)
+            detail_reply = kind.startswith("reply_details:")
+            ask_for_details = bool(
+                thread["information_pending"] and (booking_email or detail_reply)
+            )
+            if not reconcile and (
+                thread["automation_paused_at"]
+                or (booking_email and not ask_for_details and not thread["question_set_id"])
+            ):
+                raise MailDeferred(MAIL_MODE_RETRY_SECONDS)
+            if not reconcile and not thread["information_prepared"]:
+                raise MailDeferred(MAIL_MODE_RETRY_SECONDS)
+            if not reconcile and (
+                (detail_reply and not ask_for_details)
+                or (ask_for_details and thread["follow_up_count"] >= MAX_INFORMATION_FOLLOW_UPS)
+            ):
+                if ask_for_details:
+                    open_information_handoff(connection, tenant, screening)
+                connection.execute(
+                    """UPDATE frontdesk.email_messages SET delivery_status='failed',
+                              provider_error_code='FOLLOW_UP_SUPERSEDED'
+                       WHERE tenant_id=%s AND id=%s""",
+                    (tenant, message),
+                )
+                return
             if not reconcile and self.settings.composio_mode == "live":
                 lock(connection, f"ats-mailbox:{thread['mailbox_address'].casefold()}")
                 day_count = connection.execute(
@@ -97,8 +168,11 @@ class ScreeningMailJobs:
                              count(sent_at) FILTER (WHERE kind='invite') AS invites,
                              coalesce(max(sent_at)>now()-interval '1 minute',false) AS too_recent,
                              coalesce(bool_or(delivery_status='sending'),false) AS in_flight
-                       FROM frontdesk.email_messages
+                       FROM frontdesk.email_messages m
+                       JOIN frontdesk.mailbox_connections c
+                         ON (c.tenant_id,c.id)=(m.tenant_id,m.mailbox_id)
                        WHERE lower(from_address)=%s AND direction='outbound'
+                         AND NOT starts_with(c.composio_connected_account_id,'fake:')
                          AND (delivery_status='sending' OR
                               (delivery_status='sent' AND sent_at>now()-interval '24 hours'))""",
                     (thread["mailbox_address"].casefold(),),
@@ -114,7 +188,9 @@ class ScreeningMailJobs:
                     raise MailDeferred(3600)
                 if day_count and (day_count["too_recent"] or day_count["in_flight"]):
                     raise MailDeferred(60)
-            if not reconcile and record["kind"] == "invite":
+            if not reconcile and (
+                kind == "invite" or kind.startswith(("details_complete:", "rebook:"))
+            ):
                 expiry = datetime.now(UTC) + INVITE_LIFETIME
                 connection.execute(
                     """UPDATE frontdesk.screenings SET booking_token_hash=%s,
@@ -136,10 +212,19 @@ class ScreeningMailJobs:
                     (tenant, thread["email_thread_id"]),
                 ).fetchone()
                 record["in_reply_to"] = invite and invite["internet_message_id"]
+            body = record["body_text"]
+            if ask_for_details and not reconcile:
+                if kind == "invite":
+                    body = "You have been shortlisted for this opening."
+                elif not detail_reply:
+                    body = ""
+                body = "\n\n".join(
+                    filter(None, (body, request_body(thread["information_pending"])))
+                )
             connection.execute(
-                """UPDATE frontdesk.email_messages SET delivery_status='sending'
+                """UPDATE frontdesk.email_messages SET delivery_status='sending',body_text=%s
                    WHERE tenant_id=%s AND id=%s""",
-                (tenant, message),
+                (body, tenant, message),
             )
 
         adapter = mailer(self.settings)
@@ -152,10 +237,7 @@ class ScreeningMailJobs:
                 self.settle(tenant, message, "unknown", "DELIVERY_UNCONFIRMED")
                 raise ProviderError("DELIVERY_UNCONFIRMED", retryable=True)
         else:
-            body = record["body_text"]
-            if record["kind"] in {"invite", "rebook", "followup1", "followup2"} or record[
-                "kind"
-            ].startswith(("reply_booking:", "away_resume:")):
+            if booking_email and not ask_for_details:
                 body += "\n\n" + booking_url(self.settings, thread)
             try:
                 result = adapter.send(
@@ -178,37 +260,60 @@ class ScreeningMailJobs:
             self.settle(tenant, message, "unknown", "DELIVERY_UNCONFIRMED")
             raise ProviderError("DELIVERY_UNCONFIRMED", retryable=True)
         with self.database.transaction() as connection:
-            connection.execute(
+            lock(connection, f"phase2-tenant:{tenant}")
+            recorded = connection.execute(
                 """UPDATE frontdesk.email_messages SET delivery_status='sent',sent_at=now(),
                           provider_message_id=%s,provider_error_code=NULL
-                   WHERE tenant_id=%s AND id=%s""",
+                   WHERE tenant_id=%s AND id=%s AND delivery_status<>'sent'""",
                 (result["id"], tenant, message),
             )
+            if recorded.rowcount == 0:
+                return
             connection.execute(
                 """UPDATE frontdesk.email_threads SET provider_thread_id=%s,last_message_at=now()
                    WHERE tenant_id=%s AND id=%s
                      AND (provider_thread_id LIKE 'pending:%%' OR provider_thread_id=%s)""",
                 (result["threadId"], tenant, thread["email_thread_id"], result["threadId"]),
             )
-            if record["kind"] == "invite":
-                for kind, hours in (("followup1", 24), ("followup2", 48), ("invite_expiry", 168)):
+            if ask_for_details and kind != "invite":
+                connection.execute(
+                    """UPDATE frontdesk.screenings SET follow_up_count=follow_up_count+1
+                       WHERE tenant_id=%s AND id=%s AND follow_up_count<%s""",
+                    (tenant, screening, MAX_INFORMATION_FOLLOW_UPS),
+                )
+            timers: tuple[tuple[str, int], ...] = (
+                ("followup1", 24),
+                ("followup2", 48),
+            )
+            if not ask_for_details:
+                timers += (("invite_expiry", 168),)
+            if kind.startswith("details_complete:"):
+                timers = ((f"invite_expiry:{message}", 168),)
+            if kind == "invite" or kind.startswith("details_complete:"):
+                for timer_kind, hours in timers:
                     enqueue(
                         connection,
                         tenant,
                         "screening_follow_up",
-                        f"{kind}:{screening}",
-                        {"action": "screening_timer", "screening": str(screening), "kind": kind},
+                        f"{timer_kind}:{screening}",
+                        {
+                            "action": "screening_timer",
+                            "screening": str(screening),
+                            "kind": timer_kind,
+                        },
                     )
                     connection.execute(
                         """UPDATE frontdesk.workflow_jobs SET run_at=now()+%s * interval '1 hour'
                            WHERE tenant_id=%s AND dedupe_key=%s AND status='queued'""",
-                        (hours, tenant, f"phase2:{kind}:{screening}"),
+                        (hours, tenant, f"phase2:{timer_kind}:{screening}"),
                     )
 
     def timer(self, tenant: UUID, screening: UUID, kind: str) -> None:
         with self.database.transaction() as connection:
             lock(connection, f"phase2-tenant:{tenant}")
             thread = candidate_thread(connection, tenant, screening)
+            if thread and thread["automation_paused_at"]:
+                raise MailDeferred(MAIL_MODE_RETRY_SECONDS)
             if kind == "call_missed" and thread and thread["status"] == "awaiting_rebooking":
                 if not can_send(thread):
                     return
@@ -230,7 +335,7 @@ class ScreeningMailJobs:
                 return
             if not thread or thread["status"] != "invited":
                 return
-            if kind == "invite_expiry":
+            if kind == "invite_expiry" or kind.startswith("invite_expiry:"):
                 connection.execute(
                     """UPDATE frontdesk.screenings SET status='expired',updated_at=now()
                        WHERE tenant_id=%s AND id=%s AND status='invited'

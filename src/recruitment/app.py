@@ -35,10 +35,6 @@ from recruitment.modules.company.services.tenancy import TenancyService
 from recruitment.modules.dashboard.routes import analytics, dashboard, search
 from recruitment.modules.dashboard.services.overview import OverviewService
 from recruitment.modules.document_processing.adapters.file_storage import PostgresFileStorage
-from recruitment.modules.email.adapters.mail_runtime import MailboxRuntime
-from recruitment.modules.email.routes import company_email, mail_webhooks, mailboxes
-from recruitment.modules.email.services.mail_notifications import MailNotifications
-from recruitment.modules.email.services.mailboxes import MailboxService
 from recruitment.modules.hr_review.routes import router as phase2_review_router
 from recruitment.modules.intake.routes import intake, recruitment
 from recruitment.modules.intake.services.recruitment import RecruitmentService
@@ -49,7 +45,6 @@ from recruitment.modules.openings.services.openings import OpeningService
 from recruitment.modules.phase2 import Phase2
 from recruitment.modules.ranking.routes import ranking
 from recruitment.modules.screening.routes import screening
-from recruitment.modules.screening.services.screening_dashboard import ScreeningDashboard
 
 
 class RequestLimit:
@@ -106,18 +101,14 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
     db = Database(settings)
     providers = providers or Providers.from_settings(settings)
     tenancy = TenancyService(db)
-    providers.mailboxes = providers.mailboxes or MailboxRuntime(settings)
     services = Container(
         db,
         AuthService(db, settings),
         tenancy,
         RecruitmentService(tenancy, providers, PostgresFileStorage, settings),
-        MailboxService(tenancy, providers.mailboxes),
         CandidateService(tenancy),
-        MailNotifications(db, providers.mailboxes),
         OverviewService(tenancy),
         OpeningService(tenancy, providers),
-        ScreeningDashboard(tenancy, settings),
     )
     phase2 = Phase2.configured(settings, providers.scanner, providers.converter)
 
@@ -237,15 +228,10 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
         recruitment.router,
         opening_routes.router,
         intake.router,
-        mailboxes.router,
-        mailboxes.oauth,
-        mail_webhooks.router,
-        screening.router,
         workspace.router,
         careers.router,
         careers.public,
         company_services.router,
-        company_email.router,
         interviews.router,
         analytics.router,
         ranking.router,
@@ -255,6 +241,7 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
         jd_index_router,
         phase2_review_router,
         ats_router,
+        screening.router,
         screening.public_router,
     ):
         app.include_router(router, responses=errors)

@@ -46,6 +46,12 @@ class ComposioMailbox:
                         "The Composio project key needs Session management write access.",
                         409,
                     )
+                if response.status_code == 403 and path.startswith("/trigger_instances/"):
+                    raise AppError(
+                        "COMPOSIO_TRIGGER_PERMISSION",
+                        "The Composio project key needs write access to Gmail triggers.",
+                        409,
+                    )
                 if response.status_code in {401, 403}:
                     raise AppError("MAILBOX_RECONNECT", "Reconnect the recruiting inbox.", 409)
                 response.raise_for_status()
@@ -126,6 +132,17 @@ class ComposioMailbox:
         ):
             raise ProviderError("GMAIL_PROFILE_RESPONSE")
         return address.casefold()
+
+    def subscribe_to_inbox(self, account_id: str) -> None:
+        if self.fake:
+            return
+        trigger = self.request(
+            "POST",
+            "/trigger_instances/GMAIL_NEW_GMAIL_MESSAGE/upsert",
+            {"connected_account_id": account_id, "trigger_config": {}},
+        )
+        if not isinstance(trigger.get("trigger_id"), str):
+            raise ProviderError("COMPOSIO_TRIGGER_RESPONSE")
 
     def send(self, mailbox: Row, message: Row, body: str) -> Row:
         if self.fake:

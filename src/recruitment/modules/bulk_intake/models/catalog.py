@@ -71,6 +71,8 @@ def cv_revision(connection: Connection, tenant: UUID, revision: UUID) -> Row:
                   a.metadata->>'phase2_batch' AS batch_id,a.metadata->>'status' AS status,
                   r.extracted_data->'facts' || jsonb_build_object(
                       'name',c.full_name,'email',c.email) AS facts,r.is_searchable AS indexed,
+                    r.extracted_data->>'candidate_notes' AS candidate_notes,
+                    r.extracted_data->'candidate_note_answers' AS candidate_note_answers,
                   c.email IS NULL AS contact_needed,
                   coalesce(accepted.openings,'[]') AS accepted,
                   coalesce(jsonb_array_length(r.extracted_data->'pages'),0) AS page_count

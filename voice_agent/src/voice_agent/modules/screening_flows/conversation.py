@@ -963,6 +963,9 @@ class Conversation:
             QUESTION_NUMBER_TOKEN: str(question.position),
             QUESTION_COUNT_TOKEN: str(len(session.snapshot.questions)),
             REMAINING_QUESTIONS_TOKEN: str(self._questions_after_current()),
+            SCREENING_DURATION_TOKEN: self._duration_words(
+                session.snapshot.config.duration_seconds
+            ),
             REMAINING_TIME_TOKEN: self._duration_words(self._remaining_seconds()),
         }
         for token, value in values.items():

@@ -142,6 +142,10 @@ class Attempts:
     async def reserve(self, attempt: Attempt) -> bool:
         """Reserve the carrier side effect before making the network request."""
         async with self.db.transaction() as conn:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                (f"phase2-tenant:{attempt.tenant_id}",),
+            )
             booking = await (
                 await conn.execute(
                     """
@@ -153,8 +157,10 @@ class Attempts:
                 WHERE (b.tenant_id,b.id) = (%s,%s) AND b.status='booked'
                     AND now()>=b.starts_at AND now()<b.ends_at AND consent_accepted_at IS NOT NULL
                     AND consent_withdrawn_at IS NULL AND app.stage='screening'
+                      AND app.automation_paused_at IS NULL
                     AND c.phone_e164=%s AND c.email_opt_out_at IS NULL
-                    AND (t.slug=%s OR (%s AND c.phone_confirmed_at IS NOT NULL)) FOR UPDATE OF b
+                    AND (t.slug=%s OR (%s AND c.phone_confirmed_at IS NOT NULL))
+                    FOR UPDATE OF b
             """,
                     (
                         attempt.tenant_id,

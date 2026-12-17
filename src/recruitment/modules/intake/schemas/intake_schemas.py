@@ -2,75 +2,9 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, SecretStr
+from pydantic import ConfigDict, Field
 
 from recruitment.common.api.schemas import Schema
-
-Provider = Literal["gmail", "microsoft"]
-ConnectionMethod = Literal["imap", "gmail_oauth", "microsoft_oauth"]
-
-
-class IMAPConnect(Schema):
-    email: str = Field(min_length=3, max_length=320, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-    app_password: SecretStr = Field(min_length=16, max_length=128)
-
-
-class IMAPCredentials(Schema):
-    expected_generation: int = Field(ge=1)
-    app_password: SecretStr = Field(min_length=16, max_length=128)
-
-
-class MailboxCreate(Schema):
-    provider: Provider
-
-
-class MailboxPatch(Schema):
-    expected_generation: int = Field(ge=1)
-    folder_id: str | None = Field(default=None, min_length=1, max_length=512)
-    activate: bool = False
-    reauthorize: bool = False
-
-
-class MailboxRead(Schema):
-    id: UUID
-    tenant_id: UUID
-    provider: Provider
-    connection_method: ConnectionMethod
-    enabled: bool
-    email: str | None
-    status: Literal[
-        "pending_authorization",
-        "needs_configuration",
-        "connected",
-        "reauthorization_required",
-        "disconnecting",
-        "disconnected",
-        "error",
-    ]
-    opening_id: None = None
-    scope: Literal["company"] = "company"
-    folder_id: str
-    generation: int
-    intake_started_at: datetime | None
-    intake_started_display_ist: str | None
-    sync_status: Literal["idle", "queued", "running", "retry_wait", "failed"]
-    last_success_at: datetime | None
-    failure_code: str | None
-    stalled: bool
-    provider_mode: Literal["fake", "real"]
-    authorization_url: str | None = None
-
-
-class MailboxList(Schema):
-    items: list[MailboxRead]
-    limit: int
-    offset: int
-
-
-class OAuthCallback(Schema):
-    state: str = Field(min_length=32, max_length=512)
-    code: str | None = Field(default=None, max_length=8192)
-    error: str | None = Field(default=None, max_length=200)
 
 
 class ContactPatch(Schema):
@@ -130,49 +64,6 @@ class IdentityRead(Schema):
 
 class IdentityList(Schema):
     items: list[IdentityRead]
-    limit: int
-    offset: int
-
-
-class MailProviderCapability(Schema):
-    id: Provider
-    connection_method: ConnectionMethod
-    configured: bool
-    mailbox_type: Literal["signed_in_owner"]
-
-
-class MailProviderList(Schema):
-    provider_mode: Literal["fake", "real"]
-    items: list[MailProviderCapability]
-
-
-class FolderRead(Schema):
-    id: str
-    name: str
-
-
-class FolderList(Schema):
-    items: list[FolderRead]
-
-
-class IntakeRead(Schema):
-    id: UUID
-    connection_id: UUID
-    provider: Provider
-    filename: str
-    received_at: datetime
-    status: str
-    failure_code: str | None
-    upload_id: UUID | None
-    processing_status: str | None
-    review_reason: str | None
-    application_id: UUID | None
-    candidate_id: UUID | None = None
-    uploads: list[dict[str, Any]] = Field(default_factory=list)
-
-
-class IntakeList(Schema):
-    items: list[IntakeRead]
     limit: int
     offset: int
 

@@ -1,12 +1,9 @@
-import base64
-import json
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
-from uuid import UUID
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import AwareDatetime, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from recruitment.common.models.usage import ModelRate
@@ -46,6 +43,9 @@ class Settings(BaseSettings):
     local_docker: bool = False
     database_url: SecretStr
     auth_database_url: SecretStr
+    auth_signing_key: SecretStr | None = None
+    google_client_id: str = ""
+    google_client_secret: SecretStr = SecretStr("")
     worker_database_url: SecretStr
     dispatcher_database_url: SecretStr
     provider_mode: Literal["real", "fake"] = "real"
@@ -69,6 +69,9 @@ class Settings(BaseSettings):
     composio_webhook_secret: SecretStr | None = None
     screening_link_secret: SecretStr | None = None
     ats_dial_enabled: bool = False
+    screening_test_application_id: str = ""
+    screening_test_slot: AwareDatetime | None = None
+    screening_test_numbers: str = ""
     llm_provider: str = Field(default="openai", min_length=1, max_length=200, pattern=r"\S")
     llm_base_url: str = OPENAI_BASE_URL
     llm_api_key: SecretStr | None = None
@@ -81,22 +84,7 @@ class Settings(BaseSettings):
     profile_chat_disable_thinking: bool = False
     grader_model: str = Field(default="gpt-6.1-terra", min_length=1, max_length=200, pattern=r"\S")
     grader_chat_disable_thinking: bool = False
-    mailbox_provider_mode: Literal["real", "fake"] = "fake"
-    enabled_mailbox_methods: str = "gmail_oauth,microsoft_oauth"
-    imap_poll_seconds: int = Field(default=60, ge=30, le=900)
-    imap_timeout_seconds: int = Field(default=10, ge=1, le=30)
     public_app_url: str = "http://localhost:3100"
-    public_webhook_url: str | None = None
-    credential_keys: SecretStr | None = None  # JSON {key_id: base64-encoded 32-byte key}
-    credential_active_key: str = "1"
-    gmail_client_id: str | None = None
-    gmail_client_secret: SecretStr | None = None
-    gmail_pubsub_topic: str | None = None
-    gmail_push_audience: str | None = None
-    gmail_push_service_account: str | None = None
-    microsoft_client_id: str | None = None
-    microsoft_client_secret: SecretStr | None = None
-    microsoft_authority: str = "https://login.microsoftonline.com/common"
     document_converter_url: str = "http://127.0.0.1:8300"
     document_conversion_timeout_seconds: int = Field(default=60, ge=1, le=120)
     clamav_host: str = "127.0.0.1"
@@ -108,31 +96,11 @@ class Settings(BaseSettings):
     lease_seconds: int = 300
     max_job_attempts: int = 3
     worker_poll_seconds: float = 1.0
-    screening_test_tenant_id: UUID | None = None
-    screening_availability_file: str = ".local/screening-availability.json"
-    screening_email_limit_per_hour: int = Field(default=30, ge=1, le=100)
-    smtp_host: str | None = None
-    smtp_port: int = Field(default=587, ge=1, le=65535)
-    smtp_username: str | None = None
-    smtp_password: SecretStr | None = None
-    smtp_from_email: str | None = None
-    smtp_from_name: str = "Hiring team"
-    smtp_security: Literal["starttls", "tls"] = "starttls"
-    smtp_timeout_seconds: int = Field(default=20, ge=1, le=60)
 
-    def smtp_configured(self) -> bool:
-        return bool(
-            self.smtp_host
-            and self.smtp_username
-            and self.smtp_password
-            and self.smtp_password.get_secret_value()
-            and self.smtp_from_email
-        )
-
-    @field_validator("screening_test_tenant_id", mode="before")
+    @field_validator("screening_test_slot", mode="before")
     @classmethod
-    def empty_pilot_is_disabled(cls, value: object) -> object:
-        return None if isinstance(value, str) and not value.strip() else value
+    def empty_test_slot_is_unset(cls, value: object) -> object:
+        return None if value == "" else value
 
     @field_validator("llm_provider")
     @classmethod
@@ -167,53 +135,31 @@ class Settings(BaseSettings):
             raise ValueError("AI endpoints require an HTTPS URL without credentials or query data.")
         return value.rstrip("/")
 
-    @field_validator("public_webhook_url", mode="before")
-    @classmethod
-    def empty_webhook_is_unset(cls, value: object) -> object:
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
-
     @model_validator(mode="after")
     def production_guards(self) -> "Settings":
         if self.llm_output_tokens >= self.llm_request_tokens:
             raise ValueError("LLM output tokens must be less than the total request budget.")
-        methods = [
-            value.strip() for value in self.enabled_mailbox_methods.split(",") if value.strip()
-        ]
-        if len(methods) != len(set(methods)) or set(methods) - {
-            "imap",
-            "gmail_oauth",
-            "microsoft_oauth",
-        }:
-            raise ValueError("Choose distinct mailbox methods: imap, gmail_oauth, microsoft_oauth.")
-        self.enabled_mailbox_methods = ",".join(methods)
-        if self.environment == "production" and "imap" in methods:
-            raise ValueError("IMAP App Password connections are for development and testing only.")
         if self.environment == "production" and (
-            self.provider_mode == "fake" or self.mailbox_provider_mode == "fake"
+            self.provider_mode == "fake" or self.composio_mode == "fake"
         ):
             raise ValueError("Fake providers are forbidden in production.")
         if self.llm_api() == "responses" and self.llm_output_mode != "json_schema":
             raise ValueError(
                 "Responses requires json_schema output; use chat_completions otherwise"
             )
-        for origin in (self.public_app_url, self.public_webhook_url):
-            if origin is None:
-                continue
-            parsed = urlsplit(origin)
-            local = parsed.hostname in {"localhost", "127.0.0.1"}
-            if (
-                not parsed.hostname
-                or parsed.username
-                or parsed.query
-                or parsed.fragment
-                or (
-                    parsed.scheme != "https"
-                    and not (parsed.scheme == "http" and local and self.environment != "production")
-                )
-            ):
-                raise ValueError("Public URLs require HTTPS (HTTP loopback in development).")
+        parsed = urlsplit(self.public_app_url)
+        local = parsed.hostname in {"localhost", "127.0.0.1"}
+        if (
+            not parsed.hostname
+            or parsed.username
+            or parsed.query
+            or parsed.fragment
+            or (
+                parsed.scheme != "https"
+                and not (parsed.scheme == "http" and local and self.environment != "production")
+            )
+        ):
+            raise ValueError("The public app URL requires HTTPS (HTTP loopback in development).")
         converter = urlsplit(self.document_converter_url)
         if (
             converter.scheme not in {"http", "https"}
@@ -221,28 +167,7 @@ class Settings(BaseSettings):
             or (converter.username or converter.query or converter.fragment)
         ):
             raise ValueError("Document converter requires a private HTTP(S) endpoint.")
-        if self.credential_keys and self.credential_keys.get_secret_value():
-            try:
-                keys = json.loads(self.credential_keys.get_secret_value())
-                if not isinstance(keys, dict) or self.credential_active_key not in keys:
-                    raise ValueError
-                if any(
-                    not isinstance(key, str)
-                    or not key
-                    or len(base64.b64decode(value, validate=True)) != 32
-                    for key, value in keys.items()
-                ):
-                    raise ValueError
-            except (ValueError, TypeError) as exc:
-                raise ValueError(
-                    "Configure a valid 256-bit credential key ring and active key."
-                ) from exc
         return self
-
-    def mailbox_method_enabled(self, method: str) -> bool:
-        return method in self.enabled_mailbox_methods.split(",") and not (
-            method == "imap" and self.environment == "production"
-        )
 
     def llm_api(self) -> LLMAPIFormat:
         if self.llm_api_format != "auto":

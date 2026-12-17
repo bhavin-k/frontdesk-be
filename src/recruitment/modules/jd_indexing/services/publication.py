@@ -11,9 +11,11 @@ from recruitment.modules.bulk_intake.models.records import (
     read_asset,
     update_asset,
 )
+from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.cv_matching.adapters.embeddings import EMBEDDING_VERSION
 from recruitment.modules.cv_matching.models.match_runs import match_runs
 from recruitment.modules.document_processing.schemas.documents import DocumentFacts
+from recruitment.modules.jd_indexing.schemas.catalog import OpeningFormInput
 
 
 def data_payload(facts: DocumentFacts, pages: list[Row]) -> Row:
@@ -27,12 +29,14 @@ def create_draft(
     opening, revision = UUID(target) if target else uuid4(), uuid4()
     actor = UUID(metadata["member_id"])
     version = 1
+    form = None
     if target:
         lock(connection, f"phase2-opening:{tenant}:{opening}")
         current = current_job(connection, tenant, opening)
         if current["opening_status"] not in {"draft", "open"}:
             raise AppError("OPENING_CLOSED", "Reopen this opening before replacing its JD.", 409)
         version = current["revision"] + 1
+        form = current["extracted_data"].get("opening_form")
     else:
         connection.execute(
             """INSERT INTO frontdesk.job_openings (tenant_id,id,owner_member_id,title)
@@ -40,8 +44,49 @@ def create_draft(
             (tenant, opening, actor, facts.title),
         )
     description = "\n\n".join(page["text"] for page in metadata["pages"] if page["text"])
+    conflicts = []
+    if form:
+        minimum = form["minimum_months"]
+        if (
+            minimum is not None
+            and facts.minimum_months is not None
+            and minimum != facts.minimum_months
+        ):
+            conflicts.append(
+                f"The form lists {minimum} months of experience and the document lists "
+                f"{facts.minimum_months}. Check the required experience before publishing."
+            )
+        facts = facts.model_copy(
+            update={
+                "title": form["title"].strip(),
+                "minimum_months": minimum if minimum is not None else facts.minimum_months,
+                "required": list(
+                    dict.fromkeys([*facts.required, *_requirements(form["requirements"])])
+                )[:80],
+            }
+        )
+        description = f"{form['description']}\n\n{description}"
+    note_facts = metadata.get("job_note_facts")
+    if note_facts:
+        minimum = note_facts["minimum_months"]
+        if (
+            minimum is not None
+            and facts.minimum_months is not None
+            and minimum != facts.minimum_months
+        ):
+            conflicts.append("The supplemental notes and JD disagree about required experience.")
+        facts = facts.model_copy(
+            update={
+                "minimum_months": facts.minimum_months
+                if facts.minimum_months is not None
+                else minimum,
+                "required": list(dict.fromkeys([*facts.required, *note_facts["required"]]))[:80],
+                "preferred": list(dict.fromkeys([*facts.preferred, *note_facts["preferred"]]))[:80],
+            }
+        )
     extracted = data_payload(facts, metadata["pages"])
     extracted["additional_details"] = (metadata.get("additional_details") or "").strip()
+    extracted.update(opening_form=form, conflicts=conflicts, job_note_facts=note_facts)
     connection.execute(
         """INSERT INTO frontdesk.job_revisions
            (tenant_id,id,opening_id,source_asset_id,authored_by_member_id,revision,
@@ -63,11 +108,16 @@ def create_draft(
         tenant,
         file,
         **metadata,
-        status="publishing",
+        status="draft" if conflicts else "publishing",
         opening_id=str(opening),
         revision_id=str(revision),
     )
-    queue_publication(connection, tenant, revision, file)
+    if not conflicts:
+        queue_publication(connection, tenant, revision, file)
+
+
+def _requirements(value: str) -> list[str]:
+    return [line.strip() for line in value.splitlines() if line.strip()][:80]
 
 
 def queue_publication(
@@ -85,6 +135,74 @@ def queue_publication(
 class JobIndex:
     def __init__(self, database: SharedDatabase) -> None:
         self.database = database
+
+    def create_form(self, identity: ActorIdentity, payload: OpeningFormInput) -> Row:
+        tenant, opening = identity.tenant_id, payload.id
+        form = payload.model_dump(mode="json")
+        revision = uuid4()
+        with self.database.transaction() as connection:
+            member = ensure_member(connection, identity)
+            lock(connection, f"phase2-opening:{tenant}:{opening}")
+            existing = connection.execute(
+                """SELECT extracted_data FROM frontdesk.job_revisions
+                   WHERE tenant_id=%s AND opening_id=%s AND revision=1""",
+                (tenant, opening),
+            ).fetchone()
+            if existing:
+                if existing["extracted_data"].get("opening_form") != form:
+                    raise AppError(
+                        "IDEMPOTENCY_CONFLICT", "This opening has already been saved.", 409
+                    )
+                return {"id": opening}
+            title = payload.title.strip()
+            facts = DocumentFacts(
+                title=title,
+                summary=payload.description.strip(),
+                name=None,
+                email=None,
+                phone=None,
+                roles=[title],
+                responsibilities=[],
+                skills=[],
+                certifications=[],
+                education=[],
+                achievements=[],
+                required=_requirements(payload.requirements),
+                preferred=[],
+                minimum_months=payload.minimum_months,
+                relevant_months=None,
+                employment=[],
+                projects=[],
+                missing=[],
+            )
+            connection.execute(
+                """INSERT INTO frontdesk.job_openings (tenant_id,id,owner_member_id,title)
+                   VALUES (%s,%s,%s,%s)""",
+                (tenant, opening, member, title),
+            )
+            connection.execute(
+                """INSERT INTO frontdesk.job_revisions
+                     (tenant_id,id,opening_id,authored_by_member_id,revision,description_text,
+                      extracted_data,extractor_version,shortlist_threshold)
+                   VALUES (%s,%s,%s,%s,1,%s,%s,'opening-form-v1',75)""",
+                (
+                    tenant,
+                    revision,
+                    opening,
+                    member,
+                    payload.description,
+                    Jsonb(
+                        {
+                            **data_payload(facts, []),
+                            "opening_form": form,
+                            "additional_details": payload.requirements,
+                        }
+                    ),
+                ),
+            )
+            if not payload.has_attachment:
+                queue_publication(connection, tenant, revision, None)
+        return {"id": opening}
 
     def draft(self, tenant: UUID, opening: UUID) -> Row:
         with self.database.transaction() as connection:
@@ -109,6 +227,8 @@ class JobIndex:
                 "publication_job": publication,
                 "facts": facts,
                 "additional_details": row["extracted_data"].get("additional_details", ""),
+                "opening_form": row["extracted_data"].get("opening_form"),
+                "conflicts": row["extracted_data"].get("conflicts", []),
                 "pages": row["extracted_data"].get("pages", []),
                 "file_id": row["source_asset_id"],
                 "match_run": runs[0] if runs else None,

@@ -27,36 +27,17 @@ class PostgresJobQueue:
 
     def dispatch(self) -> int:
         with self.db.transaction(self.db.dispatcher) as session:
-            session.execute(
-                text("SELECT schedule_mailboxes(CAST(:methods AS text[]), :seconds)"),
-                {
-                    "methods": self.settings.enabled_mailbox_methods.split(",")
-                    if self.settings.enabled_mailbox_methods
-                    else [],
-                    "seconds": self.settings.imap_poll_seconds,
-                },
-            )
             if self.settings.auto_delete_enabled:
                 session.execute(text("SELECT schedule_retention()"))
                 session.execute(text("SELECT schedule_mail_retention()"))
-            if self.settings.screening_test_tenant_id is not None:
-                session.execute(
-                    text("SELECT schedule_screening_poll(:tenant)"),
-                    {"tenant": self.settings.screening_test_tenant_id},
-                )
             return int(session.scalar(text("SELECT dispatch_outbox()")) or 0)
 
     def claim(self) -> Lease | None:
         with self.db.transaction(self.db.dispatcher) as session:
             row = (
                 session.execute(
-                    text("SELECT * FROM claim_pilot_job(:seconds, CAST(:pilot AS uuid))")
-                    if self.settings.screening_test_tenant_id
-                    else text("SELECT * FROM claim_job(:seconds)"),
-                    {
-                        "seconds": self.settings.lease_seconds,
-                        "pilot": self.settings.screening_test_tenant_id,
-                    },
+                    text("SELECT * FROM claim_job(:seconds)"),
+                    {"seconds": self.settings.lease_seconds},
                 )
                 .mappings()
                 .first()

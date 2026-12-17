@@ -7,6 +7,7 @@ from recruitment.common.api.dependencies import HR, Feature
 from recruitment.common.models.database import Row
 from recruitment.core.errors import AppError, ProviderError
 from recruitment.modules.document_processing.adapters.documents import MAX_BYTES
+from recruitment.modules.screening.schemas.information import InformationSettings
 from recruitment.modules.screening.schemas.question_sets import (
     ImportedQuestions,
     QuestionSetAssignment,
@@ -29,6 +30,12 @@ def assign(question_set: UUID, payload: QuestionSetAssignment, hr: HR, feature: 
     return {"id": question_set}
 
 
+def configure_information(
+    opening: UUID, payload: InformationSettings, hr: HR, feature: Feature
+) -> Row:
+    return question_sets.configure_information(feature.database, hr.tenant_id, opening, payload)
+
+
 def extract(
     hr: HR,
     feature: Feature,
@@ -41,7 +48,7 @@ def extract(
         if not content or len(content) > MAX_BYTES:
             raise AppError("FILE_SIZE", "Upload a nonempty file up to 10 MB.", 413)
         name = (file.filename or "").casefold()
-        if name.endswith(".txt"):
+        if name.endswith((".txt", ".md")):
             try:
                 text = content.decode("utf-8-sig")
             except UnicodeDecodeError as error:
@@ -49,7 +56,7 @@ def extract(
         elif name.endswith(".pdf"):
             pdf = content
         else:
-            raise AppError("QUESTION_SOURCE_FORMAT", "Upload a TXT or PDF file.", 415)
+            raise AppError("QUESTION_SOURCE_FORMAT", "Upload a Markdown, TXT, or PDF file.", 415)
     try:
         return question_sets.import_questions(feature.worker.documents, text, pdf)
     except ProviderError as error:

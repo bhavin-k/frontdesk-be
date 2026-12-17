@@ -1,15 +1,13 @@
 """Verify Composio notifications and queue the scoped Gmail message lookup."""
 
 import base64
-import binascii
-import hashlib
 import hmac
 import json
 import re
 from time import time
 
-from fastapi import Request
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
 
 from recruitment.common.models.database import Row
 from recruitment.common.services.database import SharedDatabase
@@ -24,13 +22,12 @@ GMAIL_MESSAGE_ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 
 def authenticated(payload: bytes, message_id: str, stamp: str, signature: str, secret: str) -> bool:
     try:
-        if abs(time() - int(stamp)) > MAX_EVENT_SKEW or not message_id:
+        if not secret or not message_id or abs(time() - int(stamp)) > MAX_EVENT_SKEW:
             return False
-        key = base64.b64decode(secret.removeprefix("whsec_"), validate=True)
-    except (ValueError, binascii.Error):
+    except ValueError:
         return False
     signed = message_id.encode() + b"." + stamp.encode() + b"." + payload
-    expected = base64.b64encode(hmac.digest(key, signed, hashlib.sha256)).decode("ascii")
+    expected = base64.b64encode(hmac.digest(secret.encode(), signed, "sha256")).decode("ascii")
     return any(
         part.startswith("v1,") and hmac.compare_digest(part[3:], expected)
         for part in signature.split()
@@ -40,7 +37,12 @@ def authenticated(payload: bytes, message_id: str, stamp: str, signature: str, s
 def queue(database: SharedDatabase, event: Row) -> Row:
     metadata = event.get("metadata")
     data = event.get("data")
-    if not isinstance(metadata, dict) or not isinstance(data, dict):
+    if (
+        event.get("type") != "composio.trigger.message"
+        or not isinstance(metadata, dict)
+        or metadata.get("trigger_slug") != "GMAIL_NEW_GMAIL_MESSAGE"
+        or not isinstance(data, dict)
+    ):
         return {"accepted": True}
     account = metadata.get("connected_account_id")
     message = data.get("message_id") or data.get("id") or data.get("messageId")

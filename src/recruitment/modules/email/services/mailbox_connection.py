@@ -71,7 +71,10 @@ def finish(database: SharedDatabase, settings: Settings, hr: ActorIdentity, stat
                     "MAILBOX_LINK_EXPIRED", "Start a new Gmail connection in Integrations.", 409
                 )
             connected_user = user_id(hr)
-            address = mailer(settings).verified_address(account, connected_user)
+            adapter = mailer(settings)
+            address = adapter.verified_address(account, connected_user)
+            if settings.composio_webhook_secret:
+                adapter.subscribe_to_inbox(account)
             save_mailbox(database, hr, address, account, connected_user)
             store.delete(key)
     except LockError:

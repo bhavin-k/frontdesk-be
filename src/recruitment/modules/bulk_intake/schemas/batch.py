@@ -30,8 +30,6 @@ class CreateBatch(Contract):
     def validate_target(self) -> "CreateBatch":
         if self.opening_id and (self.kind != "jd" or len(self.files) != 1):
             raise ValueError("Select one JD when replacing an existing description.")
-        if self.kind == "cv" and any(file.additional_details for file in self.files):
-            raise ValueError("Additional details are available for JDs only.")
         return self
 
 

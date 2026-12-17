@@ -8,6 +8,9 @@ x-runtime: &runtime
     RECRUITMENT_PROVIDER_MODE: ${FRONTDESK_PROVIDER_MODE:-real}
     RECRUITMENT_DATABASE_URL: postgresql+psycopg://recruitment_api:${RECRUITMENT_DB_API_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
     RECRUITMENT_AUTH_DATABASE_URL: postgresql+psycopg://recruitment_auth:${RECRUITMENT_DB_AUTH_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
+    RECRUITMENT_AUTH_SIGNING_KEY: ${FRONTDESK_AUTH_SIGNING_KEY:?Run scripts/configure_docker.py}
+    RECRUITMENT_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+    RECRUITMENT_GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
     RECRUITMENT_WORKER_DATABASE_URL: postgresql+psycopg://recruitment_worker:${RECRUITMENT_DB_WORKER_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
     RECRUITMENT_DISPATCHER_DATABASE_URL: postgresql+psycopg://recruitment_dispatcher:${RECRUITMENT_DB_DISPATCHER_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
     RECRUITMENT_PHASE2_DATABASE_URL: postgresql://frontdesk_recruitment:${FRONTDESK_PHASE2_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
@@ -20,6 +23,9 @@ x-runtime: &runtime
     RECRUITMENT_COMPOSIO_WEBHOOK_SECRET: ${COMPOSIO_WEBHOOK_SECRET:-}
     RECRUITMENT_SCREENING_LINK_SECRET: ${FRONTDESK_SCREENING_LINK_SECRET:?Run scripts/configure_docker.py}
     RECRUITMENT_ATS_DIAL_ENABLED: ${FRONTDESK_ATS_DIAL_ENABLED:-true}
+    RECRUITMENT_SCREENING_TEST_APPLICATION_ID: ${FRONTDESK_SCREENING_TEST_APPLICATION_ID:-}
+    RECRUITMENT_SCREENING_TEST_SLOT: ${FRONTDESK_SCREENING_TEST_SLOT:-}
+    RECRUITMENT_SCREENING_TEST_NUMBERS: ${VOICE_AGENT_TEST_NUMBERS:-}
     RECRUITMENT_SARVAM_API_KEY: ${RECRUITMENT_SARVAM_API_KEY:?Set the Sarvam API key in .env.docker}
     RECRUITMENT_LLM_PROVIDER: sarvam
     RECRUITMENT_LLM_BASE_URL: https://api.sarvam.ai/v2
@@ -31,27 +37,6 @@ x-runtime: &runtime
     RECRUITMENT_CLAMAV_PORT: "3310"
     RECRUITMENT_DOCUMENT_CONVERTER_URL: http://conversion-gateway:8080
     RECRUITMENT_PUBLIC_APP_URL: ${APP_BASE_URL:-http://localhost:3100}
-    RECRUITMENT_PUBLIC_WEBHOOK_URL: ${RECRUITMENT_PUBLIC_WEBHOOK_URL:-}
-    RECRUITMENT_MAILBOX_PROVIDER_MODE: ${RECRUITMENT_MAILBOX_PROVIDER_MODE:-fake}
-    RECRUITMENT_ENABLED_MAILBOX_METHODS: ${RECRUITMENT_ENABLED_MAILBOX_METHODS:-gmail_oauth,microsoft_oauth}
-    RECRUITMENT_CREDENTIAL_KEYS: "${RECRUITMENT_CREDENTIAL_KEYS:-}"
-    RECRUITMENT_CREDENTIAL_ACTIVE_KEY: ${RECRUITMENT_CREDENTIAL_ACTIVE_KEY:-1}
-    RECRUITMENT_GMAIL_CLIENT_ID: ${RECRUITMENT_GMAIL_CLIENT_ID:-}
-    RECRUITMENT_GMAIL_CLIENT_SECRET: ${RECRUITMENT_GMAIL_CLIENT_SECRET:-}
-    RECRUITMENT_GMAIL_PUBSUB_TOPIC: ${RECRUITMENT_GMAIL_PUBSUB_TOPIC:-}
-    RECRUITMENT_GMAIL_PUSH_AUDIENCE: ${RECRUITMENT_GMAIL_PUSH_AUDIENCE:-}
-    RECRUITMENT_GMAIL_PUSH_SERVICE_ACCOUNT: ${RECRUITMENT_GMAIL_PUSH_SERVICE_ACCOUNT:-}
-    RECRUITMENT_MICROSOFT_CLIENT_ID: ${RECRUITMENT_MICROSOFT_CLIENT_ID:-}
-    RECRUITMENT_MICROSOFT_CLIENT_SECRET: ${RECRUITMENT_MICROSOFT_CLIENT_SECRET:-}
-    RECRUITMENT_MICROSOFT_AUTHORITY: ${RECRUITMENT_MICROSOFT_AUTHORITY:-https://login.microsoftonline.com/common}
-    RECRUITMENT_SMTP_HOST: ${RECRUITMENT_SMTP_HOST:-}
-    RECRUITMENT_SMTP_PORT: ${RECRUITMENT_SMTP_PORT:-587}
-    RECRUITMENT_SMTP_USERNAME: ${RECRUITMENT_SMTP_USERNAME:-}
-    RECRUITMENT_SMTP_PASSWORD: ${RECRUITMENT_SMTP_PASSWORD:-}
-    RECRUITMENT_SMTP_FROM_EMAIL: ${RECRUITMENT_SMTP_FROM_EMAIL:-}
-    RECRUITMENT_SMTP_FROM_NAME: ${RECRUITMENT_SMTP_FROM_NAME:-Hiring team}
-    RECRUITMENT_SMTP_SECURITY: ${RECRUITMENT_SMTP_SECURITY:-starttls}
-    RECRUITMENT_SCREENING_TEST_TENANT_ID: ${RECRUITMENT_SCREENING_TEST_TENANT_ID:-}
     RECRUITMENT_SCREENING_AVAILABILITY_FILE: config/screening-availability.json
     RECRUITMENT_LANGFUSE_PUBLIC_KEY: ${RECRUITMENT_LANGFUSE_PUBLIC_KEY:-}
     RECRUITMENT_LANGFUSE_SECRET_KEY: ${RECRUITMENT_LANGFUSE_SECRET_KEY:-}
@@ -287,12 +272,57 @@ services:
       retries: 12
     restart: unless-stopped
 
+  callback-gateway:
+    profiles: [public-callbacks]
+    image: nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
+    user: "101:101"
+    volumes:
+      - ./docker/callback-gateway-nginx.conf:/etc/nginx/nginx.conf:ro
+    networks: [app, callback-uplink]
+    depends_on:
+      frontdesk-api:
+        condition: service_healthy
+      voice-agent:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=16m,uid=101,gid=101
+      - /var/cache/nginx:rw,nosuid,size=16m,uid=101,gid=101
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped
+
+  ngrok:
+    profiles: [public-callbacks]
+    image: ngrok/ngrok:alpine
+    environment:
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:-}
+      NGROK_OPTIONAL_TELEMETRY: "false"
+    command:
+      - http
+      - http://callback-gateway:8080
+      - --url=${VOICE_AGENT_PUBLIC_ORIGIN:-}
+      - --inspect=false
+      - --log=stdout
+      - --log-format=json
+    networks: [callback-uplink]
+    depends_on:
+      callback-gateway:
+        condition: service_healthy
+    restart: unless-stopped
+
 networks:
   app:
     name: ${FRONTDESK_DOCKER_NETWORK:-frontdesk-app}
   conversion:
     internal: true
   conversion-entrypoint:
+  callback-uplink:
 
 volumes:
   redis-data:

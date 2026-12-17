@@ -21,5 +21,5 @@ def configure_provider_logging() -> None:
     access = logging.getLogger("uvicorn.access")
     if not any(isinstance(item, PrivateLinkFilter) for item in access.filters):
         access.addFilter(PrivateLinkFilter())
-    for name in ("httpx", "httpcore", "google.auth", "google_auth_oauthlib", "msal", "oauthlib"):
+    for name in ("httpx", "httpcore", "google.auth"):
         logging.getLogger(name).setLevel(logging.WARNING)

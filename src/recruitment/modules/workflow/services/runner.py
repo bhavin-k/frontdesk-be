@@ -5,13 +5,9 @@ from contextlib import contextmanager, suppress
 
 from recruitment.common.services.providers import Providers
 from recruitment.core.errors import ProviderError
-from recruitment.modules.email.adapters.mail_runtime import MailboxRuntime
-from recruitment.modules.email.services.mail_intake import MailboxJobs
-from recruitment.modules.email.services.notifications import NotificationJobs
 from recruitment.modules.intake.services.processing import CVProcessor
 from recruitment.modules.ranking.services.ranking import RankingJobs
 from recruitment.modules.retention.services.deletion import RetentionService
-from recruitment.modules.screening.services.screening import ScreeningJobs
 from recruitment.modules.workflow.models.queue import Lease, LeaseLost, WorkerQueue
 
 logger = logging.getLogger(__name__)
@@ -22,18 +18,11 @@ class Worker:
         self,
         queue: WorkerQueue,
         providers: Providers,
-        screening: ScreeningJobs | None = None,
     ) -> None:
         self.queue = queue
         self.processor = CVProcessor(queue, providers)
         self.retention = RetentionService(queue)
-        self.notifications = NotificationJobs(queue)
         self.ranking = RankingJobs(queue, providers)
-        providers.mailboxes = providers.mailboxes or MailboxRuntime(queue.settings)
-        self.mailboxes = MailboxJobs(queue, providers, providers.mailboxes)
-        self.screening = screening or ScreeningJobs.configured(
-            queue, providers.mailboxes, providers.client
-        )
 
     @contextmanager
     def heartbeat(self, lease: Lease) -> Iterator[None]:
@@ -68,8 +57,6 @@ class Worker:
                     raise ProviderError("RETRY_EXHAUSTED")
                 if lease.kind == "cv.uploaded":
                     self.processor.process(lease)
-                elif lease.kind == "notification.send":
-                    self.notifications.send(lease)
                 elif lease.kind == "ranking.run":
                     self.ranking.run(lease)
                 elif lease.kind == "retention.settings_changed":
@@ -80,16 +67,6 @@ class Worker:
                     self.retention.delete_upload(lease)
                 elif lease.kind == "retention.mail_due":
                     self.retention.delete_mail_source(lease)
-                elif lease.kind == "mailbox.sync":
-                    self.mailboxes.sync(lease)
-                elif lease.kind == "mailbox.maintain":
-                    self.mailboxes.maintain(lease)
-                elif lease.kind == "mailbox.disconnect":
-                    self.mailboxes.disconnect(lease)
-                elif lease.kind == "mail.attachment":
-                    self.mailboxes.attachment(lease)
-                elif lease.kind.startswith("screening.") and self.screening:
-                    self.screening.run(lease)
                 else:
                     raise ProviderError("UNKNOWN_JOB")
                 self.queue.finish(lease)
@@ -111,7 +88,5 @@ class Worker:
             with suppress(LeaseLost):
                 if lease.kind == "ranking.run":
                     self.ranking.failed(lease, error)
-                if lease.kind.startswith("screening.") and self.screening:
-                    self.screening.failed(lease, error)
                 self.queue.fail(lease, error)
         return True

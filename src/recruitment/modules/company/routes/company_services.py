@@ -47,7 +47,7 @@ def status(tenant_id: UUID, actor: Actor, services: Services) -> dict[str, Any]:
             "timezone": "Asia/Kolkata",
             "currency": "INR",
             "commercial_billing": False,
-            "email": {"provider": "smtp", "configured": cfg.smtp_configured()},
+            "email": {"provider": "composio", "configured": bool(cfg.composio_api_key)},
             "ai": {"configured": bool(cfg.llm_key()), "mode": cfg.provider_mode},
             "telephony": {"configured": False},
             "video": {"configured": False},

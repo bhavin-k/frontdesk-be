@@ -10,7 +10,6 @@ from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.models.records import enqueue
-from recruitment.modules.candidates.models.profiles import normalize_phone
 from recruitment.modules.screening.schemas.outreach import BookScreening
 from recruitment.modules.screening.services.booking_tokens import (
     CONSENT_NOTICE,
@@ -22,6 +21,7 @@ from recruitment.modules.screening.services.booking_tokens import (
     token_hash,
     validate_token,
 )
+from recruitment.modules.screening.services.information import indian_phone, phone_is_shared
 from recruitment.modules.screening.services.outreach import (
     candidate_thread,
     enqueue_message,
@@ -42,13 +42,16 @@ VOICE_PROMPT_DIRECTORY = Path("voice_agent/src/voice_agent/prompts")
 def resolve(connection: Connection, settings: Settings, token: str) -> Row:
     screening = validate_token(secret(settings), token)
     row = connection.execute(
-        """SELECT s.tenant_id,s.id,s.status,s.booking_token_expires_at,s.reschedule_count,o.title
+        """SELECT s.tenant_id,s.id,s.application_id,s.status,s.booking_token_expires_at,
+                  s.reschedule_count,o.title
            FROM frontdesk.screenings s
            JOIN frontdesk.job_openings o ON (o.tenant_id,o.id)=(s.tenant_id,s.opening_id)
            JOIN frontdesk.applications a ON (a.tenant_id,a.id)=(s.tenant_id,s.application_id)
            JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
            WHERE s.id=%s AND s.booking_token_hash=%s AND s.booking_token_expires_at>now()
              AND s.status IN ('invited','booked','awaiting_rebooking')
+             AND s.information_prepared AND cardinality(s.information_pending)=0
+             AND s.question_set_id IS NOT NULL AND a.automation_paused_at IS NULL
              AND o.status='open' AND a.stage IN ('shortlisted','screening')
              AND c.email_opt_out_at IS NULL
              AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
@@ -70,7 +73,24 @@ def booking_status(connection: Connection, tenant: UUID, screening: UUID) -> Row
     ).fetchone()
 
 
-def open_slots(connection: Connection, row: Row, now: datetime) -> list[datetime]:
+def test_slot(settings: Settings, row: Row, now: datetime) -> datetime | None:
+    start = settings.screening_test_slot
+    if (
+        start is not None
+        and settings.local_docker
+        and settings.environment != "production"
+        and settings.ats_dial_enabled
+        and settings.screening_test_numbers
+        and settings.screening_test_application_id == str(row["application_id"])
+        and now < start < row["booking_token_expires_at"]
+    ):
+        return start
+    return None
+
+
+def open_slots(
+    connection: Connection, row: Row, now: datetime, extra: datetime | None = None
+) -> list[datetime]:
     expiry = row["booking_token_expires_at"]
     taken = connection.execute(
         """SELECT starts_at,ends_at FROM frontdesk.screening_bookings
@@ -78,9 +98,12 @@ def open_slots(connection: Connection, row: Row, now: datetime) -> list[datetime
              AND ends_at>%s AND starts_at<%s""",
         (row["tenant_id"], row["id"], now, expiry),
     ).fetchall()
+    slots = candidate_slots(now, expiry)
+    if extra is not None and extra not in slots:
+        slots.insert(0, extra)
     return [
         start
-        for start in candidate_slots(now, expiry)
+        for start in slots
         if not any(
             start < item["ends_at"] and start + SLOT_DURATION > item["starts_at"] for item in taken
         )
@@ -91,7 +114,8 @@ def preview(database: SharedDatabase, settings: Settings, token: str) -> Row:
     with database.transaction() as connection:
         row = resolve(connection, settings, token)
         booking = booking_status(connection, row["tenant_id"], row["id"])
-        slots = open_slots(connection, row, datetime.now(UTC))
+        now = datetime.now(UTC)
+        slots = open_slots(connection, row, now, test_slot(settings, row, now))
     return {
         "title": row["title"],
         "slots": slots,
@@ -105,7 +129,8 @@ def frozen_voice(connection: Connection, tenant: UUID, screening: UUID) -> Row:
     row = connection.execute(
         """SELECT t.name AS company,c.full_name AS candidate_name,o.title AS role_title,
                   j.description_text,r.extracted_data->'facts'->>'summary' AS resume_summary,
-                  j.extracted_data->'facts'->>'summary' AS jd_summary
+                  j.extracted_data->'facts'->>'summary' AS jd_summary,
+                  coalesce(q.duration_minutes,10) * 60 AS duration_seconds
            FROM frontdesk.screenings s
            JOIN frontdesk.tenants t ON t.id=s.tenant_id
            JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
@@ -113,6 +138,7 @@ def frozen_voice(connection: Connection, tenant: UUID, screening: UUID) -> Row:
            JOIN frontdesk.job_revisions j ON (j.tenant_id,j.id)=(s.tenant_id,s.job_revision_id)
            JOIN frontdesk.resume_revisions r
              ON (r.tenant_id,r.id)=(s.tenant_id,s.resume_revision_id)
+           LEFT JOIN frontdesk.question_sets q ON (q.tenant_id,q.id)=(s.tenant_id,s.question_set_id)
            WHERE s.tenant_id=%s AND s.id=%s""",
         (tenant, screening),
     ).fetchone()
@@ -140,7 +166,7 @@ def frozen_voice(connection: Connection, tenant: UUID, screening: UUID) -> Row:
             "frp": "sarvam-105b",
             "grader": "sarvam-105b",
         },
-        "duration_seconds": int(SLOT_DURATION.total_seconds()),
+        "duration_seconds": row["duration_seconds"],
         "prompt_versions": fingerprints,
         "record_audio": True,
     }
@@ -176,7 +202,7 @@ def queue_dial(
 
 
 def book(database: SharedDatabase, settings: Settings, token: str, payload: BookScreening) -> Row:
-    phone = normalize_phone(payload.phone)
+    phone = indian_phone(payload.phone)
     start = payload.starts_at
     if not phone or start.tzinfo is None:
         raise AppError(
@@ -191,7 +217,12 @@ def book(database: SharedDatabase, settings: Settings, token: str, payload: Book
         now = datetime.now(UTC)
         if existing and existing["starts_at"] == start:
             return {"starts_at": start, "status": "booked"}
-        if start not in open_slots(connection, item, now):
+        extra = test_slot(settings, item, now)
+        if start == extra and phone not in {
+            indian_phone(number) for number in settings.screening_test_numbers.split(",")
+        }:
+            raise AppError("TEST_NUMBER_REQUIRED", "Enter the configured test phone number.", 422)
+        if start not in open_slots(connection, item, now, extra):
             raise AppError(
                 "SLOT_UNAVAILABLE", "That slot is unavailable. Choose another time.", 409
             )
@@ -202,6 +233,8 @@ def book(database: SharedDatabase, settings: Settings, token: str, payload: Book
         thread = candidate_thread(connection, tenant, screening)
         if not thread:
             raise invalid_token()
+        if phone_is_shared(connection, tenant, thread["candidate_id"], phone):
+            raise AppError("PHONE_CONFLICT", "Ask the recruiter to verify this phone number.", 409)
         if existing:
             connection.execute(
                 """UPDATE frontdesk.screening_bookings SET status='superseded',cancelled_at=now()

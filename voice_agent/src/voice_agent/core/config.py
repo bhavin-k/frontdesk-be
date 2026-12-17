@@ -123,7 +123,7 @@ class Settings(BaseSettings):
         parsed = urlsplit(value)
         databases = {"/frontdesk_voice_dev", "/frontdesk_voice_test"}
         if self.ats_enabled or self.local_docker:
-            databases.add("/frontdesk_phase2_ui")
+            databases.update({"/frontdesk_phase2_ui", "/frontdesk_ats_local"})
         local_host = parsed.hostname in {"127.0.0.1", "localhost"} or (
             self.local_docker and parsed.hostname == "frontdesk-postgres"
         )

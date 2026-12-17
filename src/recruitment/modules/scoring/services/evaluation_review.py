@@ -14,7 +14,6 @@ from recruitment.common.services.persistence import (
     missing,
     remember_request,
 )
-from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.core.time import utcnow
 from recruitment.modules.auth.services.auth import Principal
@@ -24,7 +23,6 @@ from recruitment.modules.retention.models.retention import deadline
 from recruitment.modules.retention.models.retention_setting import RetentionSetting
 from recruitment.modules.scoring.models.matching import MatchingEvaluation, RoleAssessment
 from recruitment.modules.scoring.models.review_decision import ReviewDecision
-from recruitment.modules.screening.services.screening_records import start_screening
 
 
 def decide_evaluation(
@@ -39,7 +37,6 @@ def decide_evaluation(
     confirmed: bool,
     reason: str | None,
     key: str,
-    settings: Settings,
 ) -> tuple[dict[str, Any], bool]:
     if decision == "reject" and not confirmed:
         raise AppError("CONFIRMATION_REQUIRED", "Confirm the rejection before saving it.")
@@ -154,7 +151,6 @@ def decide_evaluation(
         emit(session, tenant_id, "review.recorded", app.id, f"review.recorded:{record.id}")
         if decision == "shortlist":
             emit(session, tenant_id, "shortlist.ready", app.id, f"shortlist.ready:{record.id}")
-            start_screening(session, settings, app, principal.user_id)
         remember_request(session, tenant_id, "decision", key, payload, record.id)
         return {
             "id": record.id,
