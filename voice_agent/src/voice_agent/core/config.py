@@ -53,6 +53,9 @@ class Settings(BaseSettings):
         extra="ignore",
     )
     mode: Literal["fake", "live"] = "fake"
+    local_docker: bool = False
+    redis_url: SecretStr | None = None
+    ats_enabled: bool = False
     langfuse_public_key: SecretStr | None = None
     langfuse_secret_key: SecretStr | None = None
     langfuse_base_url: str = "https://cloud.langfuse.com"
@@ -115,13 +118,19 @@ class Settings(BaseSettings):
         """Resolve a DSN and limit the standalone service to its local database."""
         secret = self.migration_database_url if owner else self.database_url
         if secret is None:
-            raise ValueError("Set the standalone voice database URL in voice_agent/.env.")
+            raise ValueError("Set the voice database URL for the selected runtime.")
         value = secret.get_secret_value()
         parsed = urlsplit(value)
+        databases = {"/frontdesk_voice_dev", "/frontdesk_voice_test"}
+        if self.ats_enabled or self.local_docker:
+            databases.add("/frontdesk_phase2_ui")
+        local_host = parsed.hostname in {"127.0.0.1", "localhost"} or (
+            self.local_docker and parsed.hostname == "frontdesk-postgres"
+        )
         if (
             parsed.scheme != "postgresql"
-            or parsed.hostname not in {"127.0.0.1", "localhost"}
-            or parsed.path not in {"/frontdesk_voice_dev", "/frontdesk_voice_test"}
+            or not local_host
+            or parsed.path not in databases
             or not parsed.username
             or parsed.query
         ):

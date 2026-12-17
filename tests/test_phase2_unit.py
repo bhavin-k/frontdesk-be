@@ -1,11 +1,14 @@
+import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import uuid4
 
 import pymupdf
 import pytest
+from pydantic import SecretStr, ValidationError
 
 from recruitment.common.services.sarvam import SarvamDocuments
+from recruitment.core.config import SARVAM_CHAT_BASE_URL, Settings
 from recruitment.core.errors import ProviderError
 from recruitment.modules.cv_matching.adapters.embeddings import (
     NATIVE_DIMENSIONS,
@@ -33,6 +36,43 @@ from recruitment.modules.document_processing.services.render_process import (
 )
 from recruitment.modules.document_processing.services.visibility import visible_pages
 from recruitment.modules.hr_review.services.evidence_review import evidence_review
+from recruitment.modules.screening.schemas.question_sets import ImportedQuestions
+
+
+def test_question_import_schema_omits_patterns_and_still_rejects_blank_text():
+    question = {
+        "prompt_text": "  How do you test a retry?  ",
+        "category": "technical",
+        "rubric": [{"description": "Verifies that the operation runs once.", "points": 10}],
+        "required": False,
+        "allow_follow_up": True,
+    }
+
+    draft = ImportedQuestions.model_validate(
+        {"name": "  Python screening  ", "questions": [question]}
+    )
+
+    assert '"pattern"' not in json.dumps(ImportedQuestions.model_json_schema())
+    assert draft.name == "Python screening"
+    assert draft.questions[0].prompt_text == "How do you test a retry?"
+    with pytest.raises(ValidationError):
+        ImportedQuestions.model_validate(
+            {"name": draft.name, "questions": [{**question, "prompt_text": " \t "}]}
+        )
+
+
+def test_sarvam_gateway_reuses_the_provider_key_only_for_sarvam():
+    key = SecretStr("fictional-sarvam-key")
+    assert (
+        Settings.model_construct(llm_base_url=SARVAM_CHAT_BASE_URL, sarvam_api_key=key).llm_key()
+        == key
+    )
+    assert (
+        Settings.model_construct(
+            llm_base_url="https://example.com/v2", sarvam_api_key=key
+        ).llm_key()
+        is None
+    )
 
 
 def facts(**fields):

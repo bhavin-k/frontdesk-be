@@ -145,17 +145,7 @@ async def initialize_database(settings: Settings, schema_path: Path) -> None:
                 (FIXTURE_TENANT_SLUG, "Frontdesk Voice Development"),
             )
             await connection.execute(
-                """
-                GRANT USAGE ON SCHEMA frontdesk TO frontdesk_voice;
-                GRANT SELECT ON frontdesk.tenants, frontdesk.candidates TO frontdesk_voice;
-                GRANT UPDATE (settings) ON frontdesk.tenants TO frontdesk_voice;
-                GRANT SELECT, UPDATE ON frontdesk.screenings, frontdesk.screening_bookings,
-                    frontdesk.screening_items TO frontdesk_voice;
-                GRANT SELECT, INSERT, UPDATE ON frontdesk.call_attempts,
-                    frontdesk.workflow_jobs TO frontdesk_voice;
-                GRANT SELECT, INSERT ON frontdesk.call_transcript_turns, frontdesk.assets
-                    TO frontdesk_voice;
-            """,
+                schema_path.with_name("006_voice_access.sql").read_text(encoding="utf-8"),
                 prepare=False,
             )
     if not await Database(settings.secret_database_url()).ready():

@@ -1,6 +1,7 @@
 """Composition for the Phase 2 modules."""
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from langfuse import Langfuse
 
@@ -31,6 +32,8 @@ class Phase2:
     previews: DocumentPreviews
     worker: JobWorker
     telemetry: Langfuse | None = None
+    recordings_dir: Path = Path("voice_agent/var/recordings")
+    settings: Settings | None = None
 
     @classmethod
     def configured(
@@ -63,5 +66,9 @@ class Phase2:
                 DocumentProcessor(sarvam, scanner, converter),
                 embeddings,
                 Matcher(database, sarvam, embeddings),
+                settings.recordings_dir,
+                settings,
             ),
+            recordings_dir=settings.recordings_dir,
+            settings=settings,
         )

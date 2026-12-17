@@ -85,6 +85,7 @@ def parser() -> argparse.ArgumentParser:
     result = actions.add_parser("show-result", help="Read the transcript, answers, and outcome.")
     result.add_argument("screening_id", type=UUID)
     run = actions.add_parser("run", help="Start the local listener and workers.")
+    run.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1")
     run.add_argument("--port", type=int, default=8080)
     actions.add_parser("run-offline", help="Drain queued fake jobs without opening a listener.")
     actions.add_parser("frp-draft", help="Generate acknowledgement JSON for human review.")
@@ -219,7 +220,7 @@ async def execute(args: argparse.Namespace, settings: Settings) -> None:
             server = uvicorn.Server(
                 uvicorn.Config(
                     create_app(settings),
-                    host="127.0.0.1",
+                    host=args.host,
                     port=args.port,
                     ws_max_size=WS_MAX_MESSAGE_BYTES,
                     access_log=False,

@@ -3,9 +3,6 @@ name: recruitment-phase2
 x-runtime: &runtime
   image: frontdesk-backend:local
   pull_policy: never
-  env_file:
-    - path: ${FRONTDESK_BACKEND_ENV_FILE:-.env}
-      required: false
   environment:
     RECRUITMENT_LOCAL_DOCKER: "true"
     RECRUITMENT_PROVIDER_MODE: ${FRONTDESK_PROVIDER_MODE:-real}
@@ -15,15 +12,53 @@ x-runtime: &runtime
     RECRUITMENT_DISPATCHER_DATABASE_URL: postgresql+psycopg://recruitment_dispatcher:${RECRUITMENT_DB_DISPATCHER_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
     RECRUITMENT_PHASE2_DATABASE_URL: postgresql://frontdesk_recruitment:${FRONTDESK_PHASE2_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
     RECRUITMENT_PHASE2_ASSET_DIR: /app/.local/documents
+    RECRUITMENT_RECORDINGS_DIR: /app/.local/recordings
+    RECRUITMENT_REDIS_URL: redis://redis:6379/0
+    RECRUITMENT_COMPOSIO_MODE: ${FRONTDESK_COMPOSIO_MODE:-fake}
+    RECRUITMENT_COMPOSIO_API_KEY: ${COMPOSIO_API_KEY:-}
+    RECRUITMENT_COMPOSIO_TEST_SENDER: ${FRONTDESK_COMPOSIO_TEST_SENDER:-biton.tree.hr@gmail.com}
+    RECRUITMENT_COMPOSIO_WEBHOOK_SECRET: ${COMPOSIO_WEBHOOK_SECRET:-}
+    RECRUITMENT_SCREENING_LINK_SECRET: ${FRONTDESK_SCREENING_LINK_SECRET:?Run scripts/configure_docker.py}
+    RECRUITMENT_ATS_DIAL_ENABLED: ${FRONTDESK_ATS_DIAL_ENABLED:-true}
     RECRUITMENT_SARVAM_API_KEY: ${RECRUITMENT_SARVAM_API_KEY:?Set the Sarvam API key in .env.docker}
+    RECRUITMENT_LLM_PROVIDER: sarvam
+    RECRUITMENT_LLM_BASE_URL: https://api.sarvam.ai/v2
+    RECRUITMENT_LLM_API_FORMAT: chat_completions
+    RECRUITMENT_LLM_OUTPUT_TOKENS: "8192"
+    RECRUITMENT_PROFILE_MODEL: glm5.3-flash
+    RECRUITMENT_GRADER_MODEL: glm5.3-flash
     RECRUITMENT_CLAMAV_HOST: clamav
     RECRUITMENT_CLAMAV_PORT: "3310"
     RECRUITMENT_DOCUMENT_CONVERTER_URL: http://conversion-gateway:8080
     RECRUITMENT_PUBLIC_APP_URL: ${APP_BASE_URL:-http://localhost:3100}
+    RECRUITMENT_PUBLIC_WEBHOOK_URL: ${RECRUITMENT_PUBLIC_WEBHOOK_URL:-}
+    RECRUITMENT_MAILBOX_PROVIDER_MODE: ${RECRUITMENT_MAILBOX_PROVIDER_MODE:-fake}
+    RECRUITMENT_ENABLED_MAILBOX_METHODS: ${RECRUITMENT_ENABLED_MAILBOX_METHODS:-gmail_oauth,microsoft_oauth}
+    RECRUITMENT_CREDENTIAL_KEYS: "${RECRUITMENT_CREDENTIAL_KEYS:-}"
+    RECRUITMENT_CREDENTIAL_ACTIVE_KEY: ${RECRUITMENT_CREDENTIAL_ACTIVE_KEY:-1}
+    RECRUITMENT_GMAIL_CLIENT_ID: ${RECRUITMENT_GMAIL_CLIENT_ID:-}
+    RECRUITMENT_GMAIL_CLIENT_SECRET: ${RECRUITMENT_GMAIL_CLIENT_SECRET:-}
+    RECRUITMENT_GMAIL_PUBSUB_TOPIC: ${RECRUITMENT_GMAIL_PUBSUB_TOPIC:-}
+    RECRUITMENT_GMAIL_PUSH_AUDIENCE: ${RECRUITMENT_GMAIL_PUSH_AUDIENCE:-}
+    RECRUITMENT_GMAIL_PUSH_SERVICE_ACCOUNT: ${RECRUITMENT_GMAIL_PUSH_SERVICE_ACCOUNT:-}
+    RECRUITMENT_MICROSOFT_CLIENT_ID: ${RECRUITMENT_MICROSOFT_CLIENT_ID:-}
+    RECRUITMENT_MICROSOFT_CLIENT_SECRET: ${RECRUITMENT_MICROSOFT_CLIENT_SECRET:-}
+    RECRUITMENT_MICROSOFT_AUTHORITY: ${RECRUITMENT_MICROSOFT_AUTHORITY:-https://login.microsoftonline.com/common}
+    RECRUITMENT_SMTP_HOST: ${RECRUITMENT_SMTP_HOST:-}
+    RECRUITMENT_SMTP_PORT: ${RECRUITMENT_SMTP_PORT:-587}
+    RECRUITMENT_SMTP_USERNAME: ${RECRUITMENT_SMTP_USERNAME:-}
+    RECRUITMENT_SMTP_PASSWORD: ${RECRUITMENT_SMTP_PASSWORD:-}
+    RECRUITMENT_SMTP_FROM_EMAIL: ${RECRUITMENT_SMTP_FROM_EMAIL:-}
+    RECRUITMENT_SMTP_FROM_NAME: ${RECRUITMENT_SMTP_FROM_NAME:-Hiring team}
+    RECRUITMENT_SMTP_SECURITY: ${RECRUITMENT_SMTP_SECURITY:-starttls}
+    RECRUITMENT_SCREENING_TEST_TENANT_ID: ${RECRUITMENT_SCREENING_TEST_TENANT_ID:-}
+    RECRUITMENT_SCREENING_AVAILABILITY_FILE: config/screening-availability.json
+    RECRUITMENT_LANGFUSE_PUBLIC_KEY: ${RECRUITMENT_LANGFUSE_PUBLIC_KEY:-}
+    RECRUITMENT_LANGFUSE_SECRET_KEY: ${RECRUITMENT_LANGFUSE_SECRET_KEY:-}
     RECRUITMENT_LANGFUSE_BASE_URL: ${FRONTDESK_LANGFUSE_URL:-http://host.docker.internal:3000}
-    RECRUITMENT_VOICE_AGENT_BASE_URL: ${FRONTDESK_VOICE_AGENT_URL:-http://host.docker.internal:8080}
   volumes:
     - ${FRONTDESK_ASSET_DIR:-./.local/phase2-documents}:/app/.local/documents
+    - ${FRONTDESK_RECORDINGS_DIR:-./voice_agent/var/recordings}:/app/.local/recordings:ro
   networks:
     - default
     - app
@@ -31,6 +66,31 @@ x-runtime: &runtime
   restart: unless-stopped
 
 services:
+  storage-init:
+    image: frontdesk-backend:local
+    pull_policy: never
+    user: "0:0"
+    network_mode: none
+    command: ["python", "scripts/prepare_docker_storage.py"]
+    volumes:
+      - ${FRONTDESK_ASSET_DIR:-./.local/phase2-documents}:/app/.local/documents
+      - ${FRONTDESK_RECORDINGS_DIR:-./voice_agent/var/recordings}:/app/.local/recordings
+      - ./voice_agent/var/acknowledgements:/app/.local/acknowledgements
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:${FRONTDESK_REDIS_PORT:-56379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
   frontdesk-postgres:
     image: pgvector/pgvector:0.8.7-pg16-bookworm
     environment:
@@ -55,33 +115,84 @@ services:
     build: .
     command: ["python", "scripts/bootstrap_docker_database.py"]
     environment:
-      RECRUITMENT_MIGRATION_DATABASE_URL: postgresql+psycopg://frontdesk_owner:${FRONTDESK_POSTGRES_PASSWORD_URL:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-frontdesk_voice_dev}
+      FRONTDESK_POSTGRES_PASSWORD: ${FRONTDESK_POSTGRES_PASSWORD:?Run scripts/configure_docker.py}
       RECRUITMENT_DB_API_PASSWORD: ${RECRUITMENT_DB_API_PASSWORD:?Run scripts/configure_docker.py}
       RECRUITMENT_DB_AUTH_PASSWORD: ${RECRUITMENT_DB_AUTH_PASSWORD:?Run scripts/configure_docker.py}
       RECRUITMENT_DB_WORKER_PASSWORD: ${RECRUITMENT_DB_WORKER_PASSWORD:?Run scripts/configure_docker.py}
       RECRUITMENT_DB_DISPATCHER_PASSWORD: ${RECRUITMENT_DB_DISPATCHER_PASSWORD:?Run scripts/configure_docker.py}
       FRONTDESK_PHASE2_PASSWORD: ${FRONTDESK_PHASE2_PASSWORD:?Run scripts/configure_docker.py}
+      FRONTDESK_VOICE_PASSWORD: ${FRONTDESK_VOICE_PASSWORD:?Run scripts/configure_docker.py}
     networks:
       - app
     depends_on:
       frontdesk-postgres:
         condition: service_healthy
+      storage-init:
+        condition: service_completed_successfully
 
   clamav:
-    extends:
-      file: compose.phase2.yml
-      service: clamav
-    profiles: !reset []
+    image: clamav/clamav:1.5.4@sha256:6d87c712e3391e13c1ba6e05dfb074d4b1ddb5a6834b23bb9da990d2a4ef042a
+    ports:
+      - "127.0.0.1:${FRONTDESK_CLAMAV_PORT:-3310}:3310"
+    volumes:
+      - clamav-signatures:/var/lib/clamav
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 4g
+    cpus: 2
+    restart: unless-stopped
 
   document-converter:
-    extends:
-      file: compose.phase2.yml
-      service: document-converter
+    image: gotenberg/gotenberg:8.39.0@sha256:13672f317b443c793e972b1bd2155ec62a3e7b6891b411e8196442cc053ee5f5
+    command:
+      - gotenberg
+      - --api-disable-download-from=true
+      - --api-body-limit=12MB
+      - --api-timeout=60s
+      - --chromium-disable-routes=true
+      - --libreoffice-deny-list=.*
+      - --webhook-disable=true
+    networks:
+      - conversion
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=512m
+      - /home/gotenberg:rw,nosuid,size=64m,uid=1001,gid=1001
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 2
+    restart: unless-stopped
 
   conversion-gateway:
-    extends:
-      file: compose.phase2.yml
-      service: conversion-gateway
+    image: nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
+    user: "101:101"
+    depends_on:
+      - document-converter
+    ports:
+      - "127.0.0.1:${FRONTDESK_CONVERTER_PORT:-8300}:8080"
+    volumes:
+      - ./docker/document-converter-nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - conversion
+      - conversion-entrypoint
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=16m,uid=101,gid=101
+      - /var/cache/nginx:rw,nosuid,size=16m,uid=101,gid=101
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 32
+    mem_limit: 64m
+    cpus: 0.25
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
       interval: 10s
@@ -98,6 +209,7 @@ services:
         condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=4).close()"]
+      start_period: 90s
       interval: 10s
       timeout: 5s
       retries: 12
@@ -112,11 +224,68 @@ services:
         condition: service_healthy
       conversion-gateway:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
   phase2-worker:
     <<: *runtime
-    command: ["recruitment-phase2-worker"]
+    command: ["recruitment-phase2-worker", "--queue", "files"]
     depends_on: *worker-dependencies
+
+  screening-email-worker:
+    <<: *runtime
+    command: ["recruitment-phase2-worker", "--queue", "email"]
+    depends_on:
+      frontdesk-api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  voice-agent:
+    build:
+      context: .
+      dockerfile: voice_agent/Dockerfile
+    image: frontdesk-voice:local
+    command: ["voice-agent", "run", "--host", "0.0.0.0"]
+    environment:
+      VOICE_AGENT_LOCAL_DOCKER: "true"
+      VOICE_AGENT_MODE: ${VOICE_AGENT_MODE:-fake}
+      VOICE_AGENT_ATS_ENABLED: ${FRONTDESK_ATS_DIAL_ENABLED:-true}
+      VOICE_AGENT_REDIS_URL: redis://redis:6379/0
+      VOICE_AGENT_DATABASE_URL: postgresql://frontdesk_voice:${FRONTDESK_VOICE_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
+      VOICE_AGENT_SARVAM_API_KEY: ${RECRUITMENT_SARVAM_API_KEY:?Set the Sarvam API key in .env.docker}
+      VOICE_AGENT_PLIVO_AUTH_ID: ${VOICE_AGENT_PLIVO_AUTH_ID:-}
+      VOICE_AGENT_PLIVO_AUTH_TOKEN: ${VOICE_AGENT_PLIVO_AUTH_TOKEN:-}
+      VOICE_AGENT_PLIVO_FROM_NUMBER: ${VOICE_AGENT_PLIVO_FROM_NUMBER:-}
+      VOICE_AGENT_TEST_NUMBERS: ${VOICE_AGENT_TEST_NUMBERS:-}
+      VOICE_AGENT_PUBLIC_ORIGIN: ${VOICE_AGENT_PUBLIC_ORIGIN:-}
+      VOICE_AGENT_INTERNAL_TOKEN: ${VOICE_AGENT_INTERNAL_TOKEN:-}
+      VOICE_AGENT_CREDENTIAL_KEY: ${VOICE_AGENT_CREDENTIAL_KEY:-}
+      VOICE_AGENT_OPENAI_API_KEY: ${VOICE_AGENT_OPENAI_API_KEY:-}
+      VOICE_AGENT_CARTESIA_API_KEY: ${VOICE_AGENT_CARTESIA_API_KEY:-}
+      VOICE_AGENT_LANGFUSE_PUBLIC_KEY: ${RECRUITMENT_LANGFUSE_PUBLIC_KEY:-}
+      VOICE_AGENT_LANGFUSE_SECRET_KEY: ${RECRUITMENT_LANGFUSE_SECRET_KEY:-}
+      VOICE_AGENT_LANGFUSE_BASE_URL: ${FRONTDESK_LANGFUSE_URL:-http://host.docker.internal:3000}
+    ports:
+      - "127.0.0.1:${FRONTDESK_VOICE_PORT:-8080}:8080"
+    volumes:
+      - ${FRONTDESK_RECORDINGS_DIR:-./voice_agent/var/recordings}:/app/voice_agent/var/recordings
+      - ./voice_agent/var/acknowledgements:/app/voice_agent/var/acknowledgements
+    networks:
+      - default
+      - app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/readyz', timeout=4).close()"]
+      start_period: 90s
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
 
 networks:
   app:
@@ -126,7 +295,7 @@ networks:
   conversion-entrypoint:
 
 volumes:
+  redis-data:
   postgres:
-    external: true
-    name: ${FRONTDESK_POSTGRES_VOLUME:-frontdesk-voice-dev_voice-postgres}
+    name: ${FRONTDESK_POSTGRES_VOLUME:-frontdesk-postgres-data}
   clamav-signatures:

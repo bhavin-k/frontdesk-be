@@ -19,6 +19,7 @@ COPY alembic/ ./alembic/
 COPY config/ ./config/
 COPY database/ ./database/
 COPY scripts/ ./scripts/
+COPY voice_agent/src/voice_agent/prompts/*.md ./voice_agent/src/voice_agent/prompts/
 RUN useradd --create-home --user-group frontdesk \
     && install -d -o frontdesk -g frontdesk /app/.local
 USER frontdesk

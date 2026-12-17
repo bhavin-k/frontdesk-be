@@ -24,6 +24,7 @@ from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
 from recruitment.core.logging import configure_provider_logging
 from recruitment.modules.alerts.routes import alerts
+from recruitment.modules.ats.routes import router as ats_router
 from recruitment.modules.auth.routes import auth
 from recruitment.modules.auth.services.auth import AuthService
 from recruitment.modules.bulk_intake.routes import router as bulk_router
@@ -253,6 +254,8 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
         bulk_router,
         jd_index_router,
         phase2_review_router,
+        ats_router,
+        screening.public_router,
     ):
         app.include_router(router, responses=errors)
     return app

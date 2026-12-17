@@ -23,27 +23,39 @@ def data_payload(facts: DocumentFacts, pages: list[Row]) -> Row:
 def create_draft(
     connection: Connection, tenant: UUID, file: UUID, metadata: Row, facts: DocumentFacts
 ) -> None:
-    opening, revision = uuid4(), uuid4()
+    target = metadata.get("replacement_opening_id")
+    opening, revision = UUID(target) if target else uuid4(), uuid4()
     actor = UUID(metadata["member_id"])
-    connection.execute(
-        """INSERT INTO frontdesk.job_openings (tenant_id,id,owner_member_id,title)
-           VALUES (%s,%s,%s,%s)""",
-        (tenant, opening, actor, facts.title),
-    )
+    version = 1
+    if target:
+        lock(connection, f"phase2-opening:{tenant}:{opening}")
+        current = current_job(connection, tenant, opening)
+        if current["opening_status"] not in {"draft", "open"}:
+            raise AppError("OPENING_CLOSED", "Reopen this opening before replacing its JD.", 409)
+        version = current["revision"] + 1
+    else:
+        connection.execute(
+            """INSERT INTO frontdesk.job_openings (tenant_id,id,owner_member_id,title)
+               VALUES (%s,%s,%s,%s)""",
+            (tenant, opening, actor, facts.title),
+        )
     description = "\n\n".join(page["text"] for page in metadata["pages"] if page["text"])
+    extracted = data_payload(facts, metadata["pages"])
+    extracted["additional_details"] = (metadata.get("additional_details") or "").strip()
     connection.execute(
         """INSERT INTO frontdesk.job_revisions
            (tenant_id,id,opening_id,source_asset_id,authored_by_member_id,revision,
             description_text,extracted_data,extractor_version,shortlist_threshold)
-           VALUES (%s,%s,%s,%s,%s,1,%s,%s,'document-facts-v1',75)""",
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'document-facts-v1',75)""",
         (
             tenant,
             revision,
             opening,
             file,
             actor,
+            version,
             description,
-            Jsonb(data_payload(facts, metadata["pages"])),
+            Jsonb(extracted),
         ),
     )
     update_asset(
@@ -51,9 +63,22 @@ def create_draft(
         tenant,
         file,
         **metadata,
-        status="draft",
+        status="publishing",
         opening_id=str(opening),
         revision_id=str(revision),
+    )
+    queue_publication(connection, tenant, revision, file)
+
+
+def queue_publication(
+    connection: Connection, tenant: UUID, revision: UUID, file: UUID | None
+) -> None:
+    enqueue(
+        connection,
+        tenant,
+        "index_jd",
+        f"publish:{revision}",
+        {"action": "publish", "revision": str(revision), "file": str(file) if file else None},
     )
 
 
@@ -83,6 +108,7 @@ class JobIndex:
                 "archived": row["opening_status"] == "archived",
                 "publication_job": publication,
                 "facts": facts,
+                "additional_details": row["extracted_data"].get("additional_details", ""),
                 "pages": row["extracted_data"].get("pages", []),
                 "file_id": row["source_asset_id"],
                 "match_run": runs[0] if runs else None,
@@ -118,7 +144,7 @@ class JobIndex:
                     actor,
                     row["revision"] + 1,
                     row["description_text"],
-                    Jsonb(data_payload(facts, row["extracted_data"].get("pages", []))),
+                    Jsonb({**row["extracted_data"], "facts": facts.model_dump(mode="json")}),
                 ),
             )
             if row["source_asset_id"]:
@@ -142,17 +168,7 @@ class JobIndex:
             if row["id"] != revision:
                 raise AppError("STALE_JD", "Reload the latest JD revision.", 409)
             if row["published_at"] is None:
-                enqueue(
-                    connection,
-                    tenant,
-                    "index_jd",
-                    f"publish:{revision}",
-                    {
-                        "action": "publish",
-                        "revision": str(revision),
-                        "file": str(row["source_asset_id"]) if row["source_asset_id"] else None,
-                    },
-                )
+                queue_publication(connection, tenant, revision, row["source_asset_id"])
                 connection.execute(
                     """UPDATE frontdesk.workflow_jobs SET status='queued', attempt_count=0,
                              completed_at=NULL, run_at=now(), updated_at=now()

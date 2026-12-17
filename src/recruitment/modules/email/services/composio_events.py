@@ -1,0 +1,96 @@
+"""Verify Composio notifications and queue the scoped Gmail message lookup."""
+
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import re
+from time import time
+
+from fastapi import Request
+from starlette.concurrency import run_in_threadpool
+
+from recruitment.common.models.database import Row
+from recruitment.common.services.database import SharedDatabase
+from recruitment.core.config import Settings
+from recruitment.core.errors import AppError
+from recruitment.modules.bulk_intake.models.records import enqueue
+
+MAX_WEBHOOK_BYTES = 256 * 1024
+MAX_EVENT_SKEW = 300
+GMAIL_MESSAGE_ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
+
+
+def authenticated(payload: bytes, message_id: str, stamp: str, signature: str, secret: str) -> bool:
+    try:
+        if abs(time() - int(stamp)) > MAX_EVENT_SKEW or not message_id:
+            return False
+        key = base64.b64decode(secret.removeprefix("whsec_"), validate=True)
+    except (ValueError, binascii.Error):
+        return False
+    signed = message_id.encode() + b"." + stamp.encode() + b"." + payload
+    expected = base64.b64encode(hmac.digest(key, signed, hashlib.sha256)).decode("ascii")
+    return any(
+        part.startswith("v1,") and hmac.compare_digest(part[3:], expected)
+        for part in signature.split()
+    )
+
+
+def queue(database: SharedDatabase, event: Row) -> Row:
+    metadata = event.get("metadata")
+    data = event.get("data")
+    if not isinstance(metadata, dict) or not isinstance(data, dict):
+        return {"accepted": True}
+    account = metadata.get("connected_account_id")
+    message = data.get("message_id") or data.get("id") or data.get("messageId")
+    if (
+        not isinstance(account, str)
+        or not isinstance(message, str)
+        or not GMAIL_MESSAGE_ID.fullmatch(message)
+    ):
+        return {"accepted": True}
+    with database.transaction() as connection:
+        row = connection.execute(
+            """SELECT id,tenant_id FROM frontdesk.mailbox_connections
+               WHERE composio_connected_account_id=%s AND status='active' AND provider='gmail'""",
+            (account,),
+        ).fetchone()
+        if row:
+            enqueue(
+                connection,
+                row["tenant_id"],
+                "process_email",
+                f"gmail:{row['id']}:{message}",
+                {
+                    "action": "record_screening_reply",
+                    "mailbox": str(row["id"]),
+                    "provider_message": message,
+                },
+            )
+    return {"accepted": True}
+
+
+async def receive(request: Request, database: SharedDatabase, settings: Settings) -> Row:
+    key = settings.composio_webhook_secret
+    if settings.composio_mode != "live" or not key or not key.get_secret_value():
+        raise AppError("WEBHOOK_DISABLED", "The Composio webhook is unavailable.", 404)
+    buffer = bytearray()
+    async for chunk in request.stream():
+        buffer.extend(chunk)
+        if len(buffer) > MAX_WEBHOOK_BYTES:
+            raise AppError("WEBHOOK_TOO_LARGE", "The event exceeds the size limit.", 413)
+    payload = bytes(buffer)
+    if not authenticated(
+        payload,
+        request.headers.get("webhook-id", ""),
+        request.headers.get("webhook-timestamp", ""),
+        request.headers.get("webhook-signature", ""),
+        key.get_secret_value(),
+    ):
+        raise AppError("INVALID_SIGNATURE", "The webhook signature is invalid.", 401)
+    try:
+        event = json.loads(payload)
+    except (ValueError, UnicodeError):
+        raise AppError("INVALID_EVENT", "The webhook event is invalid.", 422) from None
+    return await run_in_threadpool(queue, database, event if isinstance(event, dict) else {})

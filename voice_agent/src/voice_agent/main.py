@@ -21,6 +21,7 @@ from voice_agent.adapters.openai_text import OpenAIText
 from voice_agent.adapters.plivo import Plivo
 from voice_agent.adapters.sarvam import Sarvam
 from voice_agent.adapters.screenings import Screenings
+from voice_agent.adapters.streams import ScreeningDispatch
 from voice_agent.adapters.voice_settings import VoiceSettings
 from voice_agent.api.calls import routes as call_routes
 from voice_agent.api.models import routes as model_routes
@@ -45,7 +46,9 @@ def build_worker(
         else None
     )
     voice = VoiceSettings(database, settings)
-    calls = FlowsCallService(settings, Attempts(database), screenings, plivo, voice)
+    calls = FlowsCallService(
+        settings, Attempts(database, ats_enabled=settings.ats_enabled), screenings, plivo, voice
+    )
     calls.telemetry = telemetry
 
     async def grader(provider: ProviderName) -> Sarvam | OpenAIText | None:
@@ -58,7 +61,9 @@ def build_worker(
             return OpenAIText(key.get_secret_value(), client)
         return Sarvam(key.get_secret_value(), client)
 
-    return database, Worker(Jobs(database), calls, screenings, grader, telemetry)
+    return database, Worker(
+        Jobs(database, ats_enabled=settings.ats_enabled), calls, screenings, grader, telemetry
+    )
 
 
 def connect_observability(settings: Settings) -> Langfuse | None:
@@ -83,9 +88,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not await db.ready():
                 raise RuntimeError("Apply the local frontdesk voice baseline before starting.")
             worker.telemetry = worker.calls.telemetry = connect_observability(settings)
-            tasks.extend(
-                asyncio.create_task(worker.run(types)) for types in (DIAL_JOBS, GRADE_JOBS)
-            )
+            if settings.redis_url:
+                dispatch = ScreeningDispatch(settings.redis_url.get_secret_value())
+                tasks.append(
+                    asyncio.create_task(worker.run_stream(DIAL_JOBS + GRADE_JOBS, dispatch))
+                )
+            else:
+                tasks.extend(
+                    asyncio.create_task(worker.run(types)) for types in (DIAL_JOBS, GRADE_JOBS)
+                )
             yield
         finally:
             for task in tasks:

@@ -35,11 +35,20 @@ class BulkIntake:
         self.storage = storage
 
     def create(self, identity: ActorIdentity, request: CreateBatch) -> Row:
-        manifest = request.model_dump(mode="json")
+        manifest = request.model_dump(mode="json", exclude_none=True)
         tenant = identity.tenant_id
         with self.database.transaction() as connection:
             actor = ensure_member(connection, identity)
             lock(connection, f"phase2-batch:{tenant}:{request.id}")
+            if (
+                request.opening_id
+                and not connection.execute(
+                    """SELECT id FROM frontdesk.job_openings WHERE tenant_id=%s AND id=%s
+                   AND status IN ('draft','open')""",
+                    (tenant, request.opening_id),
+                ).fetchone()
+            ):
+                raise missing()
             append(
                 connection,
                 AuditEvent(
@@ -77,6 +86,7 @@ class BulkIntake:
                     "retryable": state.get("retryable", False),
                     "revision_id": state.get("revision_id"),
                     "opening_id": state.get("opening_id"),
+                    "contact_needed": state.get("contact_needed", False),
                 }
             )
         return {"id": batch, "kind": manifest["kind"], "files": files}
@@ -159,6 +169,8 @@ class BulkIntake:
                                 "phase2_batch": str(batch),
                                 "status": "queued",
                                 "member_id": str(actor),
+                                "additional_details": descriptor.get("additional_details", ""),
+                                "replacement_opening_id": manifest.get("opening_id"),
                             }
                         ),
                         tenant,
@@ -201,6 +213,7 @@ class BulkIntake:
                     "pages",
                     "revision_id",
                     "opening_id",
+                    "contact_needed",
                 )
             },
         }

@@ -107,6 +107,11 @@ def facts_for(row: Row) -> DocumentFacts:
     return recover_employment_dates(facts, pages)
 
 
+def recruiter_details(row: Row) -> str:
+    notes = row["extracted_data"].get("additional_details")
+    return scrub(notes, facts_for(row)) if isinstance(notes, str) else ""
+
+
 def compact(facts: DocumentFacts) -> Row:
     # Keep the original employment positions so the experience check can mark relevant intervals.
     payload = facts.model_dump(mode="json", exclude={"name", "email", "phone"})
@@ -425,6 +430,7 @@ class Matcher:
                     {
                         "cv_pages": [{"page": page, "text": text} for page, text in pages.items()],
                         "jd_text": jd["description_text"],
+                        "recruiter_details": recruiter_details(jd),
                         "approved_jd": compact(facts_for(jd)),
                         "eligibility": [
                             item

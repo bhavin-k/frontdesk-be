@@ -16,25 +16,26 @@ The [internal company workspace guide](docs/company-workspace.md) covers the new
 
 The API handles authenticated requests and queues work in PostgreSQL. Run the worker as a separate process to sync mailboxes, process CVs, and run retention jobs. The worker records results and retries temporary failures.
 
-## Local voice screening
+## Run both repositories with Docker
 
-The standalone service uses Pipecat Flows and its own local PostgreSQL database. Copy
-`voice_agent/env.example` to `voice_agent/.env` on first setup. Set `VOICE_DEV_PG_PASSWORD`
-and both database URLs for `127.0.0.1:55432/frontdesk_voice_dev`. Use `frontdesk_owner`
-with the Compose password for migration and `frontdesk_voice` with a separate password for
-the service. URL-encode passwords in DSNs. Bootstrap creates the service login and grants its
-permissions. Keep `VOICE_AGENT_MODE=fake` for local tests without a carrier.
+Use one private `.env.docker` in each repository. From the backend folder, run
+`uv run python scripts/configure_docker.py` after saving the Sarvam key in its
+`.env.docker`. The script prepares matching settings for a sibling `frontdesk-fe`
+checkout. Use `--frontend <path>` for a different checkout location. If the two files
+are already prepared, start the backend and then the frontend.
 
 ```powershell
-docker compose --env-file voice_agent/.env -f compose.voice-dev.yml up -d --wait
-uv sync --locked --project voice_agent
-uv run --locked --project voice_agent voice-agent bootstrap
-uv run --locked --project voice_agent voice-agent run --port 8080
+# Backend repository
+docker compose --env-file .env.docker up -d --build --wait
+
+# Frontend repository, in a second terminal
+docker compose --env-file .env.docker up -d --build --wait
 ```
 
-Check `http://127.0.0.1:8080/readyz` for worker and schema readiness. The voice bootstrap
-targets the dedicated voice database. Use the recruitment migration commands below for the
-main backend database.
+The backend stack runs PostgreSQL, Redis, the API, the workers, document services,
+and the Pipecat Flows voice agent. The voice agent shares PostgreSQL and Redis with
+the API. Check `http://127.0.0.1:8080/readyz` for voice readiness. Keep
+`VOICE_AGENT_MODE=fake` for local tests without a carrier.
 
 Configure optional [Langfuse tracing for voice screening and Phase 2](docs/phase2-operations.md#trace-phase-2-and-voice-screening-in-langfuse).
 
@@ -55,7 +56,7 @@ alembic/      Database migrations
 scripts/      Local startup and maintenance commands
 tests/        Backend checks and fictional fixtures
 docs/         Configuration guides and architecture decisions
-docker/       Gateway config for compose.phase2.yml
+docker/       Document gateway configuration
 ```
 
 ## Run locally

@@ -1,8 +1,10 @@
 """Queries for outbound attempts and terminal screening state."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+from psycopg import AsyncConnection
+from psycopg.rows import DictRow
 from psycopg.types.json import Jsonb
 
 from voice_agent.adapters.database import Database
@@ -12,6 +14,10 @@ from voice_agent.core.config import FIXTURE_TENANT_SLUG
 from voice_agent.modules.screening.contracts import Attempt, CloseReason, Outcome, PartialAnswer
 
 TERMINAL_STATUSES = frozenset({"ended", "failed", "cancelled"})
+NO_ANSWER_RETRY_COUNT = 4
+RECONNECT_RETRY_COUNT = 3
+RECONNECT_DELAY = timedelta(seconds=15)
+NO_ANSWER_SPACING = timedelta(minutes=5)
 GRADABLE_OUTCOMES = frozenset(
     {
         "completed",
@@ -27,8 +33,9 @@ GRADABLE_OUTCOMES = frozenset(
 class Attempts:
     """Keep recoverable outbound call state in PostgreSQL."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, *, ats_enabled: bool = False) -> None:
         self.db = db
+        self.ats_enabled = ats_enabled
 
     async def save_trace(self, attempt: Attempt, stage: str, data: dict[str, object]) -> None:
         """Update one trace section without overwriting concurrent trace writers."""
@@ -125,9 +132,9 @@ class Attempts:
                     a.status, a.outcome, a.provider_call_id, a.provider_request_id, a.dialed_at,
                     a.answered_at, a.ended_at
                 FROM call_attempts AS a JOIN tenants AS t ON t.id = a.tenant_id
-                WHERE a.id = %s AND t.slug = %s
+                WHERE a.id = %s AND (t.slug = %s OR (%s AND t.settings ? 'legacy_tenant_id'))
             """,
-                    (attempt_id, FIXTURE_TENANT_SLUG),
+                    (attempt_id, FIXTURE_TENANT_SLUG, self.ats_enabled),
                 )
             ).fetchone()
         return Attempt.model_validate(row) if row else None
@@ -138,12 +145,24 @@ class Attempts:
             booking = await (
                 await conn.execute(
                     """
-                SELECT 1 FROM screening_bookings
-                WHERE (tenant_id, id) = (%s, %s) AND status = 'booked'
-                    AND now() < ends_at AND consent_accepted_at IS NOT NULL
-                    AND consent_withdrawn_at IS NULL FOR UPDATE
+                SELECT 1 FROM screening_bookings b
+                JOIN screenings s ON (s.tenant_id,s.id)=(b.tenant_id,b.screening_id)
+                JOIN candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
+                JOIN tenants t ON t.id=b.tenant_id
+                JOIN applications app ON (app.tenant_id,app.id)=(s.tenant_id,s.application_id)
+                WHERE (b.tenant_id,b.id) = (%s,%s) AND b.status='booked'
+                    AND now()>=b.starts_at AND now()<b.ends_at AND consent_accepted_at IS NOT NULL
+                    AND consent_withdrawn_at IS NULL AND app.stage='screening'
+                    AND c.phone_e164=%s AND c.email_opt_out_at IS NULL
+                    AND (t.slug=%s OR (%s AND c.phone_confirmed_at IS NOT NULL)) FOR UPDATE OF b
             """,
-                    (attempt.tenant_id, attempt.booking_id),
+                    (
+                        attempt.tenant_id,
+                        attempt.booking_id,
+                        attempt.to_phone_e164,
+                        FIXTURE_TENANT_SLUG,
+                        self.ats_enabled,
+                    ),
                 )
             ).fetchone()
             if booking is None:
@@ -302,6 +321,33 @@ class Attempts:
                         attempt.id,
                     ),
                 )
+                await conn.execute(
+                    """
+                    INSERT INTO workflow_jobs (tenant_id,job_type,dedupe_key,payload)
+                    SELECT tenant_id,'align_transcript',%s,
+                           jsonb_build_object('action','align_transcript','screening',id,
+                                              'attempt',%s::uuid,'language',language)
+                    FROM screenings WHERE (tenant_id,id)=(%s,%s)
+                      AND EXISTS (
+                          SELECT FROM information_schema.columns
+                          WHERE table_schema='frontdesk' AND table_name='call_transcript_turns'
+                            AND column_name='playback_words'
+                      )
+                    ON CONFLICT (tenant_id,dedupe_key) DO NOTHING
+                    """,
+                    (
+                        f"phase2:align:{attempt.id}",
+                        attempt.id,
+                        attempt.tenant_id,
+                        attempt.screening_id,
+                    ),
+                )
+            if (
+                self.ats_enabled
+                and outcome in {"no_answer", "busy", "disconnected"}
+                and await self.retry_ats_call(conn, attempt, outcome)
+            ):
+                return
             await conn.execute(
                 """
                 UPDATE screenings SET status = %s, handoff_reason = %s,
@@ -350,3 +396,89 @@ class Attempts:
                     f"grade:{attempt.screening_id}",
                     {"screening_id": str(attempt.screening_id)},
                 )
+            if self.ats_enabled and outcome in {"no_answer", "busy", "voicemail"}:
+                await conn.execute(
+                    """INSERT INTO workflow_jobs (tenant_id,job_type,dedupe_key,payload)
+                       SELECT t.id,'screening_follow_up',%s,%s FROM tenants t
+                       WHERE t.id=%s AND t.settings ? 'legacy_tenant_id'
+                       ON CONFLICT (tenant_id,dedupe_key) DO NOTHING""",
+                    (
+                        f"phase2:call-missed:{attempt.screening_id}",
+                        Jsonb(
+                            {
+                                "action": "screening_timer",
+                                "screening": str(attempt.screening_id),
+                                "kind": "call_missed",
+                            }
+                        ),
+                        attempt.tenant_id,
+                    ),
+                )
+
+    async def retry_ats_call(
+        self,
+        conn: AsyncConnection[DictRow],
+        attempt: Attempt,
+        outcome: Outcome,
+    ) -> bool:
+        reconnect = outcome == "disconnected"
+        kind = "reconnect" if reconnect else "no_answer_retry"
+        row = await (
+            await conn.execute(
+                """SELECT b.starts_at,b.ends_at,coalesce((SELECT max(attempt_number)
+                       FROM call_attempts WHERE tenant_id=b.tenant_id AND booking_id=b.id
+                         AND attempt_kind=%s),0)+1 AS position
+               FROM screening_bookings b JOIN tenants t ON t.id=b.tenant_id
+               JOIN screenings s ON (s.tenant_id,s.id)=(b.tenant_id,b.screening_id)
+               JOIN applications a ON (a.tenant_id,a.id)=(s.tenant_id,s.application_id)
+               JOIN candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
+               WHERE b.tenant_id=%s AND b.id=%s AND b.status='booked'
+                 AND t.settings ? 'legacy_tenant_id' AND a.stage='screening'
+                 AND c.email_opt_out_at IS NULL AND b.consent_withdrawn_at IS NULL
+                 AND b.consent_accepted_at IS NOT NULL
+               FOR UPDATE OF b""",
+                (kind, attempt.tenant_id, attempt.booking_id),
+            )
+        ).fetchone()
+        retry_limit = RECONNECT_RETRY_COUNT if reconnect else NO_ANSWER_RETRY_COUNT
+        if not row or row["position"] > retry_limit:
+            return False
+        now = datetime.now(UTC)
+        scheduled = (
+            now + RECONNECT_DELAY
+            if reconnect
+            else max(now, row["starts_at"] + NO_ANSWER_SPACING * row["position"])
+        )
+        if scheduled >= row["ends_at"]:
+            return False
+        key = f"{kind}:{attempt.booking_id}:{row['position']}"
+        retry = await (
+            await conn.execute(
+                """INSERT INTO call_attempts (tenant_id,screening_id,booking_id,dial_key,
+                       attempt_kind,attempt_number,to_phone_e164)
+               VALUES (%s,%s,%s,%s,%s,%s,%s)
+               ON CONFLICT (tenant_id,dial_key) DO NOTHING RETURNING id""",
+                (
+                    attempt.tenant_id,
+                    attempt.screening_id,
+                    attempt.booking_id,
+                    key,
+                    kind,
+                    row["position"],
+                    attempt.to_phone_e164,
+                ),
+            )
+        ).fetchone()
+        if retry:
+            await enqueue(
+                conn,
+                attempt.tenant_id,
+                "dial_attempt",
+                key,
+                {
+                    "attempt_id": str(retry["id"]),
+                    "screening_id": str(attempt.screening_id),
+                },
+                delay=scheduled - now,
+            )
+        return True

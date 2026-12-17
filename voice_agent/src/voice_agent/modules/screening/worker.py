@@ -7,9 +7,11 @@ from uuid import UUID
 
 from langfuse import Langfuse
 from psycopg import Error as DatabaseError
+from redis.exceptions import RedisError
 
 from voice_agent.adapters.jobs import Jobs
 from voice_agent.adapters.screenings import Screenings
+from voice_agent.adapters.streams import ScreeningDispatch
 from voice_agent.core.config import ProviderName
 from voice_agent.core.observability import Observation, annotate, screening_session, workflow
 from voice_agent.modules.screening.call_service import CallService
@@ -44,9 +46,28 @@ class Worker:
                 logger.info("worker_database_unavailable", extra={"error": type(error).__name__})
             await asyncio.sleep(POLL_SECONDS)
 
-    async def one(self, types: tuple[str, ...]) -> bool:
+    async def run_stream(self, types: tuple[str, ...], dispatch: ScreeningDispatch) -> None:
+        try:
+            while True:
+                try:
+                    if item := await dispatch.next():
+                        entry, tenant, job_id = item
+                        await self.one(types, tenant, job_id)
+                        await dispatch.ack(entry)
+                        continue
+                except (DatabaseError, RedisError) as error:
+                    logger.info(
+                        "screening_queue_unavailable", extra={"error": type(error).__name__}
+                    )
+                await asyncio.sleep(POLL_SECONDS)
+        finally:
+            await dispatch.redis.aclose()
+
+    async def one(
+        self, types: tuple[str, ...], tenant: UUID | None = None, job_id: UUID | None = None
+    ) -> bool:
         """Run the next leased job and record its outcome."""
-        job = await self.jobs.claim(types)
+        job = await (self.jobs.claim(types, tenant, job_id) if job_id else self.jobs.claim(types))
         if job is None:
             return False
         identifier = job.payload.get("screening_id", "")

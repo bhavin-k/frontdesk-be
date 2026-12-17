@@ -4,11 +4,21 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import SecretStr
 
 from voice_agent.cli import read_fixture
+from voice_agent.core.config import Settings
 from voice_agent.prompts.loader import frozen_prompt, load_prompt, versions
 
 FIXTURE = Path(__file__).parent / "fixtures" / "screening_five_questions.json"
+
+
+def test_voice_docker_host_requires_local_docker_opt_in() -> None:
+    url = "postgresql://frontdesk_voice:fictional@frontdesk-postgres/frontdesk_voice_dev"
+    settings = Settings.model_construct(database_url=SecretStr(url))
+    with pytest.raises(ValueError, match="dedicated local"):
+        settings.secret_database_url()
+    assert settings.model_copy(update={"local_docker": True}).secret_database_url() == url
 
 
 def test_seed_fixture_accepts_windows_utf8_bom(tmp_path: Path) -> None:

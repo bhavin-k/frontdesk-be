@@ -1,0 +1,322 @@
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from psycopg.types.json import Jsonb
+
+from recruitment.common.models.database import Connection, Row
+from recruitment.common.services.database import SharedDatabase, lock
+from recruitment.core.config import Settings
+from recruitment.core.errors import AppError
+from recruitment.modules.bulk_intake.models.records import enqueue
+from recruitment.modules.candidates.models.profiles import normalize_phone
+from recruitment.modules.screening.schemas.outreach import BookScreening
+from recruitment.modules.screening.services.booking_tokens import (
+    CONSENT_NOTICE,
+    CONSENT_VERSION,
+    IST,
+    SLOT_DURATION,
+    candidate_slots,
+    invalid_token,
+    token_hash,
+    validate_token,
+)
+from recruitment.modules.screening.services.outreach import (
+    candidate_thread,
+    enqueue_message,
+    secret,
+)
+
+VOICE_PROMPTS = {
+    "voice_guardrails": "voice_guardrails.md",
+    "outbound_screening_flows": "live.md",
+    "frp_acknowledgements": "frp_acknowledgements.md",
+    "grade_screening": "grade_screening.md",
+    "summarize_screening": "summarize_screening.md",
+    "translate_screening": "translate_screening.md",
+}
+VOICE_PROMPT_DIRECTORY = Path("voice_agent/src/voice_agent/prompts")
+
+
+def resolve(connection: Connection, settings: Settings, token: str) -> Row:
+    screening = validate_token(secret(settings), token)
+    row = connection.execute(
+        """SELECT s.tenant_id,s.id,s.status,s.booking_token_expires_at,s.reschedule_count,o.title
+           FROM frontdesk.screenings s
+           JOIN frontdesk.job_openings o ON (o.tenant_id,o.id)=(s.tenant_id,s.opening_id)
+           JOIN frontdesk.applications a ON (a.tenant_id,a.id)=(s.tenant_id,s.application_id)
+           JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
+           WHERE s.id=%s AND s.booking_token_hash=%s AND s.booking_token_expires_at>now()
+             AND s.status IN ('invited','booked','awaiting_rebooking')
+             AND o.status='open' AND a.stage IN ('shortlisted','screening')
+             AND c.email_opt_out_at IS NULL
+             AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
+             AND EXISTS (SELECT FROM frontdesk.email_messages m WHERE m.tenant_id=s.tenant_id
+                         AND m.thread_id=s.email_thread_id AND m.kind='invite'
+                         AND m.delivery_status='sent')""",
+        (screening, token_hash(token)),
+    ).fetchone()
+    if not row:
+        raise invalid_token()
+    return row
+
+
+def booking_status(connection: Connection, tenant: UUID, screening: UUID) -> Row | None:
+    return connection.execute(
+        """SELECT id,starts_at,ends_at FROM frontdesk.screening_bookings
+           WHERE tenant_id=%s AND screening_id=%s AND status='booked'""",
+        (tenant, screening),
+    ).fetchone()
+
+
+def open_slots(connection: Connection, row: Row, now: datetime) -> list[datetime]:
+    expiry = row["booking_token_expires_at"]
+    taken = connection.execute(
+        """SELECT starts_at,ends_at FROM frontdesk.screening_bookings
+           WHERE tenant_id=%s AND status='booked' AND screening_id<>%s
+             AND ends_at>%s AND starts_at<%s""",
+        (row["tenant_id"], row["id"], now, expiry),
+    ).fetchall()
+    return [
+        start
+        for start in candidate_slots(now, expiry)
+        if not any(
+            start < item["ends_at"] and start + SLOT_DURATION > item["starts_at"] for item in taken
+        )
+    ]
+
+
+def preview(database: SharedDatabase, settings: Settings, token: str) -> Row:
+    with database.transaction() as connection:
+        row = resolve(connection, settings, token)
+        booking = booking_status(connection, row["tenant_id"], row["id"])
+        slots = open_slots(connection, row, datetime.now(UTC))
+    return {
+        "title": row["title"],
+        "slots": slots,
+        "starts_at": booking and booking["starts_at"],
+        "consent_notice": CONSENT_NOTICE,
+        "can_reschedule": row["reschedule_count"] < 3,
+    }
+
+
+def frozen_voice(connection: Connection, tenant: UUID, screening: UUID) -> Row:
+    row = connection.execute(
+        """SELECT t.name AS company,c.full_name AS candidate_name,o.title AS role_title,
+                  j.description_text,r.extracted_data->'facts'->>'summary' AS resume_summary,
+                  j.extracted_data->'facts'->>'summary' AS jd_summary
+           FROM frontdesk.screenings s
+           JOIN frontdesk.tenants t ON t.id=s.tenant_id
+           JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
+           JOIN frontdesk.job_openings o ON (o.tenant_id,o.id)=(s.tenant_id,s.opening_id)
+           JOIN frontdesk.job_revisions j ON (j.tenant_id,j.id)=(s.tenant_id,s.job_revision_id)
+           JOIN frontdesk.resume_revisions r
+             ON (r.tenant_id,r.id)=(s.tenant_id,s.resume_revision_id)
+           WHERE s.tenant_id=%s AND s.id=%s""",
+        (tenant, screening),
+    ).fetchone()
+    if not row:
+        raise invalid_token()
+    fingerprints = {
+        name: sha256(
+            (VOICE_PROMPT_DIRECTORY / filename).read_text(encoding="utf-8").encode()
+        ).hexdigest()[:16]
+        for name, filename in VOICE_PROMPTS.items()
+    }
+    return {
+        "company": row["company"],
+        "candidate_name": row["candidate_name"],
+        "role_title": row["role_title"],
+        "jd_summary": (row["jd_summary"] or row["description_text"])[:8000],
+        "resume_summary": row["resume_summary"] or "Use the approved screening questions.",
+        "company_facts": [],
+        "recruiter_instructions": "",
+        "voice": "shubh_enhi_ads",
+        "models": {
+            "stt": "saaras:v4",
+            "rp": "sarvam-105b-conversations",
+            "tts": "bulbul:v4-flash",
+            "frp": "sarvam-105b",
+            "grader": "sarvam-105b",
+        },
+        "duration_seconds": int(SLOT_DURATION.total_seconds()),
+        "prompt_versions": fingerprints,
+        "record_audio": True,
+    }
+
+
+def queue_dial(
+    connection: Connection,
+    tenant: UUID,
+    screening: UUID,
+    booking: UUID,
+    phone: str,
+    start: datetime,
+) -> None:
+    key = f"initial:{booking}"
+    row = connection.execute(
+        """INSERT INTO frontdesk.call_attempts (
+               tenant_id,screening_id,booking_id,dial_key,attempt_kind,attempt_number,to_phone_e164
+           ) VALUES (%s,%s,%s,%s,'initial',1,%s)
+           ON CONFLICT (tenant_id,dial_key) DO NOTHING RETURNING id""",
+        (tenant, screening, booking, key, phone),
+    ).fetchone()
+    if row:
+        connection.execute(
+            """INSERT INTO frontdesk.workflow_jobs (tenant_id,job_type,dedupe_key,payload,run_at)
+               VALUES (%s,'dial_attempt',%s,%s,%s) ON CONFLICT (tenant_id,dedupe_key) DO NOTHING""",
+            (
+                tenant,
+                key,
+                Jsonb({"attempt_id": str(row["id"]), "screening_id": str(screening)}),
+                start,
+            ),
+        )
+
+
+def book(database: SharedDatabase, settings: Settings, token: str, payload: BookScreening) -> Row:
+    phone = normalize_phone(payload.phone)
+    start = payload.starts_at
+    if not phone or start.tzinfo is None:
+        raise AppError(
+            "BOOKING_DETAILS", "Choose a slot and enter a valid Indian phone number.", 422
+        )
+    with database.transaction() as connection:
+        item = resolve(connection, settings, token)
+        tenant, screening = item["tenant_id"], item["id"]
+        lock(connection, f"phase2-tenant:{tenant}")
+        item = resolve(connection, settings, token)
+        existing = booking_status(connection, tenant, screening)
+        now = datetime.now(UTC)
+        if existing and existing["starts_at"] == start:
+            return {"starts_at": start, "status": "booked"}
+        if start not in open_slots(connection, item, now):
+            raise AppError(
+                "SLOT_UNAVAILABLE", "That slot is unavailable. Choose another time.", 409
+            )
+        if existing and (existing["starts_at"] <= now or item["reschedule_count"] >= 3):
+            raise AppError(
+                "RESCHEDULE_UNAVAILABLE", "Contact the recruiter to change this call.", 409
+            )
+        thread = candidate_thread(connection, tenant, screening)
+        if not thread:
+            raise invalid_token()
+        if existing:
+            connection.execute(
+                """UPDATE frontdesk.screening_bookings SET status='superseded',cancelled_at=now()
+                   WHERE tenant_id=%s AND id=%s""",
+                (tenant, existing["id"]),
+            )
+            connection.execute(
+                """UPDATE frontdesk.call_attempts SET status='cancelled'
+                   WHERE tenant_id=%s AND booking_id=%s AND status='queued'""",
+                (tenant, existing["id"]),
+            )
+        if not thread["frozen_at"]:
+            snapshot = frozen_voice(connection, tenant, screening)
+            connection.execute(
+                """INSERT INTO frontdesk.screening_items (
+                       tenant_id,screening_id,position,question_id,prompt_text,category,answer_type,
+                       rubric,required,allow_follow_up
+                   )
+                   SELECT i.tenant_id,%s,i.position,q.id,q.prompt_text,q.category,q.answer_type,
+                          q.rubric,i.required,i.allow_follow_up
+                   FROM frontdesk.question_set_items i
+                   JOIN frontdesk.questions q ON (q.tenant_id,q.id)=(i.tenant_id,i.question_id)
+                   WHERE i.tenant_id=%s AND i.question_set_id=%s""",
+                (screening, tenant, thread["question_set_id"]),
+            )
+            connection.execute(
+                """UPDATE frontdesk.screenings SET frozen_at=now(),settings_snapshot=%s,
+                          question_count=(SELECT count(*) FROM frontdesk.screening_items
+                                          WHERE tenant_id=%s AND screening_id=%s)
+                   WHERE tenant_id=%s AND id=%s""",
+                (Jsonb(snapshot), tenant, screening, tenant, screening),
+            )
+        booking = uuid4()
+        connection.execute(
+            """INSERT INTO frontdesk.screening_bookings (
+                   tenant_id,id,screening_id,capacity_slot,starts_at,ends_at,
+                   consent_notice_version,consent_notice_text,consent_accepted_at
+               ) VALUES (%s,%s,%s,1,%s,%s,%s,%s,now())""",
+            (
+                tenant,
+                booking,
+                screening,
+                start,
+                start + SLOT_DURATION,
+                CONSENT_VERSION,
+                CONSENT_NOTICE,
+            ),
+        )
+        connection.execute(
+            """UPDATE frontdesk.candidates SET phone_e164=%s,phone_confirmed_at=now(),
+                      email_verified_at=coalesce(email_verified_at,now()),updated_at=now()
+               WHERE tenant_id=%s AND id=%s""",
+            (phone, tenant, thread["candidate_id"]),
+        )
+        connection.execute(
+            """UPDATE frontdesk.screenings SET status='booked',updated_at=now(),
+                      reschedule_count=reschedule_count+%s WHERE tenant_id=%s AND id=%s""",
+            (1 if existing else 0, tenant, screening),
+        )
+        connection.execute(
+            """UPDATE frontdesk.applications SET stage='screening',updated_at=now()
+               WHERE tenant_id=%s AND id=%s""",
+            (tenant, thread["application_id"]),
+        )
+        if settings.ats_dial_enabled:
+            queue_dial(connection, tenant, screening, booking, phone, start)
+        reminder = start - SLOT_DURATION
+        label = start.astimezone(IST).strftime("%d %b at %I:%M %p IST")
+        enqueue_message(
+            connection,
+            tenant,
+            thread,
+            f"confirmation:{booking}",
+            f"Your screening is booked for {label}.",
+        )
+        enqueue(
+            connection,
+            tenant,
+            "booking_reminder",
+            f"reminder:{booking}",
+            {
+                "action": "screening_reminder",
+                "screening": str(screening),
+                "booking": str(booking),
+                "label": label,
+            },
+        )
+        connection.execute(
+            """UPDATE frontdesk.workflow_jobs SET run_at=%s
+               WHERE tenant_id=%s AND dedupe_key=%s AND status='queued'""",
+            (reminder, tenant, f"phase2:reminder:{booking}"),
+        )
+    return {"starts_at": start, "status": "booked"}
+
+
+def withdraw(database: SharedDatabase, settings: Settings, token: str) -> Row:
+    with database.transaction() as connection:
+        item = resolve(connection, settings, token)
+        tenant, screening = item["tenant_id"], item["id"]
+        lock(connection, f"phase2-tenant:{tenant}")
+        item = resolve(connection, settings, token)
+        connection.execute(
+            """UPDATE frontdesk.screening_bookings SET status='cancelled',cancelled_at=now(),
+                      consent_withdrawn_at=CASE WHEN consent_accepted_at IS NOT NULL THEN now() END
+               WHERE tenant_id=%s AND screening_id=%s AND status='booked'""",
+            (tenant, screening),
+        )
+        connection.execute(
+            """UPDATE frontdesk.call_attempts SET status='cancelled'
+               WHERE tenant_id=%s AND screening_id=%s AND status='queued'""",
+            (tenant, screening),
+        )
+        connection.execute(
+            """UPDATE frontdesk.screenings SET status='cancelled',updated_at=now()
+               WHERE tenant_id=%s AND id=%s""",
+            (tenant, screening),
+        )
+    return {"status": "cancelled"}

@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from pydantic import EmailStr, Field, field_validator
+from pydantic import EmailStr, Field, field_validator, model_validator
 
 from recruitment.modules.document_processing.schemas.documents import Contract, DocumentKind
 
@@ -10,6 +10,7 @@ MAX_BATCH_FILES = 30
 class FileInput(Contract):
     name: str = Field(min_length=1, max_length=240)
     size: int = Field(ge=0)
+    additional_details: str | None = Field(default=None, max_length=4000)
 
     @field_validator("name")
     @classmethod
@@ -23,6 +24,15 @@ class CreateBatch(Contract):
     id: UUID
     kind: DocumentKind
     files: list[FileInput] = Field(min_length=1, max_length=MAX_BATCH_FILES)
+    opening_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def validate_target(self) -> "CreateBatch":
+        if self.opening_id and (self.kind != "jd" or len(self.files) != 1):
+            raise ValueError("Select one JD when replacing an existing description.")
+        if self.kind == "cv" and any(file.additional_details for file in self.files):
+            raise ValueError("Additional details are available for JDs only.")
+        return self
 
 
 class ConfirmIdentity(Contract):

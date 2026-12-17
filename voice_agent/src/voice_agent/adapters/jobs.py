@@ -40,10 +40,13 @@ async def enqueue(
 class Jobs:
     """Lease and acknowledge work only for the standalone fixture tenant."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, *, ats_enabled: bool = False) -> None:
         self.db = db
+        self.ats_enabled = ats_enabled
 
-    async def claim(self, job_types: tuple[str, ...]) -> Job | None:
+    async def claim(
+        self, job_types: tuple[str, ...], tenant: UUID | None = None, job_id: UUID | None = None
+    ) -> Job | None:
         """Claim due work or recover it after a worker lease expires."""
         async with self.db.transaction() as conn:
             row = await (
@@ -52,7 +55,9 @@ class Jobs:
                 WITH ready AS (
                     SELECT j.tenant_id, j.id
                     FROM workflow_jobs AS j JOIN tenants AS t ON t.id = j.tenant_id
-                    WHERE t.slug = %s AND job_type = ANY(%s)
+                    WHERE (t.slug = %s OR (%s AND t.settings ? 'legacy_tenant_id'))
+                      AND job_type = ANY(%s)
+                      AND (%s::uuid IS NULL OR j.tenant_id=%s AND j.id=%s)
                       AND ((j.status = 'queued' AND run_at <= now())
                            OR (j.status = 'leased' AND leased_until <= now()))
                     ORDER BY j.run_at, j.id FOR UPDATE OF j SKIP LOCKED LIMIT 1
@@ -67,7 +72,15 @@ class Jobs:
                         0, EXTRACT(EPOCH FROM (statement_timestamp()-j.run_at))*1000
                     )::bigint AS queue_delay_ms
             """,
-                    (FIXTURE_TENANT_SLUG, list(job_types), timedelta(seconds=LEASE_SECONDS)),
+                    (
+                        FIXTURE_TENANT_SLUG,
+                        self.ats_enabled,
+                        list(job_types),
+                        job_id,
+                        tenant,
+                        job_id,
+                        timedelta(seconds=LEASE_SECONDS),
+                    ),
                 )
             ).fetchone()
         return Job.model_validate(row) if row else None

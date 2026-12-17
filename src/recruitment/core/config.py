@@ -12,6 +12,7 @@ from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, Settings
 from recruitment.common.models.usage import ModelRate
 
 OPENAI_BASE_URL = "https://api.openai.com/v1"
+SARVAM_CHAT_BASE_URL = "https://api.sarvam.ai/v2"
 LLMAPIFormat = Literal["responses", "chat_completions"]
 LLMOutputMode = Literal["json_schema", "json_object", "text"]
 
@@ -60,6 +61,14 @@ class Settings(BaseSettings):
     langfuse_environment: str | None = None
     phase2_database_url: SecretStr | None = None
     phase2_asset_dir: Path = Path(".local/phase2-documents")
+    recordings_dir: Path = Path("voice_agent/var/recordings")
+    redis_url: SecretStr | None = None
+    composio_api_key: SecretStr | None = None
+    composio_mode: Literal["live", "fake"] = "fake"
+    composio_test_sender: str = "biton.tree.hr@gmail.com"
+    composio_webhook_secret: SecretStr | None = None
+    screening_link_secret: SecretStr | None = None
+    ats_dial_enabled: bool = False
     llm_provider: str = Field(default="openai", min_length=1, max_length=200, pattern=r"\S")
     llm_base_url: str = OPENAI_BASE_URL
     llm_api_key: SecretStr | None = None
@@ -264,6 +273,8 @@ class Settings(BaseSettings):
     def llm_key(self) -> SecretStr | None:
         if self.llm_api_key and self.llm_api_key.get_secret_value():
             return self.llm_api_key
+        if self.llm_base_url.rstrip("/") == SARVAM_CHAT_BASE_URL:
+            return self.sarvam_api_key
         if self.llm_base_url.rstrip("/") == OPENAI_BASE_URL:
             return self.openai_api_key
         return None

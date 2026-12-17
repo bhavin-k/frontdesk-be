@@ -5,19 +5,24 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Event, Thread
+from time import time
 from typing import Literal
 from uuid import UUID, uuid4
 from zipfile import BadZipFile
 
 from langfuse import Langfuse
+from psycopg.types.json import Jsonb
 
 from recruitment.common.models.database import Connection, Row
 from recruitment.common.services.database import LocalAssets, SharedDatabase, lock
 from recruitment.common.services.observability import Observation, annotate, observe
+from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
 from recruitment.modules.bulk_intake.models.records import read_asset, update_asset
 from recruitment.modules.bulk_intake.services.archive import purge_document
+from recruitment.modules.bulk_intake.services.candidates import register_cv
 from recruitment.modules.bulk_intake.services.job_tracing import trace_job
 from recruitment.modules.cv_matching.adapters.embeddings import SarvamEmbeddings
 from recruitment.modules.cv_matching.models.embedding_refresh import (
@@ -30,16 +35,35 @@ from recruitment.modules.cv_matching.services.matching import (
     Matcher,
     facts_for,
     indexed_cv,
+    recruiter_details,
     save_grade,
     save_pairs,
     search_content,
 )
 from recruitment.modules.document_processing.services.processor import DocumentProcessor
 from recruitment.modules.jd_indexing.services.publication import create_draft, finish_publication
+from recruitment.modules.screening.services.reply_graph import handle_reply, record_gmail_reply
+from recruitment.modules.screening.services.screening_mail_jobs import (
+    MailDeferred,
+    ScreeningMailJobs,
+)
+from recruitment.modules.screening.services.screening_result import attempt, recording_path
+from recruitment.modules.screening.services.word_timing import SarvamWordTiming, align_words
 
 logger = logging.getLogger(__name__)
-JOB_TYPES = ("index_jd", "match_cv", "match_new_jd")
+JOB_TYPES = (
+    "index_jd",
+    "match_cv",
+    "match_new_jd",
+    "align_transcript",
+    "send_email",
+    "screening_follow_up",
+    "booking_reminder",
+    "process_email",
+)
 LEASE_SECONDS = 300
+TIMING_POLL_SECONDS = 15
+TIMING_TIMEOUT_SECONDS = 900
 FILE_REJECTIONS = {
     "EMPTY_DOCUMENT",
     "WRONG_DOCUMENT_TYPE",
@@ -84,6 +108,11 @@ class LeaseLost(Exception):
     """A stale worker must discard its result."""
 
 
+class TimingPending(Exception):
+    def __init__(self, payload: Row) -> None:
+        self.payload = payload
+
+
 class JobWorker:
     def __init__(
         self,
@@ -92,15 +121,19 @@ class JobWorker:
         documents: DocumentProcessor,
         embeddings: SarvamEmbeddings,
         matcher: Matcher,
+        recordings_dir: Path = Path("voice_agent/var/recordings"),
+        settings: Settings | None = None,
     ) -> None:
         self.database = database
         self.storage = storage
         self.documents = documents
         self.embeddings = embeddings
         self.matcher = matcher
+        self.recordings_dir = recordings_dir
+        self.mail = ScreeningMailJobs(database, settings) if settings else None
         self.telemetry: Langfuse | None = None
 
-    def claim(self) -> Lease | None:
+    def claim(self, tenant: UUID | None = None, job: UUID | None = None) -> Lease | None:
         token = uuid4()
         with self.database.transaction() as connection:
             exhausted = connection.execute(
@@ -111,11 +144,11 @@ class JobWorker:
                    RETURNING tenant_id,payload""",
                 (list(JOB_TYPES),),
             ).fetchall()
-            for job in exhausted:
+            for exhausted_job in exhausted:
                 self.record_failure(
                     connection,
-                    job["tenant_id"],
-                    job["payload"],
+                    exhausted_job["tenant_id"],
+                    exhausted_job["payload"],
                     "LEASE_EXHAUSTED",
                     True,
                     terminal=True,
@@ -124,6 +157,7 @@ class JobWorker:
                 """WITH next_job AS (
                       SELECT tenant_id,id FROM frontdesk.workflow_jobs
                       WHERE dedupe_key LIKE 'phase2:%%' AND job_type=ANY(%s)
+                      AND (%s::uuid IS NULL OR tenant_id=%s AND id=%s)
                       AND attempt_count<max_attempts AND
                           ((status='queued' AND run_at<=now()) OR
                            (status='leased' AND leased_until<=now()))
@@ -136,7 +170,7 @@ class JobWorker:
                    RETURNING j.*, GREATEST(
                      0, EXTRACT(EPOCH FROM (statement_timestamp()-j.run_at))*1000
                    )::bigint AS queue_delay_ms""",
-                (list(JOB_TYPES), token, LEASE_SECONDS),
+                (list(JOB_TYPES), job, tenant, job, token, LEASE_SECONDS),
             ).fetchone()
         if row is None:
             return None
@@ -187,8 +221,8 @@ class JobWorker:
             stop.set()
             thread.join(timeout=6)
 
-    def run_once(self) -> bool:
-        lease = self.claim()
+    def run_once(self, tenant: UUID | None = None, job: UUID | None = None) -> bool:
+        lease = self.claim(tenant, job)
         if lease is None:
             return False
         with trace_job(
@@ -215,6 +249,14 @@ class JobWorker:
                        WHERE tenant_id=%s AND id=%s""",
                     (lease.tenant, lease.id),
                 )
+        except TimingPending as pending:
+            self.defer(lease, pending.payload, TIMING_POLL_SECONDS)
+            annotate(observation, output={"outcome": "waiting_for_word_timing"})
+            return
+        except MailDeferred as pending_mail:
+            self.defer(lease, lease.payload, pending_mail.seconds)
+            annotate(observation, output={"outcome": "mail_pacing"})
+            return
         except LeaseLost:
             annotate(
                 observation,
@@ -239,6 +281,29 @@ class JobWorker:
         action = payload["action"]
         if action == "parse":
             self.parse(lease, UUID(payload["file"]))
+        elif action == "align_transcript":
+            self.align_transcript(lease)
+        elif self.mail and action == "send_screening_email":
+            self.mail.send(tenant, UUID(payload["screening"]), UUID(payload["message"]))
+        elif self.mail and action == "screening_timer":
+            self.mail.timer(tenant, UUID(payload["screening"]), payload["kind"])
+        elif self.mail and action == "screening_reminder":
+            self.mail.reminder(
+                tenant,
+                UUID(payload["screening"]),
+                UUID(payload["booking"]),
+                payload["label"],
+            )
+        elif self.mail and action == "record_screening_reply":
+            reply = record_gmail_reply(
+                self.database,
+                self.mail.settings,
+                tenant,
+                UUID(payload["mailbox"]),
+                payload["provider_message"],
+            )
+            if reply:
+                handle_reply(self.database, self.documents.sarvam, tenant, *reply)
         elif action == "purge_document":
             with self.owned(lease) as connection:
                 files = purge_document(
@@ -256,6 +321,8 @@ class JobWorker:
             with self.owned(lease) as connection:
                 row = revision_row(connection, tenant, revision, cv=action == "index_cv")
             search = search_content(facts_for(row))
+            if action == "publish" and (notes := recruiter_details(row)):
+                search = f"{search}\n{notes}"
             vector = self.embeddings.embed_document(search)
             with self.owned(lease) as connection:
                 if action == "publish":
@@ -352,9 +419,59 @@ class JobWorker:
             row = legacy_embedding_source(connection, lease.tenant, revision, cv=cv)
         if row is None:
             return
-        vector = self.embeddings.embed_document(search_content(facts_for(row)))
+        search = search_content(facts_for(row))
+        if not cv and (notes := recruiter_details(row)):
+            search = f"{search}\n{notes}"
+        vector = self.embeddings.embed_document(search)
         with self.owned(lease) as connection:
             replace_legacy_embedding(connection, lease.tenant, revision, vector, cv=cv)
+
+    def defer(self, lease: Lease, payload: Row, seconds: int) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                """UPDATE frontdesk.workflow_jobs SET status='queued',lease_token=NULL,
+                      leased_until=NULL,attempt_count=attempt_count-1,payload=%s,
+                      run_at=now()+%s * interval '1 second',updated_at=now()
+                   WHERE tenant_id=%s AND id=%s AND lease_token=%s AND leased_until>now()""",
+                (Jsonb(payload), seconds, lease.tenant, lease.id, lease.token),
+            )
+
+    def align_transcript(self, lease: Lease) -> None:
+        payload = lease.payload
+        screening = UUID(payload["screening"])
+        attempt_id = UUID(payload["attempt"])
+        with self.owned(lease) as connection:
+            recording = attempt(connection, lease.tenant, screening, attempt_id)
+            if not recording["object_key"]:
+                return
+        model = self.documents.sarvam
+        if not model.api_key:
+            raise ProviderError("SARVAM_NOT_CONFIGURED", retryable=True)
+        provider = SarvamWordTiming(model.api_key, model.timeout)
+        job = payload.get("timing_job")
+        if not job:
+            file = recording_path(self.recordings_dir, attempt_id, recording["object_key"])
+            job = provider.submit(file, payload["language"])
+            raise TimingPending({**payload, "timing_job": job, "timing_started": time()})
+        if time() - payload["timing_started"] > TIMING_TIMEOUT_SECONDS:
+            raise ProviderError("WORD_TIMING_TIMEOUT")
+        tracks = provider.collect(job)
+        if tracks is None:
+            raise TimingPending(payload)
+        with self.owned(lease) as connection:
+            if not attempt(connection, lease.tenant, screening, attempt_id)["object_key"]:
+                return
+            turns = connection.execute(
+                """SELECT sequence_no,speaker,turn_text FROM frontdesk.call_transcript_turns
+                   WHERE tenant_id=%s AND attempt_id=%s ORDER BY sequence_no""",
+                (lease.tenant, attempt_id),
+            ).fetchall()
+            for sequence, words in align_words(turns, tracks).items():
+                connection.execute(
+                    """UPDATE frontdesk.call_transcript_turns SET playback_words=%s
+                       WHERE tenant_id=%s AND attempt_id=%s AND sequence_no=%s""",
+                    (Jsonb(words), lease.tenant, attempt_id, sequence),
+                )
 
     def parse(self, lease: Lease, file: UUID) -> None:
         with self.owned(lease) as connection:
@@ -382,10 +499,13 @@ class JobWorker:
             "retryable": False,
         }
         with self.owned(lease) as connection:
+            lock(connection, f"phase2-tenant:{lease.tenant}")
             if asset["kind"] == "jd":
+                metadata["additional_details"] = asset["metadata"].get("additional_details", "")
+                metadata["replacement_opening_id"] = asset["metadata"].get("replacement_opening_id")
                 create_draft(connection, lease.tenant, file, metadata, facts)
             else:
-                update_asset(connection, lease.tenant, file, **metadata, status="identity_review")
+                register_cv(connection, lease.tenant, file, metadata, facts)
 
     def failed(
         self, lease: Lease, error: Exception, observation: Observation | None = None

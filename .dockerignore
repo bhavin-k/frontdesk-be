@@ -14,7 +14,17 @@
 !scripts/migrate.py
 !scripts/_environment.py
 !scripts/bootstrap_docker_database.py
+!scripts/prepare_docker_storage.py
 !src/
 !src/**
+!voice_agent/
+!voice_agent/Dockerfile
+!voice_agent/pyproject.toml
+!voice_agent/uv.lock
+!voice_agent/src/
+!voice_agent/src/**
+!voice_agent/tests/
+!voice_agent/tests/fixtures/
+!voice_agent/tests/fixtures/*.json
 **/__pycache__/
 **/.env*

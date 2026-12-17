@@ -6,12 +6,45 @@ from fastapi import APIRouter, Query
 from recruitment.common.api.services import Services
 from recruitment.modules.auth.routes.dependencies import Actor
 from recruitment.modules.intake.routes.recruitment import RequestKey
+from recruitment.modules.screening.controllers import outreach, question_sets, results
 from recruitment.modules.screening.services.screening_dashboard import (
     InvitationCopy,
     ScreeningActionInput,
 )
 
 router = APIRouter(prefix="/api/v1/tenants/{tenant_id}", tags=["Screening"])
+public_router = APIRouter(prefix="/api/v1", tags=["Screening booking"])
+public_router.add_api_route(
+    "/screening-bookings/{token}", outreach.booking_preview, methods=["GET"]
+)
+public_router.add_api_route("/screening-bookings/{token}", outreach.book, methods=["POST"])
+public_router.add_api_route(
+    "/screening-bookings/{token}/withdraw", outreach.withdraw, methods=["POST"]
+)
+public_router.add_api_route("/webhooks/composio", outreach.webhook, methods=["POST"])
+router.add_api_route("/ats/applications/{application}/invite", outreach.invite, methods=["POST"])
+router.add_api_route(
+    "/ats/applications/{application}/start-ai", outreach.start_ai, methods=["POST"]
+)
+router.add_api_route("/ats/mailbox", outreach.mailbox_status, methods=["GET"])
+router.add_api_route("/ats/mailbox/connect", outreach.connect_mailbox, methods=["POST"])
+router.add_api_route("/ats/mailbox/callback", outreach.finish_mailbox, methods=["POST"])
+router.add_api_route(
+    "/ats/screenings/{screening}/test-link", outreach.test_booking_link, methods=["GET"]
+)
+router.add_api_route("/ats/screenings/{screening}", results.review, methods=["GET"])
+router.add_api_route(
+    "/ats/screenings/{screening}/attempts/{attempt}", results.transcript, methods=["GET"]
+)
+router.add_api_route(
+    "/ats/screenings/{screening}/attempts/{attempt}/audio", results.audio, methods=["GET"]
+)
+router.add_api_route("/ats/question-sets", question_sets.read, methods=["GET"])
+router.add_api_route("/ats/question-sets", question_sets.publish, methods=["POST"], status_code=201)
+router.add_api_route("/ats/question-sets/import", question_sets.extract, methods=["POST"])
+router.add_api_route(
+    "/ats/question-sets/{question_set}/assign", question_sets.assign, methods=["POST"]
+)
 
 
 @router.get("/screening-requests")

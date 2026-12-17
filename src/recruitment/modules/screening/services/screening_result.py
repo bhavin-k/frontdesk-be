@@ -1,0 +1,92 @@
+from pathlib import Path
+from uuid import UUID
+
+from recruitment.common.models.database import Connection, Row
+from recruitment.common.services.database import SharedDatabase
+from recruitment.modules.bulk_intake.models.records import missing
+
+ATTEMPT_ASSET = """
+    FROM frontdesk.call_attempts a
+    JOIN frontdesk.screening_bookings b ON (b.tenant_id,b.id)=(a.tenant_id,a.booking_id)
+    LEFT JOIN frontdesk.assets f ON (f.tenant_id,f.id)=(a.tenant_id,a.recording_asset_id)
+         AND f.kind='call_recording' AND f.storage_backend='local' AND f.bucket='voice-recordings'
+         AND f.deleted_at IS NULL
+         AND (f.retention_expires_at IS NULL OR f.retention_expires_at>now())
+         AND b.consent_accepted_at IS NOT NULL AND b.consent_withdrawn_at IS NULL
+    JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(a.tenant_id,
+         (SELECT s.candidate_id FROM frontdesk.screenings s
+          WHERE (s.tenant_id,s.id)=(a.tenant_id,a.screening_id)))
+    WHERE a.tenant_id=%s AND a.screening_id=%s
+      AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
+"""
+
+
+def screening_result(database: SharedDatabase, tenant: UUID, screening: UUID) -> Row:
+    with database.transaction() as connection:
+        summary = connection.execute(
+            """SELECT s.id,s.application_id,s.candidate_id,s.opening_id,s.status,s.grading_status,
+                      s.overall_score,s.technical_score,s.general_score,s.scored_count,
+                      s.question_count,s.handoff_reason,s.finalized_at,o.title,c.full_name
+               FROM frontdesk.screenings s
+               JOIN frontdesk.job_openings o ON (o.tenant_id,o.id)=(s.tenant_id,s.opening_id)
+               JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
+               WHERE s.tenant_id=%s AND s.id=%s
+                 AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())""",
+            (tenant, screening),
+        ).fetchone()
+        if not summary:
+            raise missing()
+        attempts = connection.execute(
+            f"""SELECT a.id,a.status,a.outcome,a.answered_at,a.ended_at,
+                       f.id IS NOT NULL AS audio_available
+                {ATTEMPT_ASSET} ORDER BY a.created_at,a.id""",
+            (tenant, screening),
+        ).fetchall()
+        questions = connection.execute(
+            """SELECT position,prompt_text,category,answer_status,score,grade_reason,evidence
+               FROM frontdesk.screening_items WHERE tenant_id=%s AND screening_id=%s
+               ORDER BY position""",
+            (tenant, screening),
+        ).fetchall()
+    return {**summary, "attempts": attempts, "questions": questions}
+
+
+def attempt(connection: Connection, tenant: UUID, screening: UUID, attempt_id: UUID) -> Row:
+    row = connection.execute(
+        f"""SELECT a.id,a.status,f.object_key {ATTEMPT_ASSET} AND a.id=%s""",
+        (tenant, screening, attempt_id),
+    ).fetchone()
+    if not row:
+        raise missing()
+    return row
+
+
+def transcript(database: SharedDatabase, tenant: UUID, screening: UUID, attempt_id: UUID) -> Row:
+    with database.transaction() as connection:
+        row = attempt(connection, tenant, screening, attempt_id)
+        turns = connection.execute(
+            """SELECT sequence_no,speaker,turn_text,interrupted,playback_words
+               FROM frontdesk.call_transcript_turns WHERE tenant_id=%s AND attempt_id=%s
+               ORDER BY sequence_no""",
+            (tenant, attempt_id),
+        ).fetchall()
+        job = connection.execute(
+            """SELECT status FROM frontdesk.workflow_jobs
+               WHERE tenant_id=%s AND dedupe_key=%s""",
+            (tenant, f"phase2:align:{attempt_id}"),
+        ).fetchone()
+    return {
+        "id": row["id"],
+        "audio_available": row["object_key"] is not None,
+        "turns": turns,
+        "timing_status": job["status"] if job else "unavailable",
+    }
+
+
+def recording_path(root: Path, attempt_id: UUID, object_key: str | None) -> Path:
+    if object_key != f"{attempt_id}.wav":
+        raise missing()
+    path = (root / object_key).resolve()
+    if not path.is_relative_to(root.resolve()) or not path.is_file():
+        raise missing()
+    return path

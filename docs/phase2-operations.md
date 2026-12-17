@@ -2,28 +2,56 @@
 
 Connect Gmail or Microsoft mailboxes, start the document services and configure CV processing.
 
+## Run the local Docker stack
+
+Use one private `.env.docker` in each repository. The backend file configures PostgreSQL,
+Redis, document services, the API, the workers and the voice agent. The frontend file
+configures browser sign-in and uses the backend's Compose network.
+
+To prepare the two files for a new checkout, save the Sarvam key in the backend
+`.env.docker` and run `uv run python scripts/configure_docker.py` from the backend
+repository. Use `--frontend <path>` if the frontend is checked out somewhere else.
+If both private files were already provided, start the backend first, then the frontend.
+
+```powershell
+# Backend terminal
+docker compose --env-file .env.docker up -d --build --wait
+```
+
+```powershell
+# Frontend terminal
+docker compose --env-file .env.docker up -d --build --wait
+```
+
+Open the dashboard at the `APP_BASE_URL` set in both files. Compose initializes
+the local database and runtime roles on a new volume. Keep the existing
+`FRONTDESK_POSTGRES_VOLUME` and asset path when using local data from an earlier
+installation. The shared Sarvam key also configures the Docker scoring gateway.
+The default voice and Composio email modes simulate delivery. Carrier calls and
+Gmail delivery require their provider settings in the backend file.
+
 ## Choose local or real providers
 
 Use fake providers and fictional CVs for local testing. Fake mailbox OAuth redirects within the local application, and the dashboard labels fake AI and mailbox modes.
 
 For real OAuth intake, configure `RECRUITMENT_MAILBOX_PROVIDER_MODE=real`, provider registrations, a public HTTPS callback host and the independent credential key ring. Configure `RECRUITMENT_PROVIDER_MODE=real` for AI, Sarvam vision and ClamAV processing. Production rejects either fake mode.
 
-The API and worker read `.env` from the backend working directory. Process environment variables take precedence. Dedicated tests use their own database and provider settings. Store provider credentials in the server environment or a secret manager.
+When running outside Docker, the API and worker read `.env` from the backend working directory. Process environment variables take precedence. Dedicated tests use their own database and provider settings. Store provider credentials in the server environment or a secret manager.
 
 ## Start malware scanning for real intake
 
 Start the pinned ClamAV scanner from the backend root before processing real uploads or mailbox attachments.
 
 ```powershell
-docker compose -f compose.phase2.yml --profile scanner up -d clamav
-docker compose -f compose.phase2.yml --profile scanner ps clamav
+docker compose --env-file .env.docker up -d clamav
+docker compose --env-file .env.docker ps clamav
 ```
 
 Wait for `healthy` before sending test CVs. The first start loads and updates signature databases. The service binds only to `127.0.0.1:3310`, matching the backend defaults, and keeps signatures in a dedicated Docker volume. It restarts with Docker unless explicitly stopped. The image is pinned to ClamAV 1.5.4 and an immutable digest, with a 4 GiB memory limit following [ClamAV's Docker guidance](https://docs.clamav.net/manual/Installing/Docker.html).
 
 If email intake shows `SCANNER_UNAVAILABLE`, the mailbox may have received the message while the CV counter remains unchanged: attachment scanning happens before CV storage. The worker retries bounded transient failures, then sends the attachment to review. Restore the scanner before an operator retries failed work through the application queue. A normal mailbox sync does not reset an exhausted attachment job.
 
-An `AI_REQUEST_FAILED` after the original is stored is a separate provider issue. For example, an HTTP 401 from Groq means its configured key was rejected. Replace `RECRUITMENT_LLM_API_KEY` in `backend/.env`, restart the API and worker, and retry the failed processing through the operator workflow. Keep keys out of chat and logs; never switch real CVs to fake processing to hide an unavailable provider.
+An `AI_REQUEST_FAILED` after the original is stored is a separate provider issue. For example, HTTP 401 means the AI provider rejected its key. Update `RECRUITMENT_SARVAM_API_KEY` in the backend `.env.docker`, recreate the API and workers, and retry the failed processing through the operator workflow.
 
 ## PDFs containing embedded attachments
 
@@ -106,7 +134,7 @@ Keep older entries while stored credentials still use them. Newly saved credenti
 Start the pinned Gotenberg service from the backend root.
 
 ```powershell
-docker compose -f compose.phase2.yml up -d
+docker compose --env-file .env.docker up -d conversion-gateway
 ```
 
 The compose file pins Gotenberg `8.39.0` and Nginx `1.28.0` by digest. A loopback-only gateway on port 8300 forwards conversion and health requests to the internal converter. Gotenberg uses a private internal network, a read-only filesystem and bounded temporary storage. Chromium routes, download-from and outbound webhooks are disabled. See [Gotenberg configuration](https://gotenberg.dev/docs/configuration) for these flags and [the gateway decision](adr/0011-isolated-document-conversion.md) for the network boundary.
@@ -114,7 +142,7 @@ The compose file pins Gotenberg `8.39.0` and Nginx `1.28.0` by digest. A loopbac
 For a Phase 2 test, start or reconcile the converter and scanner together and check the gateway.
 
 ```powershell
-docker compose --progress plain -f compose.phase2.yml --profile scanner up -d --wait
+docker compose --env-file .env.docker --progress plain up -d --wait conversion-gateway clamav
 Invoke-RestMethod http://127.0.0.1:8300/health
 ```
 
@@ -131,14 +159,10 @@ A CV with an unreadable document, invalid profile or failed match remains availa
 
 ## Enable bulk intake on local Docker PostgreSQL
 
-Use the existing pgvector database on port 55432. Verify the pinned voice volume and
-back it up before applying any data import. Apply `database/frontdesk/003_recruitment_access.sql`
-as its schema owner, then set the password for `frontdesk_recruitment` with psql's interactive
-password command. Use that login in `RECRUITMENT_PHASE2_DATABASE_URL`. Point the legacy
-application and auth connections at local PostgreSQL as well. Their existing tables continue to
-serve SMTP and mailbox workflows while Phase 2 uses the shared voice schema.
-Apply `database/frontdesk/004_archive_match_cleanup.sql` as the same owner to enable Archive
-deletion of linked matches and applications without screening history.
+The Compose migration service initializes the pgvector database and its restricted
+API, recruitment and voice logins. Set `FRONTDESK_POSTGRES_VOLUME` to reuse an existing
+volume. Verify the volume and take a backup before importing data. Existing application
+and auth tables continue to serve SMTP and mailbox workflows.
 
 Set the private `RECRUITMENT_SARVAM_API_KEY` for Clef, Flash, High, and
 EmbeddingGemma 2. Phase 2 sends redacted search text for embeddings. PostgreSQL stores
@@ -146,8 +170,7 @@ the 768-dimensional results in the existing 1,536-dimensional columns with zero 
 The Phase 2 worker queues a refresh of searchable CV and JD revisions with prior
 Ollama embeddings when it starts. The refresh updates the derived vectors and preserves
 previous grades and publication dates.
-Run `uv run --frozen recruitment-phase2-worker` as a separate process. The Review dashboard
-links to bulk intake once Phase 2 is configured.
+Compose starts the Phase 2 worker with the API. The Review dashboard links to bulk intake.
 
 Run `uv run --frozen recruitment-phase2-import --tenant <uuid> --admin-user <uuid>`
 to reconcile existing identities and openings with a read-only preview. Review the counts
@@ -160,13 +183,11 @@ a searchable Phase 2 revision.
 
 ## Trace Phase 2 and voice screening in Langfuse
 
-In the backend `.env`, set `RECRUITMENT_LANGFUSE_PUBLIC_KEY`,
-`RECRUITMENT_LANGFUSE_SECRET_KEY`, and `RECRUITMENT_LANGFUSE_BASE_URL` for the Phase 2 worker.
-In `voice_agent/.env`, set the corresponding `VOICE_AGENT_LANGFUSE_*` values for the
-standalone voice service. Use your project’s regional Cloud URL or the URL of your self-hosted
-Langfuse server. Both services can use the same project. The optional
-`*_LANGFUSE_ENVIRONMENT` separates deployments. Phase 2 defaults to its application
-environment and voice defaults to its `fake` or `live` mode. Restart the worker and voice
+For Compose, set `RECRUITMENT_LANGFUSE_PUBLIC_KEY`, `RECRUITMENT_LANGFUSE_SECRET_KEY`,
+and `FRONTDESK_LANGFUSE_URL` in the backend `.env.docker`. The Phase 2 workers and voice
+agent use the same project. Use the regional Cloud URL or the URL of an existing local
+Langfuse instance. Compose defaults to `http://host.docker.internal:3000` for that instance.
+Recreate the workers and voice
 service after configuring keys. Both services run with tracing disabled when keys are absent.
 
 Filter for the `phase2.workflow` or `voice.screening` tag. Phase 2 groups document activity

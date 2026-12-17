@@ -18,7 +18,10 @@ from recruitment.common.models.contracts import Page
 from recruitment.common.models.pagination import PageQuery
 from recruitment.common.services.database import LocalAssets, SharedDatabase
 from recruitment.common.services.sarvam import SarvamDocuments
+from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
+from recruitment.modules.ats.schemas.pipeline import PipelineQuery
+from recruitment.modules.ats.services.pipeline import application_details, pipeline
 from recruitment.modules.bulk_intake.models.archive import document, impact
 from recruitment.modules.bulk_intake.models.catalog import cv_revision, list_cvs
 from recruitment.modules.bulk_intake.schemas.archive import DeleteConfirmation
@@ -27,7 +30,7 @@ from recruitment.modules.bulk_intake.schemas.catalog import CVCatalogQuery
 from recruitment.modules.bulk_intake.services.archive import archive, request_deletion
 from recruitment.modules.bulk_intake.services.batches import BulkIntake
 from recruitment.modules.bulk_intake.services.candidates import CandidateIntake
-from recruitment.modules.bulk_intake.services.identity import ActorIdentity
+from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.bulk_intake.services.job_tracing import trace_job, trace_recruiter_action
 from recruitment.modules.bulk_intake.services.worker import JobWorker
 from recruitment.modules.cv_matching.adapters.embeddings import (
@@ -54,11 +57,23 @@ from recruitment.modules.cv_matching.services.matching import (
 )
 from recruitment.modules.cv_matching.services.rematch import request_rematch
 from recruitment.modules.document_processing.adapters.documents import PDF
+from recruitment.modules.email.services.mailbox_connection import save_mailbox, user_id
 from recruitment.modules.hr_review.schemas.decision import DecideMatch
 from recruitment.modules.hr_review.services.review import HRReview
 from recruitment.modules.jd_indexing.models.catalog import list_jobs
 from recruitment.modules.jd_indexing.schemas.catalog import JobCatalogQuery
 from recruitment.modules.jd_indexing.services.publication import JobIndex, data_payload
+from recruitment.modules.screening.schemas.outreach import BookScreening
+from recruitment.modules.screening.schemas.question_sets import QuestionSetInput
+from recruitment.modules.screening.services.booking import book, preview
+from recruitment.modules.screening.services.booking_tokens import booking_token
+from recruitment.modules.screening.services.outreach import (
+    active_mailbox,
+    release_invite,
+    simulated_mailbox,
+)
+from recruitment.modules.screening.services.question_sets import publish_questions
+from recruitment.modules.workflow.adapters.streams import StreamDispatch
 
 ROOT = Path(__file__).resolve().parents[1]
 NO_LINKS = DeleteConfirmation(confirmed=True, matches=0, applications=0)
@@ -168,6 +183,7 @@ def database():
             connection.execute((ROOT / "database/frontdesk/001_initial.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/003_recruitment_access.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/004_archive_match_cleanup.sql").read_text())
+        connection.execute((ROOT / "database/frontdesk/005_ats.sql").read_text())
         password = conninfo.conninfo_to_dict(worker)["password"]
         connection.execute(
             sql.SQL("ALTER ROLE frontdesk_recruitment PASSWORD {}").format(sql.Literal(password))
@@ -220,6 +236,9 @@ def test_upload_trace_links_to_document_job(database, tmp_path):
         assert all(str(actor.tenant_id) not in span.to_json() for span in spans.values())
     finally:
         client.shutdown()
+    worker.telemetry = None
+    assert worker.run_once()
+    assert worker.run_once()
 
 
 def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_path):
@@ -264,7 +283,8 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
     assert worker.run_once()
     assert worker.run_once()
     file, info = upload("cv", "candidate.pdf")
-    assert info["status"] == "identity_review"
+    assert info["status"] == "matching"
+    assert info["contact_needed"]
     assert info["phone_e164"] == "+919876543210"
     assert info["experience"] == {"months": 36, "dates_incomplete": False}
     cv_revision_id = CandidateIntake(database).confirm(
@@ -564,6 +584,8 @@ def test_permanent_deletion_is_archive_only_and_removes_unused_content(
         assert worker.run_once()
         if kind == "jd":
             document_id = UUID(intake.details(owner.tenant_id, file)["opening_id"])
+            assert worker.run_once()
+            assert worker.run_once()
         else:
             cv = CandidateIntake(database).confirm(
                 owner.tenant_id,
@@ -646,8 +668,7 @@ def test_expired_job_is_reclaimed_by_a_restarted_worker(database, tmp_path):
         Matcher(database, Decisions(None, 1), Embeddings()),
     )
     assert restarted.run_once()
-    assert intake.details(actor.tenant_id, file)["status"] == "identity_review"
-    assert not restarted.run_once()
+    assert intake.details(actor.tenant_id, file)["status"] == "matching"
     cv = CandidateIntake(database).confirm(
         actor.tenant_id, file, ConfirmIdentity(name="Fictional CV", email="fictional@example.com")
     )
@@ -662,6 +683,163 @@ def test_expired_job_is_reclaimed_by_a_restarted_worker(database, tmp_path):
             0,
         )
     assert not restarted.run_once()
+
+
+def test_ats_moves_from_upload_through_invite_and_booking(database, tmp_path):
+    owner, other = tenant(), tenant()
+    settings = Settings.model_construct(
+        composio_mode="fake",
+        screening_link_secret=SecretStr("fictional-screening-test-key" * 2),
+        ats_dial_enabled=True,
+    )
+    storage = LocalAssets(tmp_path)
+    intake = BulkIntake(database, storage)
+    worker = JobWorker(
+        database,
+        storage,
+        Documents(),
+        Embeddings(),
+        Matcher(database, Decisions(None, 1), Embeddings()),
+        settings=settings,
+    )
+    redis_url = os.environ.get("FRONTDESK_PHASE2_TEST_REDIS")
+    dispatch = StreamDispatch(database, redis_url) if redis_url else None
+
+    def work(queue):
+        if dispatch:
+            dispatch.publish_due(queue)
+            assert dispatch.consume(queue, worker.run_once)
+        else:
+            assert worker.run_once()
+
+    def upload(kind):
+        batch = intake.create(
+            owner, CreateBatch(id=uuid4(), kind=kind, files=[FileInput(name=f"{kind}.pdf", size=4)])
+        )
+        file = UUID(batch["files"][0]["id"])
+        intake.upload(owner, batch["id"], file, b"test")
+        work("files")
+        return file, intake.details(owner.tenant_id, file)
+
+    try:
+        _, jd = upload("jd")
+        opening = UUID(jd["opening_id"])
+        work("files")
+        work("files")
+        file, _ = upload("cv")
+        cv = CandidateIntake(database).confirm(
+            owner.tenant_id,
+            file,
+            ConfirmIdentity(name="Fictional CV", email="fictional@example.com"),
+        )
+        for _ in range(3):
+            work("files")
+        assert pipeline(database, owner.tenant_id, PipelineQuery())["counts"] == {"review": 1}
+        HRReview(database).decide(
+            owner,
+            cv,
+            UUID(jd["revision_id"]),
+            DecideMatch(decision="accept", reason="Documented API ownership."),
+        )
+        (application,) = pipeline(database, owner.tenant_id, PipelineQuery())["items"]
+        app_id = application["id"]
+        assert application["step"] == "shortlisted"
+        with pytest.raises(AppError, match="not found"):
+            application_details(database, other.tenant_id, app_id)
+        publish_questions(
+            database,
+            owner,
+            QuestionSetInput.model_validate(
+                {
+                    "name": "Backend screening",
+                    "opening_id": opening,
+                    "questions": [
+                        {
+                            "prompt_text": "How did you test the API?",
+                            "category": "technical",
+                            "rubric": [
+                                {
+                                    "description": "Explains test coverage and boundary cases",
+                                    "points": 100,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+        )
+        invite = release_invite(database, settings, owner, app_id)
+        assert release_invite(database, settings, owner, app_id)["id"] == invite["id"]
+        work("email")
+        assert application_details(database, owner.tenant_id, app_id)["step"] == "waiting"
+        with database.transaction() as connection:
+            screening = connection.execute(
+                "SELECT booking_token_expires_at FROM frontdesk.screenings WHERE id=%s",
+                (invite["id"],),
+            ).fetchone()
+            token = booking_token(
+                settings.screening_link_secret.get_secret_value(),
+                invite["id"],
+                screening["booking_token_expires_at"],
+            )
+        starts_at = preview(database, settings, token)["slots"][0]
+        booked = book(
+            database,
+            settings,
+            token,
+            BookScreening(
+                starts_at=starts_at,
+                phone="+919876543210",
+                consent=True,
+            ),
+        )
+        assert booked == {"starts_at": starts_at, "status": "booked"}
+        work("email")
+        details = application_details(database, owner.tenant_id, app_id)
+        assert details["step"] == "scheduled"
+        assert any(event["event_type"] == "ats.booking" for event in details["events"])
+        with database.transaction() as connection:
+            dial = connection.execute(
+                """SELECT id,status FROM frontdesk.workflow_jobs
+                   WHERE tenant_id=%s AND job_type='dial_attempt'""",
+                (owner.tenant_id,),
+            ).fetchone()
+            assert dial and dial["status"] == "queued"
+            connection.execute(
+                "UPDATE frontdesk.workflow_jobs SET run_at=now() WHERE tenant_id=%s AND id=%s",
+                (owner.tenant_id, dial["id"]),
+            )
+        if dispatch:
+            consumed = []
+
+            def inspect_job(tenant_id, job_id):
+                consumed.append((tenant_id, job_id))
+                return True
+
+            dispatch.publish_due("screening")
+            assert dispatch.consume("screening", inspect_job)
+            assert consumed == [(owner.tenant_id, dial["id"])]
+    finally:
+        if dispatch:
+            dispatch.redis.close()
+
+
+def test_connected_gmail_keeps_the_simulated_mailbox_separate(database):
+    owner, other = tenant(), tenant()
+    sender = "recruiting@example.com"
+    with database.transaction() as connection:
+        member = ensure_member(connection, owner)
+        simulated = simulated_mailbox(connection, owner.tenant_id, member, sender)
+        assert simulated["mailbox_address"] == sender
+    save_mailbox(database, owner, sender, "ca_fictional_provider", user_id(owner))
+    with database.transaction() as connection:
+        current = active_mailbox(connection, owner.tenant_id)
+        still_simulated = simulated_mailbox(connection, owner.tenant_id, member, sender)
+        assert current["mailbox_address"] == sender
+        assert current["composio_connected_account_id"] == "ca_fictional_provider"
+        assert still_simulated["id"] == simulated["id"]
+        assert current["id"] != still_simulated["id"]
+        assert active_mailbox(connection, other.tenant_id) is None
 
 
 def test_catalogue_retrieval_and_grading_limits(database, tmp_path):

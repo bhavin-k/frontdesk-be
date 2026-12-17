@@ -67,9 +67,11 @@ def list_cvs(connection: Connection, tenant: UUID, filters: CVCatalogQuery) -> R
 
 def cv_revision(connection: Connection, tenant: UUID, revision: UUID) -> Row:
     row = connection.execute(
-        sql.SQL("""SELECT r.id AS revision_id,a.id,a.original_filename AS name,
+        sql.SQL("""SELECT r.id AS revision_id,r.candidate_id,a.id,a.original_filename AS name,
                   a.metadata->>'phase2_batch' AS batch_id,a.metadata->>'status' AS status,
-                  r.extracted_data->'facts' AS facts,r.is_searchable AS indexed,
+                  r.extracted_data->'facts' || jsonb_build_object(
+                      'name',c.full_name,'email',c.email) AS facts,r.is_searchable AS indexed,
+                  c.email IS NULL AS contact_needed,
                   coalesce(accepted.openings,'[]') AS accepted,
                   coalesce(jsonb_array_length(r.extracted_data->'pages'),0) AS page_count
            FROM frontdesk.resume_revisions r

@@ -28,6 +28,9 @@ dependencies = [
     "tiktoken==0.14.0",
     "tzdata==2026.6",
     "uvicorn[standard]==0.54.0",
+    "redis==8.2.1",
+    "langgraph==1.3.3",
+    "langgraph-checkpoint-postgres==3.3.0",
 ]
 
 [project.scripts]
@@ -46,7 +49,7 @@ packages = ["src/recruitment"]
 [tool.hatch.build.targets.sdist]
 include = [
     "src/", "alembic/", "scripts/", "tests/", "docs/", "docker/", "README.md",
-    "alembic.ini", "compose.phase2.yml", "pyproject.toml", "uv.lock",
+    "alembic.ini", "compose.yml", "pyproject.toml", "uv.lock",
     ".python-version", ".env.example", ".gitignore", ".gitattributes",
 ]
 
