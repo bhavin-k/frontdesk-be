@@ -2,7 +2,7 @@
 
 FastAPI and a background worker run CV intake, job matching, and recruiter review. PostgreSQL stores business data, applications, and jobs.
 
-The [internal company workspace guide](docs/company-workspace.md) covers the new hiring modules, one company inbox for every job, SMTP setup, role bootstrap and migrations through `0029`. It also identifies integrations that are not implemented yet. The project database upgrade is deferred; use the explicit project upgrade helper in that guide when ready.
+The [internal company workspace guide](docs/company-workspace.md) covers the new hiring modules, organization roles and historical database migrations. It also identifies integrations that are not implemented yet. The project database upgrade is deferred; use the explicit project upgrade helper in that guide when ready.
 
 ## What works today
 
@@ -80,53 +80,22 @@ Open the [API docs](http://127.0.0.1:8000/docs). On a fresh checkout, this setup
 
 Use `.env.example` to configure live services. [AI setup](docs/ai-configuration.md) Â· [Mailboxes and document services](docs/phase2-operations.md)
 
-## Run the email screening pilot
+## Screening email
 
-For the diagram, candidate reply conditions, statuses, and timing rules, read the [email screening workflow](docs/email-screening-workflow.md).
+Sign in to Frontdesk, create an organization, and use **Settings → Integrations → Connect Gmail** to authorize the recruiting inbox. A Google sign-in uses the app's Google OAuth client. The Gmail connection uses Composio, and it can sign in to a different account.
 
-Apply Alembic revision `0017_screening_mailbox` before starting the API and worker. For a shared database, back it up and stop the old workers before the upgrade. Run `uv run --frozen python scripts/migrate.py upgrade head` with the schema-owner URL in `RECRUITMENT_MIGRATION_DATABASE_URL`.
+The Docker default captures screening emails locally. For live replies, configure the project's signed Composio V3 webhook to reach `/api/v1/webhooks/composio`, and set `COMPOSIO_API_KEY`, `COMPOSIO_WEBHOOK_SECRET`, and `FRONTDESK_COMPOSIO_MODE=live` on the backend. Upload CVs and JDs directly in Bulk Match.
 
-1. Set `RECRUITMENT_SCREENING_AVAILABILITY_FILE=config/screening-availability.json` to use the tracked [pilot availability file](config/screening-availability.json) from the backend folder. Alternatively, copy it into `.local/screening-availability.json` for private local settings. Set the working days, hours, and blackout dates for the test business. The default call length is 20 minutes with a 10-minute buffer. Restart the worker after changes.
-2. Set `RECRUITMENT_SCREENING_TEST_TENANT_ID` to the test business UUID in the backend API and worker environment. Leave it blank to disable the pilot. Include `imap` in `RECRUITMENT_ENABLED_MAILBOX_METHODS` and configure the credential key ring for both processes.
-3. In the test business's **Integrations**, choose **Connect Gmail with IMAP (testing)**, verify with a Google App Password, and confirm the Inbox. This connection collects CVs, sends screening invitations, and receives replies. The worker uses the encrypted App Password from the connection. Remove the old screening `SMTP_*` and `IMAP_*` credentials from `.env`.
-4. Use real mailbox and LLM provider modes to exercise the pilot with fictional CVs and recipient addresses the test team controls. Shortlist a CV and open **Screening calls**. The thread shows its sending mailbox. Replies and confirmations stay in the same email thread. The test business hiring team makes the call.
+After HR releases screening, Frontdesk asks for missing details in the existing thread. The booking email is sent after the details are complete and HR publishes the question bank. Both Frontdesk and the voice agent use the local Docker PostgreSQL database.
 
-An emailed CV uses its intake mailbox. An uploaded CV uses the opening's unique connected Gmail IMAP mailbox when several are eligible, or the only eligible connection in the business. Unavailable or ambiguous connections require recruiter review. Existing threads keep their original sender. The migration links legacy threads to a connected Gmail IMAP mailbox with the same address and business. Gmail and Outlook OAuth have intake access only in this pilot.
+## Public screening callbacks
 
-Only the configured business's new shortlist decisions queue invitations. Workers configured for the pilot claim its screening jobs alongside their normal work. The configured grader model classifies replies, and Frontdesk renders English email templates. When SMTP cannot confirm whether it accepted a message, the request shows **Needs recruiter** for review. The pilot sends up to 30 messages per hour by default.
-
-For a database that predates the CV JSON pipeline, follow the [revision 0015 cutover instructions](docs/ai-configuration.md#upgrade-an-existing-database) before enabling the pilot.
-
-## Run with a shared Neon database
-
-Ask your database operator for the four restricted connection URLs after they apply the backend migrations. Set these variables in `backend/.env` using `postgresql+psycopg://` and keep the TLS options from the supplied URLs.
-
-| Variable | PostgreSQL role |
-| --- | --- |
-| `RECRUITMENT_DATABASE_URL` | `recruitment_api` |
-| `RECRUITMENT_AUTH_DATABASE_URL` | `recruitment_auth` |
-| `RECRUITMENT_WORKER_DATABASE_URL` | `recruitment_worker` |
-| `RECRUITMENT_DISPATCHER_DATABASE_URL` | `recruitment_dispatcher` |
-
-For a local frontend, set `RECRUITMENT_AUTH_DATABASE_URL` in `frontend/.env.local` to the same database. Use the `recruitment_auth` role with `postgresql://`. Keep both files out of Git.
-
-Dashboard reads batch related records and select only response fields. Each backend transaction sets UTC, tenant and user context together with transaction-local settings. The frontend keeps idle auth connections for up to two minutes to avoid reconnecting between visits; it still validates sessions on requests. No shared session or tenant-data cache is introduced. Remote connection setup and network latency can still affect cold requests.
-
-The Candidates page uses the authenticated `GET /api/v1/dashboard-bootstrap` read, with an optional `tenant_id`. It returns current memberships, the authorized selected business and the first 20 candidates. Authentication and memberships share one auth transaction; candidate data uses the existing API-role transaction and forced RLS. A failed candidate read returns a sanitized `candidate_error` and no candidate page, allowing an explicit retry without presenting an empty list as a successful result. Existing list and decision endpoints remain available.
-
-For a remembered business, its RLS-protected read can overlap membership loading after the session is validated. Each task owns its database session, and results are published only after both access checks succeed. Development timing stages can overlap, so their durations should not be added to calculate total request time.
-
-API startup prepares one API-role connection and one auth-role connection before reporting startup complete. Preparation time is logged separately from request time. Development bootstrap and liveness responses expose numeric `Server-Timing` diagnostics; they contain no credentials, candidate details or SQL. Normal startup commands and database URLs are unchanged.
-
-From `backend/`, install dependencies and start the API. Use this command for Neon because `node scripts/dev.mjs` supplies local database URLs.
+Add `NGROK_AUTHTOKEN` and set `VOICE_AGENT_PUBLIC_ORIGIN` to the ngrok HTTPS domain in the backend `.env.docker`. Start the backend with the callback profile.
 
 ```powershell
-uv sync --frozen
-uv run --frozen recruitment-api
+docker compose --env-file .env.docker --profile public-callbacks up -d --build --wait
 ```
 
-An existing worker connected to the shared database can process jobs from every API instance. To run a worker, configure its [AI providers](docs/ai-configuration.md) and [mailbox services](docs/phase2-operations.md), then start it in a separate terminal from `backend/`.
+The tunnel forwards the Plivo answer, status, and audio stream routes to the voice agent. It also forwards `/api/v1/webhooks/composio` to FastAPI. Use that URL for the Composio V3 trigger-message subscription and place its signing secret in `COMPOSIO_WEBHOOK_SECRET`. Start the `GMAIL_NEW_GMAIL_MESSAGE` trigger for an inbox already connected before webhook setup.
 
-```powershell
-uv run --frozen recruitment-worker
-```
+For a live call test, set `VOICE_AGENT_MODE=live` and `FRONTDESK_ATS_DIAL_ENABLED=true` after configuring Plivo credentials and the opted-in test numbers. Keep `APP_BASE_URL` set to the frontend origin.

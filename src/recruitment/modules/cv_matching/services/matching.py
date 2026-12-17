@@ -39,7 +39,7 @@ ROLE_ORDER = {"equivalent": 0, "related": 1, "adjacent": 2}
 PROJECT_ORDER = {"concrete": 0, "partial": 1, "unsupported": 2}
 ASSESSMENT_BATCH_SIZE = 8
 SEARCH_CHAR_BUDGET = 10_000
-GRADE_RUBRIC_VERSION = "phase2-grade-v3"
+GRADE_RUBRIC_VERSION = "phase2-grade-v4"
 EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}")
 PHONE = re.compile(r"(?<!\w)\+?\d(?:[ .()\-]*\d){8,14}(?!\w)")
 
@@ -552,13 +552,14 @@ def save_grade(
         return "superseded"
     evidence = [item.model_dump(mode="json") for item in grade.evidence]
     result = connection.execute(
-        """UPDATE frontdesk.cv_matches SET status='scored',score=%s,reason=%s,
+        """UPDATE frontdesk.cv_matches SET status='scored',score=%s,depth_points=%s,reason=%s,
                   evidence=evidence || %s,model_id='glm5.3',prompt_version=%s,
                   rubric_version=%s,scored_at=now()
            WHERE tenant_id=%s AND resume_revision_id=%s AND job_revision_id=%s
              AND status='queued'""",
         (
             grade_score(grade.score),
+            grade_score(grade.depth_points),
             grade.reason,
             Jsonb([*evidence, {"kind": "gaps", "items": grade.gaps}]),
             GRADE_RUBRIC_VERSION,

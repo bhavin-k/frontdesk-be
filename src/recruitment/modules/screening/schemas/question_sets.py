@@ -49,6 +49,7 @@ class ImportedQuestions(Contract):
 class QuestionSetInput(Contract):
     name: QuestionSetName
     opening_id: UUID | None = None
+    duration_minutes: int = Field(default=10, ge=5, le=30)
     questions: list[ScreeningQuestion] = Field(min_length=1, max_length=MAX_QUESTIONS)
 
 

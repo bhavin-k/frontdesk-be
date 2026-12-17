@@ -10,7 +10,7 @@ from recruitment.modules.bulk_intake.services.identity import ensure_member
 from recruitment.modules.bulk_intake.services.job_tracing import trace_recruiter_action
 from recruitment.modules.document_processing.schemas.documents import Contract, DocumentFacts
 from recruitment.modules.jd_indexing.models.catalog import list_jobs
-from recruitment.modules.jd_indexing.schemas.catalog import JobCatalogQuery
+from recruitment.modules.jd_indexing.schemas.catalog import JobCatalogQuery, OpeningFormInput
 
 
 class Publish(Contract):
@@ -24,6 +24,10 @@ class Revise(Publish):
 def catalog(filters: Annotated[JobCatalogQuery, Query()], hr: HR, feature: Feature) -> Row:
     with feature.database.transaction() as connection:
         return list_jobs(connection, hr.tenant_id, filters)
+
+
+def create_opening(payload: OpeningFormInput, hr: HR, feature: Feature) -> Row:
+    return feature.jobs.create_form(hr, payload)
 
 
 def draft(opening: UUID, hr: HR, feature: Feature) -> Row:

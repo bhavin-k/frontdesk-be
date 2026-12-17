@@ -15,7 +15,12 @@ class Schema(BaseModel):
 
 class Credentials(Schema):
     email: EmailStr
-    password: SecretStr = Field(min_length=12, max_length=128)
+    password: SecretStr = Field(min_length=1, max_length=128)
+
+
+class Registration(Credentials):
+    name: str = Field(min_length=1, max_length=200, pattern=r"\S")
+    password: SecretStr = Field(min_length=8, max_length=128)
 
 
 class UserRead(Schema):
@@ -24,6 +29,7 @@ class UserRead(Schema):
 
 class SessionRead(Schema):
     access_token: str
+    refresh_token: str
     token_type: Literal["bearer"] = "bearer"
     expires_in: int
 

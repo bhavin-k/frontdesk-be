@@ -87,7 +87,13 @@ def register_cv(
             revision,
             candidate_id,
             file,
-            Jsonb(data_payload(facts, metadata["pages"])),
+            Jsonb(
+                {
+                    **data_payload(facts, metadata["pages"]),
+                    "candidate_notes": metadata.get("candidate_notes", ""),
+                    "candidate_note_answers": metadata.get("candidate_note_answers", {}),
+                }
+            ),
             tenant,
             candidate_id,
         ),

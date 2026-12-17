@@ -7,7 +7,7 @@ import secrets
 import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 from dotenv import dotenv_values
 
@@ -20,31 +20,7 @@ DATABASE_PASSWORDS = (
     "FRONTDESK_VOICE_PASSWORD",
     *(f"RECRUITMENT_DB_{role}_PASSWORD" for role in ROLES),
 )
-BACKEND_OPTIONS = (
-    "RECRUITMENT_PUBLIC_WEBHOOK_URL",
-    "RECRUITMENT_MAILBOX_PROVIDER_MODE",
-    "RECRUITMENT_ENABLED_MAILBOX_METHODS",
-    "RECRUITMENT_CREDENTIAL_KEYS",
-    "RECRUITMENT_CREDENTIAL_ACTIVE_KEY",
-    "RECRUITMENT_GMAIL_CLIENT_ID",
-    "RECRUITMENT_GMAIL_CLIENT_SECRET",
-    "RECRUITMENT_GMAIL_PUBSUB_TOPIC",
-    "RECRUITMENT_GMAIL_PUSH_AUDIENCE",
-    "RECRUITMENT_GMAIL_PUSH_SERVICE_ACCOUNT",
-    "RECRUITMENT_MICROSOFT_CLIENT_ID",
-    "RECRUITMENT_MICROSOFT_CLIENT_SECRET",
-    "RECRUITMENT_MICROSOFT_AUTHORITY",
-    "RECRUITMENT_SMTP_HOST",
-    "RECRUITMENT_SMTP_PORT",
-    "RECRUITMENT_SMTP_USERNAME",
-    "RECRUITMENT_SMTP_PASSWORD",
-    "RECRUITMENT_SMTP_FROM_EMAIL",
-    "RECRUITMENT_SMTP_FROM_NAME",
-    "RECRUITMENT_SMTP_SECURITY",
-    "RECRUITMENT_SCREENING_TEST_TENANT_ID",
-    "RECRUITMENT_LANGFUSE_PUBLIC_KEY",
-    "RECRUITMENT_LANGFUSE_SECRET_KEY",
-)
+BACKEND_OPTIONS = ("RECRUITMENT_LANGFUSE_PUBLIC_KEY", "RECRUITMENT_LANGFUSE_SECRET_KEY")
 VOICE_OPTIONS = (
     "VOICE_AGENT_MODE",
     "VOICE_AGENT_PLIVO_AUTH_ID",
@@ -142,6 +118,25 @@ def main() -> None:
         settings = existing_ui_settings()
 
     previous_auth_secret = settings.pop("FRONTDESK_AUTH_SECRET", "")
+    for field in list(settings):
+        if field.startswith(
+            (
+                "RECRUITMENT_SMTP_",
+                "RECRUITMENT_GMAIL_",
+                "RECRUITMENT_MICROSOFT_",
+                "RECRUITMENT_IMAP_",
+                "RECRUITMENT_CREDENTIAL_",
+            )
+        ) or field in {
+            "RECRUITMENT_PUBLIC_WEBHOOK_URL",
+            "RECRUITMENT_SCREENING_TEST_TENANT_ID",
+            "RECRUITMENT_SCREENING_AVAILABILITY_FILE",
+            "RECRUITMENT_SCREENING_EMAIL_LIMIT_PER_HOUR",
+            "RECRUITMENT_MAILBOX_PROVIDER_MODE",
+            "RECRUITMENT_ENABLED_MAILBOX_METHODS",
+        }:
+            del settings[field]
+    settings.setdefault("FRONTDESK_AUTH_SIGNING_KEY", secrets.token_urlsafe(32))
     settings.pop("FRONTDESK_POSTGRES_PASSWORD_URL", None)
     settings.setdefault("POSTGRES_DB", "frontdesk_voice_dev")
     settings.setdefault("APP_BASE_URL", "http://127.0.0.1:3100")
@@ -186,21 +181,17 @@ def main() -> None:
 
     frontend_path = frontend / ".env.docker"
     frontend_settings = read_env(frontend_path)
+    google_fields = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET")
+    copy_options(settings, frontend_settings, google_fields)
+    copy_options(settings, read_env(frontend / ".env"), google_fields)
+    for field in (*google_fields, "BETTER_AUTH_SECRET", "RECRUITMENT_AUTH_DATABASE_URL"):
+        frontend_settings.pop(field, None)
     frontend_settings["APP_BASE_URL"] = settings["APP_BASE_URL"]
-    frontend_settings["BETTER_AUTH_SECRET"] = (
-        frontend_settings.get("BETTER_AUTH_SECRET")
-        or previous_auth_secret
-        or secrets.token_urlsafe(32)
-    )
-    frontend_settings["RECRUITMENT_AUTH_DATABASE_URL"] = (
-        f"postgresql://recruitment_auth:{settings['RECRUITMENT_DB_AUTH_PASSWORD']}"
-        f"@frontdesk-postgres/{quote(settings['POSTGRES_DB'], safe='')}"
+    frontend_settings["FRONTDESK_GOOGLE_SIGN_IN"] = (
+        "true" if all(settings.get(key) for key in google_fields) else "false"
     )
     copy_options(
         frontend_settings, settings, ("FRONTDESK_DOCKER_NETWORK", "FRONTDESK_PROVIDER_MODE")
-    )
-    copy_options(
-        frontend_settings, read_env(frontend / ".env"), ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET")
     )
 
     write_private_env(frontend_path, frontend_settings)

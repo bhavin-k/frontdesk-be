@@ -173,6 +173,7 @@ class HRReview:
                     "MATCH_NOT_ELIGIBLE", "This match is unavailable for this decision.", 409
                 )
             application_id = None
+            question_bank_opening = None
             if decision.decision == "accept":
                 app = connection.execute(
                     """INSERT INTO frontdesk.applications
@@ -198,6 +199,29 @@ class HRReview:
                     (tenant, row["candidate_id"], row["opening_id"], cv, jd, member),
                 ).fetchone()
                 application_id = str(app["id"]) if app else None
+                if application_id:
+                    opening = row["opening_id"]
+                    missing_bank = connection.execute(
+                        """SELECT 1 FROM frontdesk.job_openings o
+                           JOIN frontdesk.job_revisions j ON (j.tenant_id,j.opening_id)=
+                             (o.tenant_id,o.id)
+                           WHERE o.tenant_id=%s AND o.id=%s AND j.id=%s
+                             AND coalesce(o.screening_question_set_id,j.question_set_id) IS NULL""",
+                        (tenant, opening, jd),
+                    ).fetchone()
+                    if missing_bank and append(
+                        connection,
+                        AuditEvent(
+                            uuid5(opening, "question-bank-needed"),
+                            tenant,
+                            member,
+                            "ats.question_bank_needed",
+                            "opening",
+                            opening,
+                            {"application_id": application_id},
+                        ),
+                    ):
+                        question_bank_opening = str(opening)
             audit = {
                 "decision": decision.decision,
                 "cv": str(cv),
@@ -205,6 +229,7 @@ class HRReview:
                 "application_id": application_id,
                 "score": str(row["score"]),
                 "source": source,
+                "question_bank_opening": question_bank_opening,
             }
             result = append(
                 connection,

@@ -2,14 +2,17 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 from langfuse import Langfuse, LangfuseOtelSpanAttributes
+from langgraph.checkpoint.postgres import PostgresSaver
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from psycopg import conninfo, sql
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import SecretStr
 from test_phase2_unit import employment, facts
@@ -57,14 +60,20 @@ from recruitment.modules.cv_matching.services.matching import (
 )
 from recruitment.modules.cv_matching.services.rematch import request_rematch
 from recruitment.modules.document_processing.adapters.documents import PDF
+from recruitment.modules.email.adapters.composio import ComposioMailbox
 from recruitment.modules.email.services.mailbox_connection import save_mailbox, user_id
 from recruitment.modules.hr_review.schemas.decision import DecideMatch
 from recruitment.modules.hr_review.services.review import HRReview
 from recruitment.modules.jd_indexing.models.catalog import list_jobs
 from recruitment.modules.jd_indexing.schemas.catalog import JobCatalogQuery
 from recruitment.modules.jd_indexing.services.publication import JobIndex, data_payload
+from recruitment.modules.screening.schemas.information import (
+    InformationAnswers,
+    InformationSettings,
+)
 from recruitment.modules.screening.schemas.outreach import BookScreening
 from recruitment.modules.screening.schemas.question_sets import QuestionSetInput
+from recruitment.modules.screening.services import screening_mail_jobs
 from recruitment.modules.screening.services.booking import book, preview
 from recruitment.modules.screening.services.booking_tokens import booking_token
 from recruitment.modules.screening.services.outreach import (
@@ -72,7 +81,11 @@ from recruitment.modules.screening.services.outreach import (
     release_invite,
     simulated_mailbox,
 )
-from recruitment.modules.screening.services.question_sets import publish_questions
+from recruitment.modules.screening.services.question_sets import (
+    configure_information,
+    publish_questions,
+)
+from recruitment.modules.screening.services.reply_graph import ReplyDecision, handle_reply
 from recruitment.modules.workflow.adapters.streams import StreamDispatch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -156,6 +169,7 @@ class Decisions(SarvamDocuments):
         return result.model_validate(
             {
                 "score": "75.01",
+                "depth_points": "24",
                 "reason": "Documented backend work.",
                 "evidence": [{"page": 1, "quote": "Built REST APIs"}],
                 "gaps": [],
@@ -184,6 +198,23 @@ def database():
         connection.execute((ROOT / "database/frontdesk/003_recruitment_access.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/004_archive_match_cleanup.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/005_ats.sql").read_text())
+        connection.execute((ROOT / "database/frontdesk/007_screening_information.sql").read_text())
+        connection.execute(
+            (ROOT / "database/frontdesk/008_ats_interview_readiness.sql").read_text()
+        )
+        connection.execute("CREATE SCHEMA IF NOT EXISTS ats_checkpoints")
+        connection.execute("GRANT USAGE ON SCHEMA ats_checkpoints TO frontdesk_recruitment")
+        with psycopg.connect(
+            owner,
+            autocommit=True,
+            row_factory=dict_row,
+            options="-c search_path=ats_checkpoints,public",
+        ) as checkpoints:
+            PostgresSaver(checkpoints).setup()
+            checkpoints.execute(
+                """GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ats_checkpoints
+                   TO frontdesk_recruitment"""
+            )
         password = conninfo.conninfo_to_dict(worker)["password"]
         connection.execute(
             sql.SQL("ALTER ROLE frontdesk_recruitment PASSWORD {}").format(sql.Literal(password))
@@ -685,21 +716,68 @@ def test_expired_job_is_reclaimed_by_a_restarted_worker(database, tmp_path):
     assert not restarted.run_once()
 
 
-def test_ats_moves_from_upload_through_invite_and_booking(database, tmp_path):
+@pytest.mark.parametrize(
+    ("with_information", "replace_captured_invite"),
+    [(False, False), (True, False), (False, True)],
+)
+def test_ats_moves_from_upload_through_invite_and_booking(
+    database, tmp_path, monkeypatch, with_information, replace_captured_invite
+):
+    class ScreeningDocuments(Documents):
+        def read(self, content, mime_type, kind):
+            document, pages = super().read(content, mime_type, kind)
+            if kind == "cv" and with_information:
+                document = document.model_copy(update={"phone": None})
+                pages = [Page(number=1, text="Built REST APIs\nCurrent city: Pune")]
+            return document, pages
+
+    class ScreeningDecisions(Decisions):
+        def generate(self, result, instruction, content, **options):
+            if result is ReplyDecision:
+                return ReplyDecision(intent="details")
+            if result is InformationAnswers:
+                data = json.loads(content[0]["text"])
+                source = data["candidate_text"]
+                matches = {
+                    "phone": "+91 98765 43210",
+                    "current_city": "Pune",
+                    "notice_period": "30 days",
+                }
+                return InformationAnswers.model_validate(
+                    {
+                        "answers": [
+                            {"field": field, "value": value, "quote": value}
+                            for field, value in matches.items()
+                            if field in data["requested_fields"] and value in source
+                        ]
+                    }
+                )
+            return super().generate(result, instruction, content, **options)
+
+    sent = []
+    send = ComposioMailbox.send
+
+    def observe_send(adapter, mailbox, message, body):
+        sent.append((message, body))
+        return send(adapter, mailbox, message, body)
+
+    monkeypatch.setattr(ComposioMailbox, "send", observe_send)
     owner, other = tenant(), tenant()
     settings = Settings.model_construct(
         composio_mode="fake",
+        composio_test_sender="recruiting@example.com",
         screening_link_secret=SecretStr("fictional-screening-test-key" * 2),
         ats_dial_enabled=True,
     )
     storage = LocalAssets(tmp_path)
     intake = BulkIntake(database, storage)
+    model = ScreeningDecisions(None, 1)
     worker = JobWorker(
         database,
         storage,
-        Documents(),
+        ScreeningDocuments(),
         Embeddings(),
-        Matcher(database, Decisions(None, 1), Embeddings()),
+        Matcher(database, model, Embeddings()),
         settings=settings,
     )
     redis_url = os.environ.get("FRONTDESK_PHASE2_TEST_REDIS")
@@ -720,6 +798,36 @@ def test_ats_moves_from_upload_through_invite_and_booking(database, tmp_path):
         intake.upload(owner, batch["id"], file, b"test")
         work("files")
         return file, intake.details(owner.tenant_id, file)
+
+    def reply(screening, body):
+        message = uuid4()
+        with database.transaction() as connection:
+            connection.execute(
+                """INSERT INTO frontdesk.email_messages (
+                       tenant_id,id,thread_id,mailbox_id,direction,kind,provider_message_id,
+                       internet_message_id,from_address,to_address,subject,body_text,
+                       delivery_status,received_at
+                   ) SELECT s.tenant_id,%s,t.id,t.mailbox_id,'inbound','candidate_reply',%s,
+                        %s,c.email,b.mailbox_address,t.subject,%s,'received',now()
+                   FROM frontdesk.screenings s
+                   JOIN frontdesk.email_threads t
+                     ON (t.tenant_id,t.id)=(s.tenant_id,s.email_thread_id)
+                   JOIN frontdesk.mailbox_connections b
+                     ON (b.tenant_id,b.id)=(t.tenant_id,t.mailbox_id)
+                   JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
+                   WHERE s.tenant_id=%s AND s.id=%s""",
+                (
+                    message,
+                    str(message),
+                    f"<{message}@example.com>",
+                    body,
+                    owner.tenant_id,
+                    screening,
+                ),
+            )
+        handle_reply(database, model, owner.tenant_id, screening, message)
+        handle_reply(database, model, owner.tenant_id, screening, message)
+        return message
 
     try:
         _, jd = upload("jd")
@@ -768,10 +876,124 @@ def test_ats_moves_from_upload_through_invite_and_booking(database, tmp_path):
                 }
             ),
         )
+        if with_information:
+            configure_information(
+                database,
+                owner.tenant_id,
+                opening,
+                InformationSettings(fields={"current_city", "notice_period"}),
+            )
         invite = release_invite(database, settings, owner, app_id)
         assert release_invite(database, settings, owner, app_id)["id"] == invite["id"]
         work("email")
-        assert application_details(database, owner.tenant_id, app_id)["step"] == "waiting"
+        details = application_details(database, owner.tenant_id, app_id)
+        assert details["step"] == "waiting"
+        assert details["invite_status"] == "captured"
+        assert any(
+            event["after_data"]["action"] == "captured"
+            for event in details["events"]
+            if event["event_type"] == "ats.email"
+        )
+        if replace_captured_invite:
+            with pytest.raises(AppError, match="Enable live email delivery"):
+                release_invite(database, settings, owner, app_id, replace_test=True)
+            live = settings.model_copy(update={"composio_mode": "live"})
+            assert release_invite(database, live, owner, app_id)["id"] == invite["id"]
+            with pytest.raises(AppError, match="Connect the recruiting inbox"):
+                release_invite(database, live, owner, app_id, replace_test=True)
+            save_mailbox(
+                database, owner, "recruiting@example.com", "ca_replacement_test", user_id(owner)
+            )
+            released = release_invite(database, live, owner, app_id, replace_test=True)
+            assert released["id"] != invite["id"]
+            assert (
+                release_invite(database, live, owner, app_id, replace_test=True)["id"]
+                == (released["id"])
+            )
+            details = application_details(database, owner.tenant_id, app_id)
+            assert details["invite_status"] == "queued"
+            assert {
+                event["after_data"]["action"]
+                for event in details["events"]
+                if event["event_type"] == "ats.email"
+            } == {"queued", "captured"}
+            with database.transaction() as connection:
+                record = connection.execute(
+                    """SELECT s.status,c.composio_connected_account_id,m.id AS message_id
+                       FROM frontdesk.screenings s JOIN frontdesk.email_threads t
+                         ON (t.tenant_id,t.id)=(s.tenant_id,s.email_thread_id)
+                       JOIN frontdesk.mailbox_connections c
+                         ON (c.tenant_id,c.id)=(t.tenant_id,t.mailbox_id)
+                       JOIN frontdesk.email_messages m
+                         ON (m.tenant_id,m.thread_id)=(t.tenant_id,t.id)
+                       WHERE s.tenant_id=%s AND s.id=%s AND m.kind='invite'""",
+                    (owner.tenant_id, released["id"]),
+                ).fetchone()
+                assert record["status"] == "invited"
+                assert record["composio_connected_account_id"] == "ca_replacement_test"
+                previous = connection.execute(
+                    "SELECT status FROM frontdesk.screenings WHERE tenant_id=%s AND id=%s",
+                    (owner.tenant_id, invite["id"]),
+                ).fetchone()
+                assert previous["status"] == "cancelled"
+
+            # A recent capture from the same sender must not consume the live rate limit.
+            class BusinessHours(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime(2026, 12, 17, 10, tzinfo=UTC).astimezone(tz)
+
+            with monkeypatch.context() as local:
+                local.setattr(screening_mail_jobs, "datetime", BusinessHours)
+                local.setattr(
+                    ComposioMailbox,
+                    "send",
+                    lambda *_: {
+                        "id": "fictional-gmail-message",
+                        "threadId": "fictional-gmail-thread",
+                    },
+                )
+                screening_mail_jobs.ScreeningMailJobs(database, live).send(
+                    owner.tenant_id, released["id"], record["message_id"]
+                )
+            details = application_details(database, owner.tenant_id, app_id)
+            assert details["invite_status"] == "sent"
+            assert {
+                event["after_data"]["action"]
+                for event in details["events"]
+                if event["event_type"] == "ats.email"
+            } == {"sent", "captured"}
+            return
+        if with_information:
+            details = application_details(database, owner.tenant_id, app_id)
+            assert details["information_pending"] == ["phone", "notice_period"]
+            assert details["information_answers"] == {"current_city": "Pune"}
+            assert "+91" in sent[-1][1] and "notice period" in sent[-1][1]
+            assert "screening-booking/" not in sent[-1][1] and "current city" not in sent[-1][1]
+            with database.transaction() as connection:
+                original_expiry = connection.execute(
+                    "SELECT booking_token_expires_at FROM frontdesk.screenings WHERE id=%s",
+                    (invite["id"],),
+                ).fetchone()["booking_token_expires_at"]
+            held = booking_token(
+                settings.screening_link_secret.get_secret_value(), invite["id"], original_expiry
+            )
+            with pytest.raises(AppError):
+                preview(database, settings, held)
+            partial = reply(invite["id"], "My number is +91 98765 43210.\n> Notice is 30 days")
+            work("email")
+            details = application_details(database, owner.tenant_id, app_id)
+            assert details["information_pending"] == ["notice_period"]
+            assert details["information_answers"]["phone"] == "+919876543210"
+            assert sent[-1][0]["in_reply_to"] == f"<{partial}@example.com>"
+            assert "notice period" in sent[-1][1] and "+91" not in sent[-1][1]
+            final = reply(invite["id"], "My notice period is 30 days.")
+            work("email")
+            assert sent[-1][0]["kind"] == f"details_complete:{final}"
+            assert "screening-booking/" in sent[-1][1]
+            assert (
+                application_details(database, owner.tenant_id, app_id)["information_pending"] == []
+            )
         with database.transaction() as connection:
             screening = connection.execute(
                 "SELECT booking_token_expires_at FROM frontdesk.screenings WHERE id=%s",
@@ -782,7 +1004,7 @@ def test_ats_moves_from_upload_through_invite_and_booking(database, tmp_path):
                 invite["id"],
                 screening["booking_token_expires_at"],
             )
-        starts_at = preview(database, settings, token)["slots"][0]
+        starts_at = preview(database, settings, token)["slots"][-1]
         booked = book(
             database,
             settings,
@@ -797,19 +1019,25 @@ def test_ats_moves_from_upload_through_invite_and_booking(database, tmp_path):
         work("email")
         details = application_details(database, owner.tenant_id, app_id)
         assert details["step"] == "scheduled"
+        assert details["screening_starts_at"] == starts_at
+        assert details["screening_consent_at"] is not None
+        assert details["automatic_call_scheduled"]
+        assert not details["screening_slot_active"]
         assert any(event["event_type"] == "ats.booking" for event in details["events"])
         with database.transaction() as connection:
             dial = connection.execute(
-                """SELECT id,status FROM frontdesk.workflow_jobs
+                """SELECT id,status,run_at FROM frontdesk.workflow_jobs
                    WHERE tenant_id=%s AND job_type='dial_attempt'""",
                 (owner.tenant_id,),
             ).fetchone()
             assert dial and dial["status"] == "queued"
-            connection.execute(
-                "UPDATE frontdesk.workflow_jobs SET run_at=now() WHERE tenant_id=%s AND id=%s",
-                (owner.tenant_id, dial["id"]),
-            )
+            assert dial["run_at"] == starts_at
         if dispatch:
+            with database.transaction() as connection:
+                connection.execute(
+                    "UPDATE frontdesk.workflow_jobs SET run_at=now() WHERE tenant_id=%s AND id=%s",
+                    (owner.tenant_id, dial["id"]),
+                )
             consumed = []
 
             def inspect_job(tenant_id, job_id):
@@ -819,6 +1047,34 @@ def test_ats_moves_from_upload_through_invite_and_booking(database, tmp_path):
             dispatch.publish_due("screening")
             assert dispatch.consume("screening", inspect_job)
             assert consumed == [(owner.tenant_id, dial["id"])]
+            with database.transaction() as connection:
+                connection.execute(
+                    "UPDATE frontdesk.workflow_jobs SET run_at=%s WHERE tenant_id=%s AND id=%s",
+                    (dial["run_at"], owner.tenant_id, dial["id"]),
+                )
+        if with_information:
+            with database.transaction() as connection:
+                connection.execute(
+                    """UPDATE frontdesk.screenings
+                       SET status='completed',grading_status='ready',grading_revision=1,
+                           graded_at=now(),finalized_at=now(),overall_score=70.00
+                       WHERE tenant_id=%s AND id=%s""",
+                    (owner.tenant_id, invite["id"]),
+                )
+            detail = application_details(database, owner.tenant_id, app_id)
+            assert detail["interview_score"] == 75 and not detail["interview_ready"]
+            with database.transaction() as connection:
+                connection.execute(
+                    "UPDATE frontdesk.screenings SET overall_score=70.02 "
+                    "WHERE tenant_id=%s AND id=%s",
+                    (owner.tenant_id, invite["id"]),
+                )
+            detail = application_details(database, owner.tenant_id, app_id)
+            assert str(detail["interview_score"]) == "75.01" and detail["interview_ready"]
+            assert (
+                pipeline(database, owner.tenant_id, PipelineQuery(interview_ready=True))["total"]
+                == 1
+            )
     finally:
         if dispatch:
             dispatch.redis.close()

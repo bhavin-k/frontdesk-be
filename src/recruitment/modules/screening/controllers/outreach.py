@@ -8,7 +8,11 @@ from recruitment.common.models.database import Row
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.email.services import mailbox_connection
-from recruitment.modules.screening.schemas.outreach import BookScreening, MailboxConnectionCallback
+from recruitment.modules.screening.schemas.outreach import (
+    BookScreening,
+    MailboxConnectionCallback,
+    SendScreeningInvite,
+)
 from recruitment.modules.screening.services import booking, outreach
 from recruitment.modules.screening.services.screening_mail_jobs import booking_url
 
@@ -19,8 +23,16 @@ def config(feature: Feature) -> Settings:
     return feature.settings
 
 
-def invite(application: UUID, hr: HR, feature: Feature) -> Row:
-    return outreach.release_invite(feature.database, config(feature), hr, application)
+def invite(
+    application: UUID, hr: HR, feature: Feature, payload: SendScreeningInvite | None = None
+) -> Row:
+    return outreach.release_invite(
+        feature.database,
+        config(feature),
+        hr,
+        application,
+        replace_test=bool(payload and payload.replace_test),
+    )
 
 
 def mailbox_status(hr: HR, feature: Feature) -> Row:
@@ -57,6 +69,10 @@ def test_booking_link(screening: UUID, hr: HR, feature: Feature) -> Row:
         thread = outreach.candidate_thread(connection, hr.tenant_id, screening)
         if not thread or not thread["booking_token_expires_at"]:
             raise AppError("BOOKING_UNAVAILABLE", "The booking invitation is unavailable.", 404)
+        if thread["information_pending"] or not thread["information_prepared"]:
+            raise AppError("INFORMATION_PENDING", "Waiting for candidate details.", 409)
+        if not thread["question_set_id"] or thread["automation_paused_at"]:
+            raise AppError("BOOKING_UNAVAILABLE", "Finish screening setup before booking.", 409)
     return {"url": booking_url(settings, thread)}
 
 
@@ -73,6 +89,7 @@ def start_ai(application: UUID, hr: HR, feature: Feature) -> Row:
                JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
                JOIN frontdesk.applications a ON (a.tenant_id,a.id)=(s.tenant_id,s.application_id)
                WHERE s.tenant_id=%s AND s.application_id=%s AND a.stage='screening'
+                 AND a.automation_paused_at IS NULL
                  AND s.status='booked' AND b.status='booked'
                  AND b.starts_at<=now() AND now()<b.ends_at AND b.consent_accepted_at IS NOT NULL
                  AND b.consent_withdrawn_at IS NULL AND c.phone_confirmed_at IS NOT NULL

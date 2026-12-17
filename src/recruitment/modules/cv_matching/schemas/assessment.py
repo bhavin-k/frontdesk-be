@@ -58,6 +58,7 @@ class ProjectAssessments(Contract):
 
 class MatchGrade(Contract):
     score: Decimal = Field(ge=0, le=100, allow_inf_nan=False)
+    depth_points: Decimal = Field(ge=0, le=30, allow_inf_nan=False)
     reason: str = Field(min_length=1, max_length=4000)
     evidence: list[Evidence] = Field(min_length=1, max_length=30)
     gaps: list[str] = Field(max_length=24)

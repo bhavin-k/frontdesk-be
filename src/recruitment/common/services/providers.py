@@ -26,7 +26,6 @@ from recruitment.modules.document_processing.adapters.conversion import (
 )
 from recruitment.modules.document_processing.adapters.documents import ClamAVScanner
 from recruitment.modules.document_processing.services.processor import SarvamPageExtractor
-from recruitment.modules.email.adapters.mail_runtime import MailboxRuntime
 from recruitment.modules.scoring.adapters.ai import CVParser, JDChecklist, JDMatcher
 from recruitment.modules.scoring.models.scoring_contracts import GRADE_PROMPT, RUBRIC_PROMPT
 
@@ -42,7 +41,6 @@ class Providers:
     matcher: JobMatcher
     name: str
     converter: DocumentConverter
-    mailboxes: MailboxRuntime | None = None
     client: OpenAI | None = None
     rubrics: ChecklistBuilder | None = None
 

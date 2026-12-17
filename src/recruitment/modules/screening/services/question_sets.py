@@ -14,6 +14,7 @@ from recruitment.modules.document_processing.services.processor import (
     SarvamPageExtractor,
     normalized,
 )
+from recruitment.modules.screening.schemas.information import InformationSettings
 from recruitment.modules.screening.schemas.question_sets import (
     MAX_QUESTION_SOURCE_CHARS,
     ImportedQuestions,
@@ -25,7 +26,8 @@ def read_question_sets(database: SharedDatabase, tenant: UUID, opening: UUID | N
     with database.transaction() as connection:
         current = (
             connection.execute(
-                """SELECT screening_question_set_id FROM frontdesk.job_openings
+                """SELECT screening_question_set_id,screening_information_fields
+                   FROM frontdesk.job_openings
                    WHERE tenant_id=%s AND id=%s""",
                 (tenant, opening),
             ).fetchone()
@@ -33,7 +35,8 @@ def read_question_sets(database: SharedDatabase, tenant: UUID, opening: UUID | N
             else None
         )
         rows = connection.execute(
-            """SELECT q.id,q.name,q.published_at,count(i.position) AS question_count
+            """SELECT q.id,q.name,q.published_at,q.duration_minutes,
+                      count(i.position) AS question_count
                FROM frontdesk.question_sets q
                JOIN frontdesk.question_set_items i
                  ON (i.tenant_id,i.question_set_id)=(q.tenant_id,q.id)
@@ -41,10 +44,30 @@ def read_question_sets(database: SharedDatabase, tenant: UUID, opening: UUID | N
                GROUP BY q.tenant_id,q.id ORDER BY q.published_at DESC,q.id LIMIT 50""",
             (tenant,),
         ).fetchall()
-    return {"items": rows, "assigned": current["screening_question_set_id"] if current else None}
+    return {
+        "items": rows,
+        "assigned": current["screening_question_set_id"] if current else None,
+        "information_fields": current["screening_information_fields"] if current else [],
+    }
+
+
+def configure_information(
+    database: SharedDatabase, tenant: UUID, opening: UUID, payload: InformationSettings
+) -> Row:
+    fields = sorted(payload.fields)
+    with database.transaction() as connection:
+        changed = connection.execute(
+            """UPDATE frontdesk.job_openings SET screening_information_fields=%s,updated_at=now()
+               WHERE tenant_id=%s AND id=%s AND status IN ('draft','open') RETURNING id""",
+            (fields, tenant, opening),
+        ).fetchone()
+        if not changed:
+            raise missing()
+    return {"information_fields": fields}
 
 
 def assign(connection: Connection, tenant: UUID, opening: UUID, question_set: UUID) -> None:
+    lock(connection, f"phase2-tenant:{tenant}")
     changed = connection.execute(
         """UPDATE frontdesk.job_openings o SET screening_question_set_id=%s,updated_at=now()
            WHERE o.tenant_id=%s AND o.id=%s AND o.status IN ('draft','open')
@@ -55,6 +78,19 @@ def assign(connection: Connection, tenant: UUID, opening: UUID, question_set: UU
     ).fetchone()
     if not changed:
         raise missing()
+    assigned = connection.execute(
+        """UPDATE frontdesk.screenings SET question_set_id=%s,updated_at=now()
+           WHERE tenant_id=%s AND opening_id=%s AND status='invited'
+             AND question_set_id IS NULL RETURNING id""",
+        (question_set, tenant, opening),
+    ).fetchall()
+    if assigned:
+        connection.execute(
+            """UPDATE frontdesk.workflow_jobs SET run_at=now()
+               WHERE tenant_id=%s AND job_type='send_email' AND status='queued'
+                 AND payload->>'screening'=ANY(%s)""",
+            (tenant, [str(row["id"]) for row in assigned]),
+        )
 
 
 def publish_questions(
@@ -66,9 +102,9 @@ def publish_questions(
         actor = ensure_member(connection, identity)
         connection.execute(
             """INSERT INTO frontdesk.question_sets
-                 (tenant_id,id,name,authored_by_member_id)
-               VALUES (%s,%s,%s,%s)""",
-            (tenant, question_set, payload.name.strip(), actor),
+                  (tenant_id,id,name,authored_by_member_id,duration_minutes)
+               VALUES (%s,%s,%s,%s,%s)""",
+            (tenant, question_set, payload.name.strip(), actor, payload.duration_minutes),
         )
         for position, question in enumerate(payload.questions, start=1):
             question_id = uuid4()

@@ -1,6 +1,5 @@
 from datetime import datetime
 from typing import Literal
-from uuid import UUID
 
 from pydantic import UUID4, Field
 
@@ -12,7 +11,7 @@ class MailboxConnectionCallback(Contract):
 
 
 class SendScreeningInvite(Contract):
-    application_id: UUID
+    replace_test: bool = False
 
 
 class BookScreening(Contract):

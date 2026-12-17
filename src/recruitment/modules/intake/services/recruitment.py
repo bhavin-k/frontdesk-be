@@ -37,7 +37,6 @@ from recruitment.modules.scoring.services.evaluation_reads import (
     read_results,
     saved_decision,
 )
-from recruitment.modules.screening.services.screening_records import start_screening
 
 
 class RecruitmentService:
@@ -344,7 +343,6 @@ class RecruitmentService:
             emit(session, tenant_id, "review.recorded", app.id)
             if decision == "shortlist":
                 emit(session, tenant_id, "shortlist.ready", app.id)
-                start_screening(session, self.settings, app, principal.user_id)
             remember_request(session, tenant_id, "decision", key, payload, record.id)
             return {
                 "id": record.id,

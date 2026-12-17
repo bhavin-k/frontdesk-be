@@ -16,9 +16,10 @@ class PipelineQuery(PageQuery):
     candidate: UUID | None = None
     step: PipelineStep | None = None
     q: str = Field(default="", max_length=150)
+    interview_ready: bool = False
 
 
 class ApplicationAction(Contract):
     request_id: UUID
-    action: Literal["interview", "reject", "log_call"]
+    action: Literal["interview", "reject", "log_call", "pause", "resume", "reschedule"]
     note: str = Field(min_length=1, max_length=1000, pattern=r"\S")

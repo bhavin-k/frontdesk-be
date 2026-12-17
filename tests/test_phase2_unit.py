@@ -1,6 +1,9 @@
+import base64
+import hmac
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from time import time
 from uuid import uuid4
 
 import pymupdf
@@ -35,8 +38,49 @@ from recruitment.modules.document_processing.services.render_process import (
     render_preview,
 )
 from recruitment.modules.document_processing.services.visibility import visible_pages
+from recruitment.modules.email.services.composio_events import authenticated
 from recruitment.modules.hr_review.services.evidence_review import evidence_review
+from recruitment.modules.screening.schemas.information import InformationAnswer, InformationAnswers
 from recruitment.modules.screening.schemas.question_sets import ImportedQuestions
+from recruitment.modules.screening.services import booking
+from recruitment.modules.screening.services.information import authored_reply, verified_answers
+
+
+def test_temporary_screening_slot_is_available_only_for_the_configured_application():
+    application = uuid4()
+    now = datetime(2026, 12, 17, 12, 3, tzinfo=UTC)
+    start = now + timedelta(minutes=2)
+    settings = Settings.model_construct(
+        local_docker=True,
+        ats_dial_enabled=True,
+        screening_test_application_id=str(application),
+        screening_test_slot=start,
+        screening_test_numbers="+919876543210",
+    )
+    row = {"application_id": application, "booking_token_expires_at": now + timedelta(days=1)}
+
+    assert booking.test_slot(settings, row, now) == start
+    assert booking.test_slot(settings, {**row, "application_id": uuid4()}, now) is None
+    assert booking.test_slot(settings, row, start) is None
+    production = settings.model_copy(update={"environment": "production"})
+    assert booking.test_slot(production, row, now) is None
+
+
+def test_composio_signature_uses_the_literal_subscription_secret():
+    secret = "fictional-composio-signing-secret"
+    message_id = "msg_fixture"
+    payload = b'{"type":"composio.trigger.message"}'
+    now = int(time())
+
+    def signature(stamp: int) -> str:
+        message = f"{message_id}.{stamp}.".encode() + payload
+        digest = hmac.digest(secret.encode(), message, "sha256")
+        return "v1," + base64.b64encode(digest).decode("ascii")
+
+    assert authenticated(payload, message_id, str(now), signature(now), secret)
+    assert not authenticated(payload + b" ", message_id, str(now), signature(now), secret)
+    expired = now - 301
+    assert not authenticated(payload, message_id, str(expired), signature(expired), secret)
 
 
 def test_question_import_schema_omits_patterns_and_still_rejects_blank_text():
@@ -59,6 +103,24 @@ def test_question_import_schema_omits_patterns_and_still_rejects_blank_text():
         ImportedQuestions.model_validate(
             {"name": draft.name, "questions": [{**question, "prompt_text": " \t "}]}
         )
+
+
+def test_information_collection_keeps_grounded_negative_answers_and_ignores_quoted_history():
+    message = "I can't relocate for this role.\n> My notice period is 30 days."
+    extracted = InformationAnswers(
+        answers=[
+            InformationAnswer(
+                field="relocation", value="No", quote="I can't relocate for this role."
+            ),
+            InformationAnswer(
+                field="notice_period", value="30 days", quote="My notice period is 30 days."
+            ),
+        ]
+    )
+
+    answers = verified_answers(extracted, ["relocation", "notice_period"], authored_reply(message))
+
+    assert answers == {"relocation": "I can't relocate for this role."}
 
 
 def test_sarvam_gateway_reuses_the_provider_key_only_for_sarvam():
@@ -292,6 +354,7 @@ def test_grade_keeps_grounded_quotes_and_requires_source_evidence():
     grade = MatchGrade.model_validate(
         {
             "score": "78.25",
+            "depth_points": "24.50",
             "reason": "Documented API work.",
             "evidence": [
                 {"page": 1, "quote": "Designed an async backend"},
