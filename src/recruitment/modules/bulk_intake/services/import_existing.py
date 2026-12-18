@@ -3,7 +3,6 @@
 import argparse
 import json
 import sys
-from decimal import ROUND_CEILING, Decimal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid5
 
@@ -28,13 +27,7 @@ from recruitment.modules.bulk_intake.services.identity import (
 from recruitment.modules.company.services.tenancy import TenancyService
 from recruitment.modules.document_processing.schemas.documents import DocumentFacts
 from recruitment.modules.jd_indexing.services.publication import data_payload
-from recruitment.modules.openings.services.openings import job_description
-
-
-def months(years: float | None) -> int | None:
-    if years is None:
-        return None
-    return int((Decimal(str(years)) * 12).to_integral_value(rounding=ROUND_CEILING))
+from recruitment.modules.openings.services.frontdesk import facts_for
 
 
 def snapshot(
@@ -55,6 +48,9 @@ def snapshot(
                 "title": item.title,
                 "description": item.job_description,
                 "details": item.details,
+                "questions": item.questions,
+                "revision": item.revision,
+                "created_at": item.created_at,
                 "status": item.status,
             }
             for item in session.scalars(select(Opening).where(Opening.tenant_id == tenant))
@@ -63,27 +59,7 @@ def snapshot(
 
 
 def imported_jd(row: Row) -> DocumentFacts:
-    original = job_description(row["title"], row["description"], row["details"])
-    return DocumentFacts(
-        title=original.title,
-        summary=original.description[:8000],
-        name=None,
-        email=None,
-        phone=None,
-        roles=[original.title],
-        responsibilities=[original.description[:1200]],
-        skills=[],
-        certifications=[],
-        education=[],
-        achievements=[],
-        required=[original.requirements] if original.requirements else [],
-        preferred=[],
-        minimum_months=months(original.min_experience_years),
-        relevant_months=months(original.relevant_experience_years),
-        employment=[],
-        projects=[],
-        missing=[],
-    )
+    return facts_for(row["title"], row["description"], row["details"])
 
 
 def reconcile_candidates(
@@ -144,11 +120,23 @@ def reconcile_openings(
             continue
         facts = imported_jd(row)
         revision = uuid5(opening, "phase2-import-revision")
-        status = "draft" if row["status"] == "active" else "closed"
+        status = {"active": "draft", "paused": "paused"}.get(row["status"], "closed")
         connection.execute(
-            """INSERT INTO frontdesk.job_openings (tenant_id,id,owner_member_id,title,status)
-               VALUES (%s,%s,%s,%s,%s)""",
-            (tenant, opening, member, facts.title, status),
+            """INSERT INTO frontdesk.job_openings
+               (tenant_id,id,owner_member_id,title,status,details,questions,edit_version,
+                created_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (
+                tenant,
+                opening,
+                member,
+                facts.title,
+                status,
+                Jsonb(row["details"]),
+                Jsonb(row["questions"]),
+                row["revision"],
+                row["created_at"],
+            ),
         )
         connection.execute(
             """INSERT INTO frontdesk.job_revisions

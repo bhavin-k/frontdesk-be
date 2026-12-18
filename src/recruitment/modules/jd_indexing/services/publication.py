@@ -353,7 +353,8 @@ def finish_publication(
         (search, vector, EMBEDDING_VERSION, tenant, revision),
     )
     connection.execute(
-        """UPDATE frontdesk.job_openings SET title=%s,status='open',
+        """UPDATE frontdesk.job_openings SET title=%s,
+           status=CASE WHEN status IN ('paused','closed') THEN status ELSE 'open' END,
            opened_at=coalesce(opened_at,now()),updated_at=now()
            WHERE tenant_id=%s AND id=%s""",
         (facts.title, tenant, opening),

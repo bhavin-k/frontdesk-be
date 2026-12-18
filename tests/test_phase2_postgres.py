@@ -1,9 +1,11 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import psycopg
@@ -25,6 +27,7 @@ from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.ats.schemas.pipeline import PipelineQuery
 from recruitment.modules.ats.services.pipeline import application_details, pipeline
+from recruitment.modules.auth.services.auth import Principal
 from recruitment.modules.bulk_intake.models.archive import document, impact
 from recruitment.modules.bulk_intake.models.catalog import cv_revision, list_cvs
 from recruitment.modules.bulk_intake.schemas.archive import DeleteConfirmation
@@ -77,7 +80,18 @@ from recruitment.modules.hr_review.schemas.decision import DecideMatch
 from recruitment.modules.hr_review.services.review import HRReview
 from recruitment.modules.jd_indexing.models.catalog import list_jobs
 from recruitment.modules.jd_indexing.schemas.catalog import JobCatalogQuery
-from recruitment.modules.jd_indexing.services.publication import JobIndex, data_payload
+from recruitment.modules.jd_indexing.services.publication import (
+    JobIndex,
+    data_payload,
+    finish_publication,
+)
+from recruitment.modules.openings.models.openings_rules import (
+    JobDetails,
+    OpeningAction,
+    OpeningCreate,
+    OpeningUpdate,
+)
+from recruitment.modules.openings.services.frontdesk import FrontdeskOpenings
 from recruitment.modules.screening.schemas.information import (
     InformationAnswers,
     InformationSettings,
@@ -213,6 +227,7 @@ def database():
         connection.execute(
             (ROOT / "database/frontdesk/008_ats_interview_readiness.sql").read_text()
         )
+        connection.execute((ROOT / "database/frontdesk/009_opening_details.sql").read_text())
         connection.execute("CREATE SCHEMA IF NOT EXISTS ats_checkpoints")
         connection.execute("GRANT USAGE ON SCHEMA ats_checkpoints TO frontdesk_recruitment")
         with psycopg.connect(
@@ -1370,3 +1385,206 @@ def test_catalogue_retrieval_and_grading_limits(database, tmp_path):
         assert target in {jd for _, jd, _ in finalists}
         finalist_count += len(finalists)
     assert finalist_count == 500
+
+
+def test_openings_live_in_frontdesk_and_keep_their_state_through_publication(database):
+    actor = tenant()
+    openings = FrontdeskOpenings(database)
+    details = JobDetails(
+        department="Engineering",
+        location="Ahmedabad, India",
+        total_experience_years=3,
+        candidate_requirements="Python and PostgreSQL",
+    )
+    payload = OpeningCreate(
+        title="Backend Engineer",
+        job_description="Build and run the hiring APIs for the recruitment team.",
+        details=details,
+        questions=["Why do you want this role?"],
+    )
+    created, is_new = openings.create(actor, payload, "request-key-0001")
+    opening = created["id"]
+    assert is_new
+    assert (created["status"], created["revision"], created["source_revision"]) == ("active", 1, 1)
+    assert created["details"]["department"] == "Engineering"
+    assert created["questions"] == ["Why do you want this role?"]
+    assert created["documents"] == []
+
+    again, is_new = openings.create(actor, payload, "request-key-0001")
+    assert not is_new and again["id"] == opening
+    with pytest.raises(AppError) as conflict:
+        openings.create(actor, payload.model_copy(update={"title": "Other"}), "request-key-0001")
+    assert conflict.value.code == "IDEMPOTENCY_CONFLICT"
+
+    listing = openings.list_openings(actor.tenant_id, 20, 0, None)
+    assert [item["id"] for item in listing["items"]] == [opening]
+    assert openings.list_openings(actor.tenant_id, 20, 0, "paused")["items"] == []
+    assert openings.read(actor.tenant_id, opening)["title"] == "Backend Engineer"
+    with database.transaction() as connection:
+        queued = connection.execute(
+            """SELECT count(*) AS total FROM frontdesk.workflow_jobs
+               WHERE tenant_id=%s AND payload->>'action'='publish'""",
+            (actor.tenant_id,),
+        ).fetchone()
+        assert queued["total"] == 1
+
+    changed = OpeningUpdate(
+        expected_revision=1,
+        title="Senior Backend Engineer",
+        job_description="Build and run the hiring APIs and lead the platform work.",
+        details=details,
+        questions=[],
+    )
+    edited = openings.update(actor, opening, changed)
+    assert (edited["revision"], edited["source_revision"]) == (2, 2)
+    with pytest.raises(AppError) as stale:
+        openings.update(actor, opening, changed)
+    assert stale.value.code == "OPENING_REVISION_CONFLICT"
+    display_only = changed.model_copy(
+        update={
+            "expected_revision": 2,
+            "details": details.model_copy(update={"location": "Remote"}),
+        }
+    )
+    shown = openings.update(actor, opening, display_only)
+    assert (shown["revision"], shown["source_revision"]) == (3, 2)
+    assert shown["details"]["location"] == "Remote"
+
+    paused = openings.action(actor, opening, OpeningAction(action="pause", expected_revision=3))
+    assert (paused["status"], paused["revision"]) == ("paused", 4)
+    with database.transaction() as connection:
+        latest = connection.execute(
+            """SELECT * FROM frontdesk.job_revisions WHERE tenant_id=%s AND opening_id=%s
+               ORDER BY revision DESC LIMIT 1""",
+            (actor.tenant_id, opening),
+        ).fetchone()
+        finish_publication(
+            connection,
+            actor.tenant_id,
+            latest["id"],
+            latest,
+            "senior backend engineer",
+            "[" + ",".join(["0.1"] * 1536) + "]",
+        )
+    assert openings.read(actor.tenant_id, opening)["status"] == "paused"
+    with pytest.raises(AppError) as twice:
+        openings.action(actor, opening, OpeningAction(action="pause", expected_revision=4))
+    assert twice.value.code == "INVALID_OPENING_TRANSITION"
+    resumed = openings.action(actor, opening, OpeningAction(action="continue", expected_revision=4))
+    assert (resumed["status"], resumed["revision"]) == ("active", 5)
+    with database.transaction() as connection:
+        stored = connection.execute(
+            "SELECT status FROM frontdesk.job_openings WHERE tenant_id=%s AND id=%s",
+            (actor.tenant_id, opening),
+        ).fetchone()
+    assert stored["status"] == "open"
+    closed = openings.action(actor, opening, OpeningAction(action="close", expected_revision=5))
+    assert closed["status"] == "closed"
+    with pytest.raises(AppError) as locked:
+        openings.update(actor, opening, changed.model_copy(update={"expected_revision": 6}))
+    assert locked.value.code == "OPENING_CLOSED"
+
+
+def test_uploaded_jd_drafts_stay_out_of_the_openings_list(database):
+    actor = tenant()
+    opening, revision = uuid4(), uuid4()
+    with database.transaction() as connection:
+        member = ensure_member(connection, actor)
+        connection.execute(
+            """INSERT INTO frontdesk.job_openings (tenant_id,id,owner_member_id,title)
+               VALUES (%s,%s,%s,'Uploaded role')""",
+            (actor.tenant_id, opening, member),
+        )
+        connection.execute(
+            """INSERT INTO frontdesk.job_revisions
+               (tenant_id,id,opening_id,authored_by_member_id,revision,description_text,
+                extracted_data,extractor_version,shortlist_threshold)
+               VALUES (%s,%s,%s,%s,1,'Uploaded text','{}','document-facts-v1',75)""",
+            (actor.tenant_id, revision, opening, member),
+        )
+    openings = FrontdeskOpenings(database)
+    assert openings.list_openings(actor.tenant_id, 20, 0, None)["items"] == []
+    with pytest.raises(AppError) as hidden:
+        openings.read(actor.tenant_id, opening)
+    assert hidden.value.status == 404
+
+
+def test_opening_routes_validate_responses_and_enforce_the_edit_counter(database):
+    import warnings
+
+    # fastapi 0.162 emits an OpenTelemetry DeprecationWarning on import; the repo turns warnings
+    # into errors, so import it here instead of failing collection of the whole module.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        from fastapi import FastAPI
+        from fastapi.responses import JSONResponse
+        from fastapi.testclient import TestClient
+
+        from recruitment.common.api.dependencies import hr_identity
+        from recruitment.modules.auth.routes.dependencies import principal
+        from recruitment.modules.openings.routes import opening_routes
+
+    actor = tenant()
+
+    class Tenants:
+        @contextmanager
+        def scope(self, *_):
+            yield None
+
+    app = FastAPI()
+    app.state.container = SimpleNamespace(tenants=Tenants())
+    app.state.phase2 = SimpleNamespace(database=database)
+    app.dependency_overrides[principal] = lambda: Principal(actor.user_id, UUID(int=0))
+    app.dependency_overrides[hr_identity] = lambda: actor
+
+    @app.exception_handler(AppError)
+    async def application_error(request, exc):
+        return JSONResponse({"code": exc.code}, status_code=exc.status)
+
+    app.include_router(opening_routes.router)
+    client = TestClient(app)
+    root = f"/api/v1/tenants/{actor.tenant_id}/openings"
+    body = {
+        "title": "Platform Engineer",
+        "job_description": "Own the platform that runs the recruitment product.",
+        "details": {"department": "Engineering", "headcount": 2},
+        "questions": ["Tell us about a system you ran."],
+    }
+    created = client.post(root, json=body, headers={"Idempotency-Key": "route-key-0001"})
+    assert created.status_code == 201
+    opening = created.json()
+    assert (opening["status"], opening["revision"], opening["details"]["headcount"]) == (
+        "active",
+        1,
+        2,
+    )
+    replay = client.post(root, json=body, headers={"Idempotency-Key": "route-key-0001"})
+    assert replay.status_code == 200 and replay.json()["id"] == opening["id"]
+    assert client.post(root, files={"files": ("jd.pdf", b"x", "application/pdf")}).status_code in {
+        409,
+        422,
+    }
+
+    listing = client.get(root, params={"status": "active"}).json()
+    assert [item["id"] for item in listing["items"]] == [opening["id"]]
+    assert client.get(f"{root}/{opening['id']}").json()["title"] == "Platform Engineer"
+    assert client.get(f"{root}/{uuid4()}").status_code == 404
+    assert client.get(f"{root}/{opening['id']}/documents").json() == {"items": []}
+
+    edit = {**body, "expected_revision": 1, "title": "Staff Platform Engineer"}
+    assert client.patch(f"{root}/{opening['id']}", json=edit).json()["revision"] == 2
+    stale = client.patch(f"{root}/{opening['id']}", json=edit)
+    assert (stale.status_code, stale.json()["code"]) == (409, "OPENING_REVISION_CONFLICT")
+    paused = client.post(
+        f"{root}/{opening['id']}/actions", json={"action": "pause", "expected_revision": 2}
+    )
+    assert (paused.status_code, paused.json()["status"]) == (200, "paused")
+    documents = client.post(
+        f"{root}/{opening['id']}/documents",
+        files={"files": ("jd.pdf", b"x", "application/pdf")},
+        data={"expected_revision": "3"},
+    )
+    assert (documents.status_code, documents.json()["code"]) == (
+        409,
+        "OPENING_DOCUMENTS_UNAVAILABLE",
+    )

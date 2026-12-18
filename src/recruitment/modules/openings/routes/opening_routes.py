@@ -1,6 +1,5 @@
 import json
 from typing import Annotated, Any
-from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Form, Header, Query, Request, Response, UploadFile
@@ -9,6 +8,7 @@ from pydantic import Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from recruitment.common.api.dependencies import HR, Feature
 from recruitment.common.api.schemas import OpeningList, OpeningRead, Schema
 from recruitment.common.api.services import Services
 from recruitment.core.errors import AppError
@@ -20,9 +20,12 @@ from recruitment.modules.openings.models.openings_rules import (
     OpeningStatus,
     OpeningUpdate,
 )
+from recruitment.modules.openings.services.frontdesk import FrontdeskOpenings
 from recruitment.modules.openings.services.openings import JobFile
 
 router = APIRouter(prefix="/api/v1/tenants/{tenant_id}", tags=["Openings"])
+DOCUMENTS_MOVED = "OPENING_DOCUMENTS_UNAVAILABLE"
+DOCUMENTS_MESSAGE = "Attach job documents by uploading the JD in Bulk Match."
 OptionalKey = Annotated[str | None, Header(alias="Idempotency-Key", min_length=8, max_length=128)]
 
 
@@ -35,11 +38,14 @@ def list_openings(
     tenant_id: UUID,
     actor: Actor,
     services: Services,
+    feature: Feature,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0, le=10000)] = 0,
     status: OpeningStatus | None = None,
 ) -> dict[str, Any]:
-    return services.openings.list_openings(actor, tenant_id, limit, offset, status)
+    with services.tenants.scope(actor, tenant_id):
+        pass
+    return FrontdeskOpenings(feature.database).list_openings(tenant_id, limit, offset, status)
 
 
 @router.post(
@@ -79,8 +85,8 @@ def list_openings(
 async def create_opening(
     tenant_id: UUID,
     request: Request,
-    actor: Actor,
-    services: Services,
+    hr: HR,
+    feature: Feature,
     response: Response,
     key: OptionalKey = None,
 ) -> dict[str, Any]:
@@ -116,8 +122,10 @@ async def create_opening(
         raise RequestValidationError(exc.errors()) from None
     except json.JSONDecodeError:
         raise AppError("INVALID_OPENING", "Enter valid job details.") from None
+    if files:
+        raise AppError(DOCUMENTS_MOVED, DOCUMENTS_MESSAGE, 409)
     result, created = await run_in_threadpool(
-        services.openings.create, actor, tenant_id, payload, files, key
+        FrontdeskOpenings(feature.database).create, hr, payload, key
     )
     if not created:
         response.status_code = 200
@@ -126,76 +134,56 @@ async def create_opening(
 
 @router.get("/openings/{opening_id}", response_model=OpeningRead)
 def read_opening(
-    tenant_id: UUID, opening_id: UUID, actor: Actor, services: Services
+    tenant_id: UUID, opening_id: UUID, actor: Actor, services: Services, feature: Feature
 ) -> dict[str, Any]:
-    return services.openings.read(actor, tenant_id, opening_id)
+    with services.tenants.scope(actor, tenant_id):
+        pass
+    return FrontdeskOpenings(feature.database).read(tenant_id, opening_id)
 
 
 @router.patch("/openings/{opening_id}", response_model=OpeningRead)
 def update_opening(
-    tenant_id: UUID, opening_id: UUID, payload: OpeningUpdate, actor: Actor, services: Services
+    opening_id: UUID, payload: OpeningUpdate, hr: HR, feature: Feature
 ) -> dict[str, Any]:
-    return services.openings.update(actor, tenant_id, opening_id, payload)
+    return FrontdeskOpenings(feature.database).update(hr, opening_id, payload)
 
 
 @router.post("/openings/{opening_id}/actions", response_model=OpeningRead)
 def opening_action(
-    tenant_id: UUID, opening_id: UUID, payload: OpeningAction, actor: Actor, services: Services
+    opening_id: UUID, payload: OpeningAction, hr: HR, feature: Feature
 ) -> dict[str, Any]:
-    return services.openings.action(actor, tenant_id, opening_id, payload)
+    return FrontdeskOpenings(feature.database).action(hr, opening_id, payload)
 
 
 @router.get("/openings/{opening_id}/documents")
 def list_documents(
-    tenant_id: UUID, opening_id: UUID, actor: Actor, services: Services
+    tenant_id: UUID, opening_id: UUID, actor: Actor, services: Services, feature: Feature
 ) -> dict[str, Any]:
-    return {"items": services.openings.read(actor, tenant_id, opening_id)["documents"]}
+    with services.tenants.scope(actor, tenant_id):
+        pass
+    return {"items": FrontdeskOpenings(feature.database).read(tenant_id, opening_id)["documents"]}
 
 
 @router.post("/openings/{opening_id}/documents", response_model=OpeningRead, status_code=201)
 def add_documents(
-    tenant_id: UUID,
     opening_id: UUID,
     files: list[UploadFile],
     expected_revision: Annotated[int, Form(ge=1)],
-    actor: Actor,
-    services: Services,
 ) -> dict[str, Any]:
-    try:
-        values = [
-            JobFile(f.filename or "document", f.content_type or "", f.file.read(MAX_BYTES + 1))
-            for f in files
-        ]
-        return services.openings.documents(actor, tenant_id, opening_id, values, expected_revision)
-    finally:
-        for file in files:
-            file.file.close()
+    for file in files:
+        file.file.close()
+    raise AppError(DOCUMENTS_MOVED, DOCUMENTS_MESSAGE, 409)
 
 
 @router.get("/openings/{opening_id}/documents/{document_id}/file")
-def document_file(
-    tenant_id: UUID, opening_id: UUID, document_id: UUID, actor: Actor, services: Services
-) -> Response:
-    item = services.openings.file(actor, tenant_id, opening_id, document_id)
-    return Response(
-        item.content,
-        media_type=item.mime_type,
-        headers={
-            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(item.file_name)}",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+def document_file(opening_id: UUID, document_id: UUID) -> Response:
+    raise AppError(DOCUMENTS_MOVED, DOCUMENTS_MESSAGE, 409)
 
 
 @router.delete("/openings/{opening_id}/documents/{document_id}", response_model=OpeningRead)
 def remove_document(
-    tenant_id: UUID,
     opening_id: UUID,
     document_id: UUID,
     expected_revision: Annotated[int, Query(ge=1)],
-    actor: Actor,
-    services: Services,
 ) -> dict[str, Any]:
-    return services.openings.remove_document(
-        actor, tenant_id, opening_id, document_id, expected_revision
-    )
+    raise AppError(DOCUMENTS_MOVED, DOCUMENTS_MESSAGE, 409)

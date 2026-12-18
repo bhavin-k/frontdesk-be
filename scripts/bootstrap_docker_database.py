@@ -58,6 +58,7 @@ def main() -> None:
             "006_voice_access.sql",
             "007_screening_information.sql",
             "008_ats_interview_readiness.sql",
+            "009_opening_details.sql",
         ):
             connection.execute(
                 (SCHEMA_DIRECTORY / filename).read_text(encoding="utf-8-sig"), prepare=False

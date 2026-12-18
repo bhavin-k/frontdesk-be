@@ -10,7 +10,6 @@ from sqlalchemy import Date, cast, func, select
 
 from recruitment.common.models.application import Application
 from recruitment.common.models.opening import Opening
-from recruitment.common.services.persistence import missing
 from recruitment.core.time import utcnow
 from recruitment.modules.auth.services.auth import Principal
 from recruitment.modules.company.services.tenancy import TenancyService
@@ -66,8 +65,7 @@ class OverviewService:
                 )
             )
             openings = [row[0] for row in rows]
-            if opening_id and not any(row.id == opening_id for row in openings):
-                raise missing()
+            # Openings created in frontdesk have no legacy CV counts yet: report zeros.
             counts = {
                 opening.id: Counter(
                     {
