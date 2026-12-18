@@ -134,6 +134,7 @@ class SarvamWordTiming:
                 host.endswith(".blob.core.windows.net")
                 or host == "storage.googleapis.com"
                 or host.endswith(".storage.googleapis.com")
+                or re.fullmatch(r"(?:[a-z0-9.-]+\.)?s3(?:\.[a-z0-9-]+)?\.amazonaws\.com", host)
             )
         ):
             raise ProviderError("WORD_TIMING_STORAGE")

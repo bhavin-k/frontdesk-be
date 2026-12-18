@@ -16,3 +16,5 @@ project_index and an independent role_percent. Use 50–69 for a concrete approa
 the JD's work and 70 or above for substantial direct overlap. If the CV shows keywords alone, or the
 project solves a different problem with no meaningful transfer, leave both fields null. Return
 exactly one result per compared revision ID.
+Recruiter-confirmed details may clarify the candidate's contribution. A project_index must still
+refer to an existing CV project; never invent one.

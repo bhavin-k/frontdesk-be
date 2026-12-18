@@ -241,6 +241,7 @@ class JobIndex:
         revision: UUID,
         actor: UUID,
         facts: DocumentFacts,
+        additional_details: str | None = None,
     ) -> UUID:
         with self.database.transaction() as connection:
             lock(connection, f"phase2-tenant:{tenant}")
@@ -251,6 +252,9 @@ class JobIndex:
             if row["id"] != revision:
                 raise AppError("STALE_JD", "Reload the latest JD revision.", 409)
             next_revision = uuid4()
+            extracted = {**row["extracted_data"], "facts": facts.model_dump(mode="json")}
+            if additional_details is not None:
+                extracted["additional_details"] = additional_details.strip()
             connection.execute(
                 """INSERT INTO frontdesk.job_revisions
                    (tenant_id,id,opening_id,source_asset_id,authored_by_member_id,revision,
@@ -264,7 +268,7 @@ class JobIndex:
                     actor,
                     row["revision"] + 1,
                     row["description_text"],
-                    Jsonb({**row["extracted_data"], "facts": facts.model_dump(mode="json")}),
+                    Jsonb(extracted),
                 ),
             )
             if row["source_asset_id"]:

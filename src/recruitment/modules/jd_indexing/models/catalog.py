@@ -4,6 +4,8 @@ from psycopg import sql
 
 from recruitment.common.models.database import Connection, Row
 from recruitment.common.models.pagination import page_order, page_result
+from recruitment.modules.ats.models.pipeline import PIPELINE
+from recruitment.modules.cv_matching.schemas.assessment import REVIEW_THRESHOLD
 from recruitment.modules.jd_indexing.schemas.catalog import JobCatalogQuery
 
 FAMILY_RULES = (
@@ -106,4 +108,17 @@ def list_jobs(connection: Connection, tenant: UUID, filters: JobCatalogQuery) ->
         ).format(catalog=CATALOG),
         parameters,
     ).fetchall()
+    openings = [item["id"] for item in page["items"] if item["revision_id"]]
+    if openings and filters.status != "archived":
+        counts = connection.execute(
+            sql.SQL("""SELECT opening_id,step,count(*) AS total
+                       FROM ({}) AS applicants WHERE opening_id=ANY(%s)
+                       GROUP BY opening_id,step""").format(sql.SQL(PIPELINE)),
+            (tenant, tenant, REVIEW_THRESHOLD, tenant, openings),
+        ).fetchall()
+        by_opening: dict[UUID, dict[str, int]] = {opening: {} for opening in openings}
+        for row in counts:
+            by_opening[row["opening_id"]][row["step"]] = row["total"]
+        for item in page["items"]:
+            item["pipeline_counts"] = by_opening.get(item["id"], {})
     return page

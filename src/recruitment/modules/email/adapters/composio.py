@@ -1,4 +1,4 @@
-"""Composio access limited to the connected recruiting Gmail account."""
+"""Composio access to connected recruiting mailboxes."""
 
 from base64 import urlsafe_b64encode
 from email.message import EmailMessage
@@ -13,6 +13,8 @@ from recruitment.core.errors import AppError, ProviderError
 
 COMPOSIO_API = "https://backend.composio.dev/api/v3.1"
 GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
+OUTLOOK = "https://graph.microsoft.com/v1.0"
+INBOX_TRIGGERS = {"gmail": "GMAIL_NEW_GMAIL_MESSAGE", "outlook": "OUTLOOK_MESSAGE_TRIGGER"}
 TEST_MAILBOX_ADDRESS = "screening-test@frontdesk.invalid"
 
 
@@ -40,6 +42,8 @@ class ComposioMailbox:
                     headers={"x-api-key": self.key},
                     json=body,
                 )
+                if method == "DELETE" and response.status_code in {204, 404}:
+                    return {}
                 if response.status_code == 403 and path.startswith("/tool_router/session"):
                     raise AppError(
                         "COMPOSIO_SESSION_PERMISSION",
@@ -49,7 +53,7 @@ class ComposioMailbox:
                 if response.status_code == 403 and path.startswith("/trigger_instances/"):
                     raise AppError(
                         "COMPOSIO_TRIGGER_PERMISSION",
-                        "The Composio project key needs write access to Gmail triggers.",
+                        "The Composio project key needs write access to email triggers.",
                         409,
                     )
                 if response.status_code in {401, 403}:
@@ -63,21 +67,41 @@ class ComposioMailbox:
         return result
 
     def gmail(self, mailbox: Row, method: str, path: str, *, body: Row | None = None) -> Row:
+        return self.proxy(mailbox, method, GMAIL + path, body=body)
+
+    def outlook(self, mailbox: Row, method: str, path: str, *, body: Row | None = None) -> Row:
+        return self.proxy(mailbox, method, OUTLOOK + path, body=body)
+
+    def proxy(self, mailbox: Row, method: str, endpoint: str, *, body: Row | None) -> Row:
+        parameters = []
+        if endpoint.startswith(OUTLOOK):
+            parameters = [
+                {
+                    "name": "Prefer",
+                    "value": 'IdType="ImmutableId", outlook.body-content-type="text"',
+                    "type": "header",
+                }
+            ]
         envelope = self.request(
             "POST",
             "/tools/execute/proxy",
             {
                 "connected_account_id": mailbox["composio_connected_account_id"],
                 "user_id": mailbox["composio_user_id"],
-                "endpoint": GMAIL + path,
+                "endpoint": endpoint,
                 "method": method,
                 "body": body,
+                "parameters": parameters,
             },
         )
         status = envelope.get("status")
         data = envelope.get("data")
         if status in {401, 403}:
             raise AppError("MAILBOX_RECONNECT", "Reconnect the recruiting inbox.", 409)
+        if status == 410 and endpoint.startswith(OUTLOOK) and "/messages/delta" in endpoint:
+            raise AppError("OUTLOOK_SYNC_EXPIRED", "The Outlook sync cursor expired.", 409)
+        if status in {202, 204} and not isinstance(data, dict):
+            return {}
         if not isinstance(status, int) or not isinstance(data, dict) or status >= 400:
             raise ProviderError(
                 "COMPOSIO_UPSTREAM",
@@ -85,18 +109,23 @@ class ComposioMailbox:
             )
         return data
 
-    def connect_link(self, user_id: str, callback: str) -> tuple[str, str]:
+    def connect_link(
+        self, user_id: str, callback: str, provider: str = "gmail", auth_config: str = ""
+    ) -> tuple[str, str]:
+        config: Row = {"user_id": user_id, "toolkits": {"enable": [provider]}}
+        if auth_config:
+            config["auth_configs"] = {provider: auth_config}
         session = self.request(
             "POST",
             "/tool_router/session",
-            {"user_id": user_id, "toolkits": {"enable": ["gmail"]}},
+            config,
         ).get("session_id")
         if not isinstance(session, str) or not fullmatch(r"trs_[A-Za-z0-9_-]{1,120}", session):
             raise ProviderError("COMPOSIO_SESSION_RESPONSE")
         link = self.request(
             "POST",
             f"/tool_router/session/{session}/link",
-            {"toolkit": "gmail", "callback_url": callback},
+            {"toolkit": provider, "callback_url": callback},
         )
         account_id, url = link.get("connected_account_id"), link.get("redirect_url")
         if not isinstance(account_id, str) or not fullmatch(r"ca_[A-Za-z0-9_-]{1,120}", account_id):
@@ -105,49 +134,59 @@ class ComposioMailbox:
             raise ProviderError("COMPOSIO_LINK_RESPONSE")
         return account_id, url
 
-    def verified_address(self, account_id: str, user_id: str) -> str:
+    def verified_address(self, account_id: str, user_id: str, provider: str = "gmail") -> str:
         account = self.request("GET", "/connected_accounts/" + quote(account_id, safe=""))
         toolkit = account.get("toolkit")
         if (
             account.get("id") != account_id
             or account.get("user_id") != user_id
             or not isinstance(toolkit, dict)
-            or toolkit.get("slug") != "gmail"
+            or toolkit.get("slug") != provider
             or account.get("status") != "ACTIVE"
             or account.get("is_disabled")
         ):
             raise AppError(
-                "MAILBOX_UNVERIFIED", "Gmail authorization could not be verified. Try again.", 409
+                "MAILBOX_UNVERIFIED", "Email authorization could not be verified. Try again.", 409
             )
-        profile = self.gmail(
-            {"composio_connected_account_id": account_id, "composio_user_id": user_id},
-            "GET",
-            "/profile",
-        )
-        address = profile.get("emailAddress")
+        mailbox = {"composio_connected_account_id": account_id, "composio_user_id": user_id}
+        if provider == "outlook":
+            profile = self.outlook(mailbox, "GET", "/me?$select=mail,userPrincipalName")
+            address = profile.get("mail") or profile.get("userPrincipalName")
+        else:
+            profile = self.gmail(mailbox, "GET", "/profile")
+            address = profile.get("emailAddress")
         if (
             not isinstance(address, str)
             or len(address) > 320
             or not fullmatch(r"[^\s@]+@[^\s@]+", address)
         ):
-            raise ProviderError("GMAIL_PROFILE_RESPONSE")
+            raise ProviderError("MAILBOX_PROFILE_RESPONSE")
         return address.casefold()
 
-    def subscribe_to_inbox(self, account_id: str) -> None:
+    def subscribe_to_inbox(self, account_id: str, provider: str = "gmail") -> str | None:
         if self.fake:
-            return
+            return None
         trigger = self.request(
             "POST",
-            "/trigger_instances/GMAIL_NEW_GMAIL_MESSAGE/upsert",
+            f"/trigger_instances/{INBOX_TRIGGERS[provider]}/upsert",
             {"connected_account_id": account_id, "trigger_config": {}},
         )
-        if not isinstance(trigger.get("trigger_id"), str):
+        trigger_id = trigger.get("trigger_id")
+        if not isinstance(trigger_id, str):
             raise ProviderError("COMPOSIO_TRIGGER_RESPONSE")
+        return trigger_id
+
+    def disconnect(self, account_id: str) -> None:
+        self.request("DELETE", "/connected_accounts/" + quote(account_id, safe=""))
 
     def send(self, mailbox: Row, message: Row, body: str) -> Row:
         if self.fake:
             thread = message["provider_thread_id"].replace("pending:", "fake-thread:", 1)
             return {"id": f"fake:{message['id']}", "threadId": thread}
+        if mailbox.get("provider") == "outlook":
+            from recruitment.modules.email.adapters.outlook import send
+
+            return send(self, mailbox, message, body)
         mime = EmailMessage()
         mime["To"] = message["to_address"]
         mime["From"] = mailbox["mailbox_address"]
@@ -168,6 +207,10 @@ class ComposioMailbox:
     def reconcile(self, mailbox: Row, message: Row) -> Row | None:
         if self.fake:
             return None
+        if mailbox.get("provider") == "outlook":
+            from recruitment.modules.email.adapters.outlook import reconcile
+
+            return reconcile(self, mailbox, message)
         key = quote("in:sent rfc822msgid:" + message["internet_message_id"].strip("<>"), safe="")
         response = self.gmail(mailbox, "GET", f"/messages?q={key}&maxResults=2")
         matches = response.get("messages", [])

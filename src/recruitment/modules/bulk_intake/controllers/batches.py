@@ -9,8 +9,13 @@ from recruitment.common.models.pagination import PageQuery
 from recruitment.common.services.observability import annotate
 from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.models.catalog import cv_revision, list_cvs
-from recruitment.modules.bulk_intake.schemas.batch import ConfirmIdentity, CreateBatch
+from recruitment.modules.bulk_intake.schemas.batch import (
+    CandidateDetails,
+    ConfirmIdentity,
+    CreateBatch,
+)
 from recruitment.modules.bulk_intake.schemas.catalog import CVCatalogQuery
+from recruitment.modules.bulk_intake.services.details import save_details
 from recruitment.modules.bulk_intake.services.job_tracing import trace_recruiter_action
 from recruitment.modules.cv_matching.models.match_runs import match_runs
 from recruitment.modules.cv_matching.schemas.assessment import REVIEW_THRESHOLD
@@ -39,6 +44,10 @@ def cv_catalog(filters: Annotated[CVCatalogQuery, Query()], hr: HR, feature: Fea
 def cv_details(revision: UUID, hr: HR, feature: Feature) -> Row:
     with feature.database.transaction() as connection:
         return cv_revision(connection, hr.tenant_id, revision)
+
+
+def update_details(revision: UUID, payload: CandidateDetails, hr: HR, feature: Feature) -> Row:
+    return save_details(feature.database, hr, revision, payload)
 
 
 def rematch(revision: UUID, payload: RematchRequest, hr: HR, feature: Feature) -> Row:

@@ -15,6 +15,10 @@ def transcript(screening: UUID, attempt: UUID, hr: HR, feature: Feature) -> Row:
     return screening_result.transcript(feature.database, hr.tenant_id, screening, attempt)
 
 
+def retry_alignment(screening: UUID, attempt: UUID, hr: HR, feature: Feature) -> Row:
+    return screening_result.retry_alignment(feature.database, hr.tenant_id, screening, attempt)
+
+
 def audio(screening: UUID, attempt: UUID, hr: HR, feature: Feature) -> FileResponse:
     with feature.database.transaction() as connection:
         row = screening_result.attempt(connection, hr.tenant_id, screening, attempt)

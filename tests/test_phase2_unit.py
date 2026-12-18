@@ -38,6 +38,8 @@ from recruitment.modules.document_processing.services.render_process import (
     render_preview,
 )
 from recruitment.modules.document_processing.services.visibility import visible_pages
+from recruitment.modules.email.adapters.composio import ComposioMailbox
+from recruitment.modules.email.adapters.outlook import read_reply, send
 from recruitment.modules.email.services.composio_events import authenticated
 from recruitment.modules.hr_review.services.evidence_review import evidence_review
 from recruitment.modules.screening.schemas.information import InformationAnswer, InformationAnswers
@@ -254,6 +256,29 @@ def test_canonical_documented_experience_counts_overlaps_once_and_flags_unclear_
     assert documented_experience(facts().model_dump()) is None
 
 
+def test_recruiter_confirmed_experience_uses_the_same_six_month_tolerance():
+    cv, jd = facts(), facts(minimum_months=36, relevant_months=36)
+    role = RoleAssessment(
+        revision_id=uuid4(),
+        role="related",
+        percent=80,
+        rationale="Related technical work",
+        relevant_employment=[],
+    )
+    today = date(2026, 12, 1)
+    assert eligible_experience(cv, jd, role, today)[0] == "uncertain"
+    assert eligible_experience(cv, jd, role, today, confirmed_total=30)[0] == "uncertain"
+    assert (
+        eligible_experience(cv, jd, role, today, confirmed_total=30, confirmed_relevant=29)[0]
+        == "below"
+    )
+    status, record = eligible_experience(
+        cv, jd, role, today, confirmed_total=30, confirmed_relevant=30
+    )
+    assert status == "pass"
+    assert record["hr_confirmed_total_months"] == record["hr_confirmed_relevant_months"] == 30
+
+
 def test_existing_cv_uses_visible_dates_when_extraction_missed_them():
     engineer = employment(None, None).model_copy(update={"role": "Software Engineer"})
     intern = engineer.model_copy(update={"role": "Software Engineer Intern"})
@@ -443,3 +468,70 @@ def test_subprocess_renderer_preserves_native_text():
         content = document.tobytes()
     pages = render_pages(content, PDF, max_pages=1)
     assert [(page.number, page.text) for page in pages] == [(1, "Built REST APIs")]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_outlook_sends_in_original_thread_and_confirms_sent_copy(monkeypatch, shared):
+    adapter = ComposioMailbox("fictional", fake=False)
+    account = {"mailbox_address": "recruiting@example.com", "provider": "outlook"}
+    if shared:
+        account["provider_sync_cursor"] = "/users/recruiting@example.com/delta"
+    calls = []
+    responses = iter(
+        [
+            {"id": "draft"},
+            {},
+            {},
+            {
+                "value": [
+                    {
+                        "id": "sent",
+                        "conversationId": "conversation",
+                        "internetMessageId": "<real@outlook>",
+                    },
+                ]
+            },
+        ]
+    )
+
+    def proxy(mailbox, method, path, *, body=None):
+        calls.append((method, path, body))
+        return next(responses)
+
+    monkeypatch.setattr(adapter, "outlook", proxy)
+    message = {
+        "id": uuid4(),
+        "subject": "Screening",
+        "to_address": "candidate@example.com",
+        "provider_thread_id": "conversation",
+        "provider_parent_id": "parent/=",
+    }
+    assert send(adapter, account, message, "Please confirm your number") == {
+        "id": "sent",
+        "threadId": "conversation",
+        "internetMessageId": "<real@outlook>",
+    }
+    root = "/users/recruiting%40example.com" if shared else "/me"
+    assert calls[0][:2] == ("POST", root + "/messages/parent%2F%3D/createReply")
+    assert calls[1][2]["toRecipients"] == [{"emailAddress": {"address": "candidate@example.com"}}]
+    assert calls[1][2]["singleValueExtendedProperties"][0]["value"] == str(message["id"])
+    assert calls[2][:2] == ("POST", root + "/messages/draft/send")
+    assert calls[3][1].startswith(root + "/mailFolders/sentitems/messages?")
+
+
+def test_outlook_read_reply_checks_recipient_and_returns_graph_conversation(monkeypatch):
+    adapter = ComposioMailbox("fictional", fake=False)
+    mail = {
+        "id": "message",
+        "conversationId": "conversation",
+        "isDraft": False,
+        "body": {"contentType": "text", "content": "Confirmed"},
+        "subject": "Re: Screening",
+        "from": {"emailAddress": {"address": "candidate@example.com"}},
+        "toRecipients": [{"emailAddress": {"address": "Recruiting@example.com"}}],
+    }
+    monkeypatch.setattr(adapter, "outlook", lambda *args: mail)
+    assert read_reply(adapter, {"mailbox_address": "other@example.com"}, "message") is None
+    result = read_reply(adapter, {"mailbox_address": "recruiting@example.com"}, "message")
+    assert result["sender"] == "candidate@example.com"
+    assert result["threadId"] == "conversation"

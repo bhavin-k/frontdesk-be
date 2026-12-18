@@ -2,7 +2,7 @@ from pathlib import Path
 from uuid import UUID
 
 from recruitment.common.models.database import Connection, Row
-from recruitment.common.services.database import SharedDatabase
+from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.modules.bulk_intake.models.records import missing
 
 ATTEMPT_ASSET = """
@@ -53,7 +53,7 @@ def screening_result(database: SharedDatabase, tenant: UUID, screening: UUID) ->
 
 def attempt(connection: Connection, tenant: UUID, screening: UUID, attempt_id: UUID) -> Row:
     row = connection.execute(
-        f"""SELECT a.id,a.status,f.object_key {ATTEMPT_ASSET} AND a.id=%s""",
+        f"""SELECT a.id,a.status,a.answered_at,f.object_key {ATTEMPT_ASSET} AND a.id=%s""",
         (tenant, screening, attempt_id),
     ).fetchone()
     if not row:
@@ -65,10 +65,14 @@ def transcript(database: SharedDatabase, tenant: UUID, screening: UUID, attempt_
     with database.transaction() as connection:
         row = attempt(connection, tenant, screening, attempt_id)
         turns = connection.execute(
-            """SELECT sequence_no,speaker,turn_text,interrupted,playback_words
+            """SELECT sequence_no,speaker,turn_text,interrupted,playback_words,
+                      CASE WHEN %s::timestamptz IS NOT NULL THEN
+                          greatest(0, extract(epoch FROM (spoken_at-%s::timestamptz))*1000)::bigint
+                      END
+                          AS approximate_start_ms
                FROM frontdesk.call_transcript_turns WHERE tenant_id=%s AND attempt_id=%s
                ORDER BY sequence_no""",
-            (tenant, attempt_id),
+            (row["answered_at"], row["answered_at"], tenant, attempt_id),
         ).fetchall()
         job = connection.execute(
             """SELECT status FROM frontdesk.workflow_jobs
@@ -81,6 +85,24 @@ def transcript(database: SharedDatabase, tenant: UUID, screening: UUID, attempt_
         "turns": turns,
         "timing_status": job["status"] if job else "unavailable",
     }
+
+
+def retry_alignment(
+    database: SharedDatabase, tenant: UUID, screening: UUID, attempt_id: UUID
+) -> Row:
+    with database.transaction() as connection:
+        lock(connection, f"phase2-tenant:{tenant}")
+        recording = attempt(connection, tenant, screening, attempt_id)
+        if not recording["object_key"]:
+            raise missing()
+        job = connection.execute(
+            """UPDATE frontdesk.workflow_jobs SET status='queued',attempt_count=0,
+                      completed_at=NULL,last_error_code=NULL,run_at=now(),updated_at=now(),
+                      payload=payload-'timing_job'-'timing_started'
+               WHERE tenant_id=%s AND dedupe_key=%s AND status='failed' RETURNING status""",
+            (tenant, f"phase2:align:{attempt_id}"),
+        ).fetchone()
+    return {"status": job["status"] if job else "unchanged"}
 
 
 def recording_path(root: Path, attempt_id: UUID, object_key: str | None) -> Path:

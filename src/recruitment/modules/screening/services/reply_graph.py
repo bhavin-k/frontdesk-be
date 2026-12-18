@@ -22,7 +22,8 @@ from recruitment.core.errors import ProviderError
 from recruitment.modules.bulk_intake.models.records import enqueue
 from recruitment.modules.document_processing.schemas.documents import Contract
 from recruitment.modules.document_processing.services.processor import prompt
-from recruitment.modules.email.adapters.composio import mailer
+from recruitment.modules.email.adapters.composio import ComposioMailbox, mailer
+from recruitment.modules.email.adapters.outlook import read_reply
 from recruitment.modules.screening.schemas.information import InformationField
 from recruitment.modules.screening.services.booking_tokens import IST
 from recruitment.modules.screening.services.information import (
@@ -68,7 +69,7 @@ class ReplyState(TypedDict, total=False):
     awaiting_details: bool
 
 
-def record_gmail_reply(
+def record_screening_reply(
     database: SharedDatabase, settings: Settings, tenant: UUID, mailbox: UUID, provider_id: str
 ) -> tuple[UUID, UUID] | None:
     with database.transaction() as connection:
@@ -79,21 +80,16 @@ def record_gmail_reply(
         ).fetchone()
     if not account:
         return None
-    remote = mailer(settings).gmail(account, "GET", f"/messages/{provider_id}?format=raw")
-    raw = remote.get("raw")
-    if not isinstance(raw, str) or len(raw) > MAX_RAW_MESSAGE or not remote.get("threadId"):
-        return None
-    email = BytesParser(policy=policy.default).parsebytes(
-        urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+    adapter = mailer(settings)
+    remote = (
+        read_reply(adapter, account, provider_id)
+        if account["provider"] == "outlook"
+        else read_gmail_reply(adapter, account, provider_id)
     )
-    sender = parseaddr(str(email.get("From", "")))[1].casefold()
-    recipients = {address.casefold() for _, address in getaddresses(email.get_all("To", []))}
-    if account["mailbox_address"] not in recipients:
+    if not remote or not remote.get("threadId") or not remote.get("sender"):
         return None
-    body = email.get_body(preferencelist=("plain",))
-    content = body.get_content() if body else remote.get("snippet", "")
-    if not isinstance(content, str):
-        return None
+    provider_id = remote["id"] or provider_id
+    sender = remote["sender"]
     with database.transaction() as connection:
         lock(connection, f"phase2-tenant:{tenant}")
         screening = connection.execute(
@@ -120,11 +116,11 @@ def record_gmail_reply(
                 screening["email_thread_id"],
                 mailbox,
                 provider_id,
-                str(email.get("Message-ID", ""))[:250],
+                (remote.get("internetMessageId") or "")[:250],
                 sender,
                 account["mailbox_address"],
-                str(email.get("Subject", ""))[:250],
-                content[:MAX_REPLY_CHARS],
+                remote["subject"][:250],
+                remote["content"][:MAX_REPLY_CHARS],
             ),
         ).fetchone()
         if not record:
@@ -135,6 +131,32 @@ def record_gmail_reply(
                 (tenant, mailbox, provider_id),
             ).fetchone()
     return (screening["id"], record["id"]) if record else None
+
+
+def read_gmail_reply(adapter: ComposioMailbox, account: Row, provider_id: str) -> Row | None:
+    remote = adapter.gmail(account, "GET", f"/messages/{provider_id}?format=raw")
+    raw = remote.get("raw")
+    if not isinstance(raw, str) or len(raw) > MAX_RAW_MESSAGE or not remote.get("threadId"):
+        return None
+    email = BytesParser(policy=policy.default).parsebytes(
+        urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+    )
+    sender = parseaddr(str(email.get("From", "")))[1].casefold()
+    recipients = {address.casefold() for _, address in getaddresses(email.get_all("To", []))}
+    if account["mailbox_address"] not in recipients:
+        return None
+    body = email.get_body(preferencelist=("plain",))
+    content = body.get_content() if body else remote.get("snippet", "")
+    if not isinstance(content, str):
+        return None
+    return {
+        "id": provider_id,
+        "threadId": remote["threadId"],
+        "internetMessageId": str(email.get("Message-ID", "")),
+        "sender": sender,
+        "subject": str(email.get("Subject", "")),
+        "content": content,
+    }
 
 
 def handle_reply(

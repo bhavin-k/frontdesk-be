@@ -101,14 +101,27 @@ def query_terms(facts: DocumentFacts, *, redact: bool = False) -> str:
 def facts_for(row: Row) -> DocumentFacts:
     document = row["extracted_data"]
     facts = DocumentFacts.model_validate(document["facts"])
-    if "candidate_id" not in row or not facts.employment:
+    if "candidate_id" not in row:
+        return facts
+    hr_note = document.get("hr_details", {}).get("note")
+    if hr_note:
+        addition = "\nRecruiter confirmed details: " + scrub(hr_note, facts)
+        facts = facts.model_copy(
+            update={"summary": facts.summary[: max(0, 8000 - len(addition))] + addition}
+        )
+    if not facts.employment:
         return facts
     pages = {page["number"]: page["text"] for page in document.get("pages", [])}
     return recover_employment_dates(facts, pages)
 
 
 def recruiter_details(row: Row) -> str:
-    notes = row["extracted_data"].get("additional_details")
+    document = row["extracted_data"]
+    notes = (
+        document.get("hr_details", {}).get("note")
+        if "candidate_id" in row
+        else document.get("additional_details")
+    )
     return scrub(notes, facts_for(row)) if isinstance(notes, str) else ""
 
 
@@ -207,7 +220,10 @@ class Matcher:
             )
             return source, [], []
         source_facts = facts_for(source)
-        query_vector = self.embeddings.embed_query(search_content(source_facts))
+        query_text = search_content(source_facts)
+        if notes := recruiter_details(source):
+            query_text += "\n" + notes
+        query_vector = self.embeddings.embed_query(query_text)
         direction = "jd_to_cv" if reverse else "cv_to_jd"
         keywords = query_terms(source_facts)
         with observe(
@@ -256,7 +272,8 @@ class Matcher:
             on_retrieved(len(rows))
 
         ranks = {row["id"]: rank for rank, row in enumerate(rows, start=1)}
-        candidates = {row["id"]: facts_for(row) for row in rows if row["id"] not in tracked}
+        candidate_rows = {row["id"]: row for row in rows if row["id"] not in tracked}
+        candidates = {key: facts_for(row) for key, row in candidate_rows.items()}
         ids = list(candidates)
         roles: dict[UUID, RoleAssessment] = {}
         for start in range(0, len(ids), ASSESSMENT_BATCH_SIZE):
@@ -282,7 +299,19 @@ class Matcher:
             if any(index < 0 or index >= len(cv.employment) for index in role.relevant_employment):
                 raise ProviderError("INVALID_ROLE_ASSESSMENT", retryable=True)
             alignment = role_for_matching(role)
-            result, evidence = eligible_experience(cv, jd, role, datetime.now(UTC).date())
+            cv_row = candidate_rows[other] if reverse else source
+            confirmed = cv_row["extracted_data"].get("hr_details", {})
+            confirmed_relevant = confirmed.get("relevant_months", {}).get(
+                str(revision if reverse else other)
+            )
+            result, evidence = eligible_experience(
+                cv,
+                jd,
+                role,
+                datetime.now(UTC).date(),
+                confirmed_total=confirmed.get("total_months"),
+                confirmed_relevant=confirmed_relevant,
+            )
             context = {
                 "kind": "retrieval",
                 "role_percent": role.percent,
@@ -429,6 +458,7 @@ class Matcher:
                 data_part(
                     {
                         "cv_pages": [{"page": page, "text": text} for page, text in pages.items()],
+                        "recruiter_confirmed_cv_details": recruiter_details(cv),
                         "jd_text": jd["description_text"],
                         "recruiter_details": recruiter_details(jd),
                         "approved_jd": compact(facts_for(jd)),

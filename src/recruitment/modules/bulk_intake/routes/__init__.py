@@ -8,6 +8,7 @@ router.add_api_route("/batches", batches.recent, methods=["GET"])
 router.add_api_route("/summary", batches.summary, methods=["GET"])
 router.add_api_route("/cvs", batches.cv_catalog, methods=["GET"])
 router.add_api_route("/cvs/{revision}", batches.cv_details, methods=["GET"])
+router.add_api_route("/cvs/{revision}/details", batches.update_details, methods=["PATCH"])
 router.add_api_route("/cvs/{revision}/rematch", batches.rematch, methods=["POST"], status_code=202)
 router.add_api_route("/batches/{batch}", batches.batch, methods=["GET"])
 router.add_api_route(

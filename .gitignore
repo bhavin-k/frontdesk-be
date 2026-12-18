@@ -1,6 +1,4 @@
 # Credentials, database state and local intake files
-.env
-.env.*
 !.env.example
 !.env.docker.example
 .local/
@@ -55,7 +53,6 @@ dist/
 
 # Editor and OS files
 .idea/
-.vscode/
 .DS_Store
 Thumbs.db
 Desktop.ini
@@ -68,3 +65,5 @@ docs/*
 !docs/company-workspace.md
 data
 /output/
+config.bat
+node_modules

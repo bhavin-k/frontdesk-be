@@ -214,6 +214,7 @@ class BulkIntake:
                     "revision_id",
                     "opening_id",
                     "contact_needed",
+                      "hr_details",
                 )
             },
         }
