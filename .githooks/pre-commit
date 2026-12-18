@@ -1,0 +1,10 @@
+#!/bin/sh
+# Blocks commits that add editor auto-run tasks, code loaders or secret files.
+# Enable once per clone: git config core.hooksPath .githooks
+for candidate in python3 python py; do
+  if "$candidate" -c "" >/dev/null 2>&1; then
+    exec "$candidate" scripts/check_no_autorun.py
+  fi
+done
+echo "python not found; cannot run the security guard" >&2
+exit 1

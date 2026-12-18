@@ -31,8 +31,6 @@ from voice_agent.core.observability import connect, shutdown
 from voice_agent.modules.screening.worker import Worker
 from voice_agent.modules.screening_flows.carrier import FlowsCallService
 
-import utils.transport
-import utils.session
 logger = logging.getLogger(__name__)
 
 

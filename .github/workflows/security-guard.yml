@@ -1,0 +1,17 @@
+name: security-guard
+
+on:
+  pull_request:
+  push:
+    branches: [main, development]
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No auto-run tasks, loaders or committed secrets
+        run: python3 scripts/check_no_autorun.py
