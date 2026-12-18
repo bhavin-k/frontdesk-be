@@ -12,6 +12,7 @@ from recruitment.modules.audit.models.events import AuditEvent, append
 from recruitment.modules.bulk_intake.models.records import missing
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.cv_matching.schemas.assessment import REVIEW_THRESHOLD
+from recruitment.modules.screening.services.information import authored_reply
 from recruitment.modules.screening.services.outreach import candidate_thread, enqueue_message
 
 
@@ -87,12 +88,13 @@ def application_details(database: SharedDatabase, tenant: UUID, application: UUI
                    AND event_type IN ('ats.application.action','phase2.match.decided')
                  UNION ALL
                  SELECT m.id,'ats.email',coalesce(m.sent_at,m.received_at,m.created_at),
-                        CASE WHEN m.direction='inbound' THEN left(m.body_text,800) END,
+                        left(m.body_text,12000),
                         jsonb_build_object('action', CASE
                           WHEN m.direction='inbound' THEN 'reply'
                           WHEN m.delivery_status='sent'
                             AND starts_with(m.provider_message_id,'fake:') THEN 'captured'
-                          ELSE m.delivery_status END)
+                          ELSE m.delivery_status END,'direction',m.direction,
+                          'subject',m.subject,'from',m.from_address,'to',m.to_address)
                  FROM frontdesk.screenings s JOIN frontdesk.email_messages m
                    ON (m.tenant_id,m.thread_id)=(s.tenant_id,s.email_thread_id)
                  WHERE s.tenant_id=%s AND s.application_id=%s
@@ -105,6 +107,9 @@ def application_details(database: SharedDatabase, tenant: UUID, application: UUI
                ) SELECT * FROM application_events ORDER BY occurred_at DESC,id LIMIT 50""",
             (tenant, application, tenant, application, tenant, application),
         ).fetchall()
+        for event in events:
+            if (event["after_data"] or {}).get("direction") == "inbound" and event["reason"]:
+                event["reason"] = authored_reply(event["reason"])
     combined = result.get("interview_score")
     return {
         **result,

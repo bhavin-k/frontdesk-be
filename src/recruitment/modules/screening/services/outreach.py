@@ -28,8 +28,9 @@ def secret(settings: Settings) -> str:
 def active_mailbox(connection: Connection, tenant: UUID) -> Row | None:
     return connection.execute(
         """SELECT * FROM frontdesk.mailbox_connections
-           WHERE tenant_id=%s AND status='active' AND is_primary AND provider='gmail'
-             AND composio_connected_account_id NOT LIKE 'fake:%%'""",
+           WHERE tenant_id=%s AND status='active'
+             AND composio_connected_account_id NOT LIKE 'fake:%%'
+           ORDER BY is_primary DESC, created_at,id LIMIT 1""",
         (tenant,),
     ).fetchone()
 
@@ -243,7 +244,8 @@ def release_invite(
 def candidate_thread(connection: Connection, tenant: UUID, screening: UUID) -> Row | None:
     return connection.execute(
         """SELECT s.*,t.mailbox_id,t.subject,t.provider_thread_id,c.email,c.email_opt_out_at,
-                  box.mailbox_address,box.status AS mailbox_status,box.composio_user_id,
+                  box.mailbox_address,box.provider,box.status AS mailbox_status,
+                  box.composio_user_id,box.provider_sync_cursor,
                   box.composio_connected_account_id,a.stage AS application_stage,
                   a.automation_paused_at,o.status AS opening_status
            FROM frontdesk.screenings s JOIN frontdesk.email_threads t

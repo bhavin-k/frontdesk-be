@@ -34,6 +34,18 @@ CV_CATALOG = sql.SQL("""
            a.metadata->>'status' AS status,a.metadata->>'code' AS code,
            a.metadata->'facts'->>'title' AS title,r.id AS revision_id,
            coalesce(r.is_searchable,false) AS indexed,
+           CASE WHEN a.metadata ? 'facts' THEN array_remove(ARRAY[
+             CASE WHEN c.full_name IS NULL THEN 'Name' END,
+             CASE WHEN c.email IS NULL THEN 'Email' END,
+             CASE WHEN nullif(btrim(a.metadata->'facts'->>'phone'),'') IS NULL THEN 'Phone' END,
+             CASE WHEN r.extracted_data->'hr_details'->>'total_months' IS NULL AND (
+               coalesce(jsonb_array_length(a.metadata->'facts'->'employment'),0)=0
+               OR EXISTS (SELECT 1 FROM jsonb_array_elements(
+                   coalesce(a.metadata->'facts'->'employment','[]')) e
+                   WHERE e->>'start_month' IS NULL OR (e->>'end_month' IS NULL
+                         AND coalesce((e->>'current')::boolean,false)=false))
+             ) THEN 'Experience' END
+           ],NULL) ELSE ARRAY[]::text[] END AS missing_details,
            de.status AS deletion_status,
            coalesce(accepted.openings,'[]') AS accepted
     FROM frontdesk.assets a
@@ -57,8 +69,17 @@ CV_CATALOG = sql.SQL("""
 def list_cvs(connection: Connection, tenant: UUID, filters: CVCatalogQuery) -> Row:
     return page_result(
         connection,
-        CV_CATALOG,
-        (tenant, filters.status, filters.status, filters.status, filters.q.strip()),
+        sql.SQL("SELECT * FROM ({}) cv WHERE NOT %s OR cardinality(missing_details)>0").format(
+            CV_CATALOG
+        ),
+        (
+            tenant,
+            filters.status,
+            filters.status,
+            filters.status,
+            filters.q.strip(),
+            filters.needs_details,
+        ),
         page_order("name" if filters.sort == "name" else "date_added", filters.direction),
         filters.limit,
         filters.offset,
@@ -72,6 +93,7 @@ def cv_revision(connection: Connection, tenant: UUID, revision: UUID) -> Row:
                   r.extracted_data->'facts' || jsonb_build_object(
                       'name',c.full_name,'email',c.email) AS facts,r.is_searchable AS indexed,
                     r.extracted_data->>'candidate_notes' AS candidate_notes,
+                    r.extracted_data->'hr_details' AS hr_details,
                     r.extracted_data->'candidate_note_answers' AS candidate_note_answers,
                   c.email IS NULL AS contact_needed,
                   coalesce(accepted.openings,'[]') AS accepted,

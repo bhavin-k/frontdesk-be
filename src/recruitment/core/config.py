@@ -67,6 +67,8 @@ class Settings(BaseSettings):
     composio_mode: Literal["live", "fake"] = "fake"
     composio_test_sender: str = "biton.tree.hr@gmail.com"
     composio_webhook_secret: SecretStr | None = None
+    composio_outlook_auth_config_id: str = ""
+    composio_outlook_shared_auth_config_id: str = ""
     screening_link_secret: SecretStr | None = None
     ats_dial_enabled: bool = False
     screening_test_application_id: str = ""

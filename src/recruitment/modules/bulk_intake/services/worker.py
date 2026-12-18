@@ -42,10 +42,11 @@ from recruitment.modules.cv_matching.services.matching import (
     search_content,
 )
 from recruitment.modules.document_processing.services.processor import DocumentProcessor, normalized
+from recruitment.modules.email.services.outlook_polling import sync
 from recruitment.modules.jd_indexing.schemas.catalog import JobNotes
 from recruitment.modules.jd_indexing.services.publication import create_draft, finish_publication
 from recruitment.modules.screening.services.information import extract_answers
-from recruitment.modules.screening.services.reply_graph import handle_reply, record_gmail_reply
+from recruitment.modules.screening.services.reply_graph import handle_reply, record_screening_reply
 from recruitment.modules.screening.services.screening_mail_jobs import (
     MailDeferred,
     ScreeningMailJobs,
@@ -299,8 +300,10 @@ class JobWorker:
                 UUID(payload["booking"]),
                 payload["label"],
             )
+        elif self.mail and action == "poll_outlook":
+            sync(self.database, self.mail.settings, tenant, UUID(payload["mailbox"]))
         elif self.mail and action == "record_screening_reply":
-            reply = record_gmail_reply(
+            reply = record_screening_reply(
                 self.database,
                 self.mail.settings,
                 tenant,
@@ -326,7 +329,7 @@ class JobWorker:
             with self.owned(lease) as connection:
                 row = revision_row(connection, tenant, revision, cv=action == "index_cv")
             search = search_content(facts_for(row))
-            if action == "publish" and (notes := recruiter_details(row)):
+            if notes := recruiter_details(row):
                 search = f"{search}\n{notes}"
             vector = self.embeddings.embed_document(search)
             with self.owned(lease) as connection:
@@ -425,7 +428,7 @@ class JobWorker:
         if row is None:
             return
         search = search_content(facts_for(row))
-        if not cv and (notes := recruiter_details(row)):
+        if notes := recruiter_details(row):
             search = f"{search}\n{notes}"
         vector = self.embeddings.embed_document(search)
         with self.owned(lease) as connection:

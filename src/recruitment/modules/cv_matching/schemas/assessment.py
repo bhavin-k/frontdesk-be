@@ -116,15 +116,30 @@ def documented_experience(data: object) -> dict[str, int | bool] | None:
 
 
 def eligible_experience(
-    cv: DocumentFacts, jd: DocumentFacts, role: RoleAssessment, today: date
+    cv: DocumentFacts,
+    jd: DocumentFacts,
+    role: RoleAssessment,
+    today: date,
+    *,
+    confirmed_total: int | None = None,
+    confirmed_relevant: int | None = None,
 ) -> tuple[Literal["pass", "below", "uncertain"], dict[str, int | None]]:
     total, total_uncertain = documented_months(cv, today)
     relevant, relevant_uncertain = documented_months(cv, today, set(role.relevant_employment))
+    if not cv.employment:
+        total_uncertain = relevant_uncertain = True
+    if confirmed_total is not None:
+        total, total_uncertain = confirmed_total, False
+    if confirmed_relevant is not None:
+        relevant, relevant_uncertain = confirmed_relevant, False
+    relevant = min(relevant, total) if confirmed_total is not None else relevant
     evidence = {
         "total_months": total,
         "relevant_months": relevant,
         "minimum_months": jd.minimum_months,
         "required_relevant_months": jd.relevant_months,
+        "hr_confirmed_total_months": confirmed_total,
+        "hr_confirmed_relevant_months": confirmed_relevant,
     }
     failures = [
         uncertain

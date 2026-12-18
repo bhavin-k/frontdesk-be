@@ -28,11 +28,17 @@ from recruitment.modules.ats.services.pipeline import application_details, pipel
 from recruitment.modules.bulk_intake.models.archive import document, impact
 from recruitment.modules.bulk_intake.models.catalog import cv_revision, list_cvs
 from recruitment.modules.bulk_intake.schemas.archive import DeleteConfirmation
-from recruitment.modules.bulk_intake.schemas.batch import ConfirmIdentity, CreateBatch, FileInput
+from recruitment.modules.bulk_intake.schemas.batch import (
+    CandidateDetails,
+    ConfirmIdentity,
+    CreateBatch,
+    FileInput,
+)
 from recruitment.modules.bulk_intake.schemas.catalog import CVCatalogQuery
 from recruitment.modules.bulk_intake.services.archive import archive, request_deletion
 from recruitment.modules.bulk_intake.services.batches import BulkIntake
 from recruitment.modules.bulk_intake.services.candidates import CandidateIntake
+from recruitment.modules.bulk_intake.services.details import save_details
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.bulk_intake.services.job_tracing import trace_job, trace_recruiter_action
 from recruitment.modules.bulk_intake.services.worker import JobWorker
@@ -61,7 +67,12 @@ from recruitment.modules.cv_matching.services.matching import (
 from recruitment.modules.cv_matching.services.rematch import request_rematch
 from recruitment.modules.document_processing.adapters.documents import PDF
 from recruitment.modules.email.adapters.composio import ComposioMailbox
-from recruitment.modules.email.services.mailbox_connection import save_mailbox, user_id
+from recruitment.modules.email.services.composio_events import queue
+from recruitment.modules.email.services.mailbox_connection import (
+    save_mailbox,
+    select_primary,
+    user_id,
+)
 from recruitment.modules.hr_review.schemas.decision import DecideMatch
 from recruitment.modules.hr_review.services.review import HRReview
 from recruitment.modules.jd_indexing.models.catalog import list_jobs
@@ -481,6 +492,13 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
         )
         assert jobs["total"] == 2 and jobs["categories"] == [{"category": "backend", "total": 2}]
         assert jobs["items"][0]["name"] == "Backend API Engineer"
+        opening_counts = {
+            item["id"]: item["pipeline_counts"]
+            for item in list_jobs(connection, owner.tenant_id, JobCatalogQuery())["items"]
+        }
+        assert opening_counts[UUID(draft["opening_id"])] == {"shortlisted": 1}
+        assert opening_counts[next_job] == {"review": 1}
+        assert not list_jobs(connection, other.tenant_id, JobCatalogQuery())["items"]
         cvs = list_cvs(connection, owner.tenant_id, CVCatalogQuery(q="Candidate Person"))
         assert (
             cvs["total"] == 1
@@ -1096,6 +1114,120 @@ def test_connected_gmail_keeps_the_simulated_mailbox_separate(database):
         assert still_simulated["id"] == simulated["id"]
         assert current["id"] != still_simulated["id"]
         assert active_mailbox(connection, other.tenant_id) is None
+
+
+def test_connected_mailboxes_coexist_and_sender_can_change(database, monkeypatch):
+    owner, other = tenant(), tenant()
+    save_mailbox(database, owner, "gmail@example.com", "ca_gmail", user_id(owner))
+    save_mailbox(database, owner, "outlook@example.com", "ca_outlook", user_id(owner), "outlook")
+    with database.transaction() as connection:
+        rows = connection.execute(
+            "SELECT * FROM frontdesk.mailbox_connections WHERE tenant_id=%s ORDER BY provider",
+            (owner.tenant_id,),
+        ).fetchall()
+        assert [row["status"] for row in rows] == ["active", "active"]
+        assert active_mailbox(connection, owner.tenant_id)["id"] == rows[0]["id"]
+    with pytest.raises(AppError, match="Connect this mailbox first"):
+        select_primary(database, other, rows[1]["id"])
+    select_primary(database, owner, rows[1]["id"])
+    for slug, account in (
+        ("GMAIL_NEW_GMAIL_MESSAGE", "ca_gmail"),
+        ("OUTLOOK_MESSAGE_TRIGGER", "ca_outlook"),
+        ("OUTLOOK_MESSAGE_TRIGGER", "ca_gmail"),
+    ):
+        queue(
+            database,
+            {
+                "type": "composio.trigger.message",
+                "metadata": {"trigger_slug": slug, "connected_account_id": account},
+                "data": {"id": "message"},
+            },
+        )
+    with database.transaction() as connection:
+        assert active_mailbox(connection, owner.tenant_id)["id"] == rows[1]["id"]
+        assert (
+            connection.execute(
+                "SELECT status FROM frontdesk.mailbox_connections WHERE tenant_id=%s AND id=%s",
+                (owner.tenant_id, rows[0]["id"]),
+            ).fetchone()["status"]
+            == "active"
+        )
+        replies = connection.execute(
+            """SELECT payload FROM frontdesk.workflow_jobs WHERE tenant_id=%s
+               AND job_type='process_email'""",
+            (owner.tenant_id,),
+        ).fetchall()
+        assert {row["payload"]["mailbox"] for row in replies} == {str(row["id"]) for row in rows}
+        assert len(replies) == 2
+    from recruitment.modules.email.services import mailbox_connection
+
+    disconnected = []
+
+    class Adapter:
+        def disconnect(self, account_id):
+            disconnected.append(account_id)
+
+    monkeypatch.setattr(mailbox_connection, "mailer", lambda _: Adapter())
+    outcome = mailbox_connection.disconnect(
+        database, Settings.model_construct(), owner, rows[1]["id"]
+    )
+    assert outcome["provider_disconnected"]
+    assert disconnected == ["ca_outlook"]
+    with database.transaction() as connection:
+        assert active_mailbox(connection, owner.tenant_id)["id"] == rows[0]["id"]
+
+
+def test_candidate_missing_details_create_new_revision_and_enqueue_matching(database, tmp_path):
+    owner, other = tenant(), tenant()
+    storage = LocalAssets(tmp_path)
+    intake = BulkIntake(database, storage)
+    worker = JobWorker(
+        database,
+        storage,
+        Documents(),
+        Embeddings(),
+        Matcher(database, ContradictoryRoleDecisions(None, 1), Embeddings()),
+    )
+    batch = CreateBatch(id=uuid4(), kind="cv", files=[FileInput(name="candidate.pdf", size=4)])
+    result = intake.create(owner, batch)
+    file = UUID(result["files"][0]["id"])
+    intake.upload(owner, batch.id, file, b"test")
+    for _ in range(3):
+        with database.transaction() as connection:
+            queued = connection.execute(
+                """SELECT id FROM frontdesk.workflow_jobs WHERE tenant_id=%s AND status='queued'
+                   ORDER BY run_at,id LIMIT 1""",
+                (owner.tenant_id,),
+            ).fetchone()
+        assert queued is not None and worker.run_once(owner.tenant_id, queued["id"])
+    revision = UUID(intake.details(owner.tenant_id, file)["revision_id"])
+    details = CandidateDetails(
+        name="Sample Candidate",
+        email="sample@example.com",
+        total_months=36,
+        note="Confirmed API project responsibilities.",
+    )
+    with database.transaction() as connection:
+        assert (
+            list_cvs(connection, owner.tenant_id, CVCatalogQuery(needs_details=True))["total"] == 1
+        )
+    with pytest.raises(AppError, match="not found"):
+        save_details(database, other, revision, details)
+    corrected = save_details(database, owner, revision, details)["revision_id"]
+    assert corrected != revision
+    with database.transaction() as connection:
+        new = cv_revision(connection, owner.tenant_id, corrected)
+        old = cv_revision(connection, owner.tenant_id, revision)
+        assert new["hr_details"]["total_months"] == 36
+        assert new["hr_details"]["note"] == details.note
+        assert new["facts"]["email"] == "sample@example.com"
+        assert old["hr_details"] is None
+        assert not old["indexed"]
+        job = connection.execute(
+            "SELECT status FROM frontdesk.workflow_jobs WHERE tenant_id=%s AND dedupe_key=%s",
+            (owner.tenant_id, f"phase2:index-cv:{corrected}"),
+        ).fetchone()
+        assert job["status"] == "queued"
 
 
 def test_catalogue_retrieval_and_grading_limits(database, tmp_path):

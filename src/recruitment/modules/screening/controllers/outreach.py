@@ -10,7 +10,9 @@ from recruitment.core.errors import AppError
 from recruitment.modules.email.services import mailbox_connection
 from recruitment.modules.screening.schemas.outreach import (
     BookScreening,
+    ConnectMailbox,
     MailboxConnectionCallback,
+    SelectMailbox,
     SendScreeningInvite,
 )
 from recruitment.modules.screening.services import booking, outreach
@@ -39,26 +41,43 @@ def mailbox_status(hr: HR, feature: Feature) -> Row:
     mailbox_connection.require_admin(hr)
     settings = config(feature)
     with feature.database.transaction() as connection:
-        row = connection.execute(
-            """SELECT mailbox_address,status FROM frontdesk.mailbox_connections
-               WHERE tenant_id=%s AND is_primary AND provider='gmail'
+        rows = connection.execute(
+            """SELECT id,provider,mailbox_address AS address,status,is_primary,
+                      provider='outlook' AND provider_sync_cursor IS NOT NULL AS is_shared
+               FROM frontdesk.mailbox_connections WHERE tenant_id=%s
                  AND status IN ('active','reconnect_required')
-                 AND composio_connected_account_id NOT LIKE 'fake:%%'""",
+                 AND composio_connected_account_id NOT LIKE 'fake:%%'
+               ORDER BY provider,is_primary DESC,created_at""",
             (hr.tenant_id,),
-        ).fetchone()
+        ).fetchall()
     return {
-        "status": row["status"] if row else "disconnected",
-        "address": row["mailbox_address"] if row else None,
+        "mailboxes": rows,
         "mode": settings.composio_mode,
+        "shared_outlook_available": bool(settings.composio_outlook_shared_auth_config_id),
     }
 
 
-def connect_mailbox(hr: HR, feature: Feature) -> Row:
-    return mailbox_connection.start(config(feature), hr)
+def connect_mailbox(hr: HR, feature: Feature, payload: ConnectMailbox | None = None) -> Row:
+    return mailbox_connection.start(
+        config(feature),
+        hr,
+        payload.provider if payload else "gmail",
+        payload.shared_address if payload else None,
+    )
 
 
 def finish_mailbox(payload: MailboxConnectionCallback, hr: HR, feature: Feature) -> Row:
-    return mailbox_connection.finish(feature.database, config(feature), hr, payload.state)
+    return mailbox_connection.finish(
+        feature.database, config(feature), hr, payload.state, payload.provider
+    )
+
+
+def select_mailbox(payload: SelectMailbox, hr: HR, feature: Feature) -> Row:
+    return mailbox_connection.select_primary(feature.database, hr, payload.mailbox_id)
+
+
+def disconnect_mailbox(payload: SelectMailbox, hr: HR, feature: Feature) -> Row:
+    return mailbox_connection.disconnect(feature.database, config(feature), hr, payload.mailbox_id)
 
 
 def test_booking_link(screening: UUID, hr: HR, feature: Feature) -> Row:

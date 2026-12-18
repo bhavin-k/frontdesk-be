@@ -1,4 +1,4 @@
-"""Verify Composio notifications and queue the scoped Gmail message lookup."""
+"""Verify Composio notifications and queue the scoped mailbox message lookup."""
 
 import base64
 import hmac
@@ -14,10 +14,12 @@ from recruitment.common.services.database import SharedDatabase
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.models.records import enqueue
+from recruitment.modules.email.adapters.composio import INBOX_TRIGGERS
 
 MAX_WEBHOOK_BYTES = 256 * 1024
 MAX_EVENT_SKEW = 300
 GMAIL_MESSAGE_ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
+OUTLOOK_MESSAGE_ID = re.compile(r"^[A-Za-z0-9_+/=-]{1,1024}$")
 
 
 def authenticated(payload: bytes, message_id: str, stamp: str, signature: str, secret: str) -> bool:
@@ -40,30 +42,36 @@ def queue(database: SharedDatabase, event: Row) -> Row:
     if (
         event.get("type") != "composio.trigger.message"
         or not isinstance(metadata, dict)
-        or metadata.get("trigger_slug") != "GMAIL_NEW_GMAIL_MESSAGE"
         or not isinstance(data, dict)
     ):
         return {"accepted": True}
+    provider = next(
+        (name for name, slug in INBOX_TRIGGERS.items() if slug == metadata.get("trigger_slug")),
+        None,
+    )
+    if not provider:
+        return {"accepted": True}
+    pattern = OUTLOOK_MESSAGE_ID if provider == "outlook" else GMAIL_MESSAGE_ID
     account = metadata.get("connected_account_id")
     message = data.get("message_id") or data.get("id") or data.get("messageId")
     if (
         not isinstance(account, str)
         or not isinstance(message, str)
-        or not GMAIL_MESSAGE_ID.fullmatch(message)
+        or not pattern.fullmatch(message)
     ):
         return {"accepted": True}
     with database.transaction() as connection:
         row = connection.execute(
             """SELECT id,tenant_id FROM frontdesk.mailbox_connections
-               WHERE composio_connected_account_id=%s AND status='active' AND provider='gmail'""",
-            (account,),
+               WHERE composio_connected_account_id=%s AND status='active' AND provider=%s""",
+            (account, provider),
         ).fetchone()
         if row:
             enqueue(
                 connection,
                 row["tenant_id"],
                 "process_email",
-                f"gmail:{row['id']}:{message}",
+                f"{provider}:{row['id']}:{message}",
                 {
                     "action": "record_screening_reply",
                     "mailbox": str(row["id"]),

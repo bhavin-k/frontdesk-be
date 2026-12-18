@@ -2,6 +2,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import Query
+from pydantic import Field
 
 from recruitment.common.api.dependencies import HR, Feature
 from recruitment.common.models.database import Row
@@ -19,6 +20,7 @@ class Publish(Contract):
 
 class Revise(Publish):
     facts: DocumentFacts
+    additional_details: str | None = Field(default=None, max_length=4000)
 
 
 def catalog(filters: Annotated[JobCatalogQuery, Query()], hr: HR, feature: Feature) -> Row:
@@ -38,7 +40,12 @@ def revise(opening: UUID, request: Revise, hr: HR, feature: Feature) -> Row:
     with feature.database.transaction() as connection:
         member = ensure_member(connection, hr)
     revision = feature.jobs.revise(
-        hr.tenant_id, opening, request.revision_id, member, request.facts
+        hr.tenant_id,
+        opening,
+        request.revision_id,
+        member,
+        request.facts,
+        request.additional_details,
     )
     return {"revision_id": revision}
 

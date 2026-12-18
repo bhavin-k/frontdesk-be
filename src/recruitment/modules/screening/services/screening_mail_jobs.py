@@ -115,6 +115,8 @@ class ScreeningMailJobs:
                 return
             if record["delivery_status"] in {"sent", "failed"}:
                 return
+            if thread["mailbox_status"] in {"disconnected", "reconnect_required"}:
+                raise MailDeferred(MAIL_MODE_RETRY_SECONDS)
             simulated = thread["composio_connected_account_id"].startswith("fake:")
             if self.settings.composio_mode == "fake" and not simulated:
                 raise MailDeferred(MAIL_MODE_RETRY_SECONDS)
@@ -212,6 +214,16 @@ class ScreeningMailJobs:
                     (tenant, thread["email_thread_id"]),
                 ).fetchone()
                 record["in_reply_to"] = invite and invite["internet_message_id"]
+            if thread.get("provider") == "outlook" and record["kind"] != "invite":
+                parent = connection.execute(
+                    """SELECT provider_message_id FROM frontdesk.email_messages
+                       WHERE tenant_id=%s AND thread_id=%s AND id<>%s
+                         AND delivery_status IN ('received','sent')
+                         AND provider_message_id IS NOT NULL
+                       ORDER BY (internet_message_id=%s) DESC NULLS LAST,created_at DESC LIMIT 1""",
+                    (tenant, thread["email_thread_id"], message, record["in_reply_to"]),
+                ).fetchone()
+                record["provider_parent_id"] = parent and parent["provider_message_id"]
             body = record["body_text"]
             if ask_for_details and not reconcile:
                 if kind == "invite":
@@ -263,9 +275,10 @@ class ScreeningMailJobs:
             lock(connection, f"phase2-tenant:{tenant}")
             recorded = connection.execute(
                 """UPDATE frontdesk.email_messages SET delivery_status='sent',sent_at=now(),
-                          provider_message_id=%s,provider_error_code=NULL
+                          provider_message_id=%s,
+                          internet_message_id=coalesce(%s,internet_message_id),provider_error_code=NULL
                    WHERE tenant_id=%s AND id=%s AND delivery_status<>'sent'""",
-                (result["id"], tenant, message),
+                (result["id"], result.get("internetMessageId"), tenant, message),
             )
             if recorded.rowcount == 0:
                 return

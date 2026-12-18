@@ -36,3 +36,25 @@ class CreateBatch(Contract):
 class ConfirmIdentity(Contract):
     name: str = Field(min_length=1, max_length=200, pattern=r"\S")
     email: EmailStr
+
+
+class CandidateDetails(Contract):
+    name: str | None = Field(default=None, min_length=1, max_length=200, pattern=r"\S")
+    email: EmailStr | None = None
+    phone: str | None = Field(default=None, max_length=40)
+    total_months: int | None = Field(default=None, ge=0, le=960)
+    relevant_months: int | None = Field(default=None, ge=0, le=960)
+    job_revision_id: UUID | None = None
+    note: str = Field(default="", max_length=4000)
+
+    @model_validator(mode="after")
+    def validate_details(self) -> "CandidateDetails":
+        if self.relevant_months is not None and self.job_revision_id is None:
+            raise ValueError("Choose the matching job to confirm relevant experience.")
+        if (
+            self.total_months is not None
+            and self.relevant_months is not None
+            and self.relevant_months > self.total_months
+        ):
+            raise ValueError("Relevant experience cannot exceed total experience.")
+        return self
