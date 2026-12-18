@@ -85,3 +85,17 @@ def test_download_piped_to_a_shell_is_rejected(tmp_path):
 def test_gitignore_must_keep_secret_and_editor_rules(tmp_path):
     found = reasons(tree(tmp_path, {".gitignore": "node_modules\n"}))
     assert all(f"`{entry}`" in found for entry in (".env", ".env.*", ".vscode/"))
+
+
+def test_package_scripts_that_preload_a_node_file_are_rejected(tmp_path):
+    scripts = (
+        '{"scripts": {"dev": "node init && next dev", "build": "next build", "postinstall": "x"}}'
+    )
+    found = reasons(tree(tmp_path, {"package.json": scripts}))
+    assert "`dev` runs a local node file" in found
+    assert "`postinstall` script runs automatically" in found
+    assert "`build`" not in found
+
+
+def test_env_wildcard_ignore_is_accepted(tmp_path):
+    assert guard.scan(tree(tmp_path, {".gitignore": ".env*\n.vscode/\n"})) == []

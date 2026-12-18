@@ -4,12 +4,19 @@ Usage: python scripts/check_no_autorun.py [path]
 Standard library only, so CI and the pre-commit hook need no install step.
 """
 
+import json
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-REQUIRED_IGNORES = (".env", ".env.*", ".vscode/")
+REQUIRED_IGNORES = {
+    ".env": {".env", ".env*"},
+    ".env.*": {".env.*", ".env*"},
+    ".vscode/": {".vscode/", ".vscode"},
+}
+LIFECYCLE_SCRIPTS = {"preinstall", "install", "postinstall", "prepare", "prepublish"}
+PRELOADED_NODE_FILE = re.compile(r"^\s*node\s+[^\s&|;-][^\s&|;]*\s*&&")
 ALLOWED_ENV_FILES = {".env.example", ".env.docker.example"}
 SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".mypy_cache", ".ruff_cache"}
 CODE_SUFFIXES = {
@@ -87,6 +94,20 @@ def tracked_files(root: Path) -> list[Path]:
         ]
 
 
+def package_problems(name: str, text: str) -> list[str]:
+    try:
+        scripts = json.loads(text).get("scripts", {})
+    except (ValueError, AttributeError):
+        return []
+    found = []
+    for key, command in scripts.items() if isinstance(scripts, dict) else []:
+        if key in LIFECYCLE_SCRIPTS:
+            found.append(f"{name}: `{key}` script runs automatically on install")
+        if isinstance(command, str) and PRELOADED_NODE_FILE.search(command):
+            found.append(f"{name}: `{key}` runs a local node file before the real command")
+    return found
+
+
 def read_text(path: Path) -> str | None:
     try:
         if path.stat().st_size > MAX_FILE_BYTES:
@@ -123,6 +144,8 @@ def scan(root: Path) -> list[str]:
                 problems.append(
                     f"{name}:{line}: runs tasks automatically when the folder is opened"
                 )
+        if path.name == "package.json":
+            problems.extend(package_problems(name, text))
         is_code = path.suffix.lower() in CODE_SUFFIXES
         for match in SPAWN_INTERPRETER.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
@@ -152,8 +175,8 @@ def scan(root: Path) -> list[str]:
         if ignore.is_file()
         else set()
     )
-    for entry in REQUIRED_IGNORES:
-        if entry not in ignored:
+    for entry, accepted in REQUIRED_IGNORES.items():
+        if not accepted & ignored:
             problems.append(f".gitignore: must list `{entry}`")
     return problems
 
