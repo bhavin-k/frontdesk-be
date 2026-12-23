@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import httpx
@@ -11,7 +12,7 @@ from langfuse import Langfuse
 from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
-from voice_agent.adapters.attempts import TERMINAL_STATUSES, Attempts
+from voice_agent.adapters.attempts import RECONNECT_MINIMUM_TIME, TERMINAL_STATUSES, Attempts
 from voice_agent.adapters.fake_call import run_fake_call
 from voice_agent.adapters.plivo import TERMINAL_CARRIER_STATES, DialRejected, Plivo
 from voice_agent.adapters.screenings import Screenings
@@ -56,9 +57,18 @@ class CallService(ABC):
             return
         if attempt.status != "queued":
             return
+        if attempt.attempt_kind == "reconnect":
+            deadline = await self.attempts.resume_deadline(attempt)
+            if deadline and datetime.now(UTC) + RECONNECT_MINIMUM_TIME >= deadline:
+                await self.attempts.finish(attempt, "disconnected")
+                return
         live = self.plivo is not None
         destination = india_phone(attempt.to_phone_e164, live=live)
         if live and destination not in self.settings.allowed_destinations():
+            logger.warning(
+                "screening_dial_blocked",
+                extra={"attempt_id": str(attempt.id), "reason": "destination_not_allowed"},
+            )
             await self.attempts.finish(attempt, "failed")
             return
         screening = await self.screenings.snapshot(attempt.tenant_id, attempt.screening_id)
@@ -72,6 +82,10 @@ class CallService(ABC):
                 config.grader_provider,
             }
             if any(self.voice.key(stored, provider) is None for provider in providers):
+                logger.warning(
+                    "screening_dial_blocked",
+                    extra={"attempt_id": str(attempt.id), "reason": "provider_key_missing"},
+                )
                 await self.attempts.finish(attempt, "failed")
                 return
             try:
@@ -83,6 +97,10 @@ class CallService(ABC):
         if not await self.attempts.reserve(attempt):
             current = await self.attempts.get(attempt.id)
             if current and current.status == "queued":
+                logger.warning(
+                    "screening_dial_blocked",
+                    extra={"attempt_id": str(attempt.id), "reason": "booking_unavailable"},
+                )
                 await self.attempts.finish(current, "failed")
             return
         if self.plivo is None:
@@ -152,7 +170,19 @@ class CallService(ABC):
         snapshot = await self.screenings.snapshot(attempt.tenant_id, attempt.screening_id)
         saved = await self.screenings.saved_progress(attempt)
         sequence = await self.screenings.next_sequence(attempt)
-        return ScreeningSession(attempt, snapshot, self.screenings, sequence, saved_progress=saved)
+        deadline = (
+            await self.attempts.resume_deadline(attempt)
+            if attempt.attempt_kind == "reconnect"
+            else None
+        )
+        return ScreeningSession(
+            attempt,
+            snapshot,
+            self.screenings,
+            sequence,
+            saved_progress=saved,
+            resume_deadline=deadline,
+        )
 
     @abstractmethod
     async def stream(self, websocket: WebSocket, attempt: Attempt, stream_id: str) -> None:

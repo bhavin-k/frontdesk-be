@@ -1,8 +1,10 @@
 from uuid import UUID, uuid4
 
+from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from recruitment.common.models.database import Connection, Row
+from recruitment.common.models.pagination import page_order, page_result
 from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.common.services.sarvam import data_part
 from recruitment.core.errors import AppError, ProviderError
@@ -22,7 +24,14 @@ from recruitment.modules.screening.schemas.question_sets import (
 )
 
 
-def read_question_sets(database: SharedDatabase, tenant: UUID, opening: UUID | None) -> Row:
+def read_question_sets(
+    database: SharedDatabase,
+    tenant: UUID,
+    opening: UUID | None,
+    limit: int = 50,
+    offset: int = 0,
+    query: str = "",
+) -> Row:
     with database.transaction() as connection:
         current = (
             connection.execute(
@@ -34,21 +43,58 @@ def read_question_sets(database: SharedDatabase, tenant: UUID, opening: UUID | N
             if opening
             else None
         )
-        rows = connection.execute(
-            """SELECT q.id,q.name,q.published_at,q.duration_minutes,
-                      count(i.position) AS question_count
+        rows = page_result(
+            connection,
+            sql.SQL("""SELECT q.id,q.name,q.published_at,q.duration_minutes,q.version,
+                      count(i.position) AS question_count,
+                      coalesce((SELECT jsonb_agg(jsonb_build_object(
+                                  'id',o.id,'title',o.title,'status',o.status)
+                                ORDER BY lower(o.title),o.id) FROM frontdesk.job_openings o
+                                WHERE o.tenant_id=q.tenant_id AND o.screening_question_set_id=q.id),
+                                '[]') AS openings
                FROM frontdesk.question_sets q
                JOIN frontdesk.question_set_items i
                  ON (i.tenant_id,i.question_set_id)=(q.tenant_id,q.id)
                WHERE q.tenant_id=%s AND q.published_at IS NOT NULL AND q.archived_at IS NULL
-               GROUP BY q.tenant_id,q.id ORDER BY q.published_at DESC,q.id LIMIT 50""",
-            (tenant,),
-        ).fetchall()
+                 AND (strpos(lower(q.name),lower(%s))>0 OR EXISTS (
+                     SELECT 1 FROM frontdesk.job_openings o WHERE o.tenant_id=q.tenant_id
+                     AND o.screening_question_set_id=q.id AND strpos(lower(o.title),lower(%s))>0))
+               GROUP BY q.tenant_id,q.id"""),
+            (tenant, query.strip(), query.strip()),
+            page_order("published_at", "desc"),
+            limit,
+            offset,
+        )
     return {
-        "items": rows,
+        **rows,
         "assigned": current["screening_question_set_id"] if current else None,
         "information_fields": current["screening_information_fields"] if current else [],
     }
+
+
+def question_set_details(database: SharedDatabase, tenant: UUID, question_set: UUID) -> Row:
+    with database.transaction() as connection:
+        row = connection.execute(
+            """SELECT id,name,duration_minutes,version,archived_at FROM frontdesk.question_sets
+               WHERE tenant_id=%s AND id=%s AND published_at IS NOT NULL""",
+            (tenant, question_set),
+        ).fetchone()
+        if row is None:
+            raise missing()
+        questions = connection.execute(
+            """SELECT q.prompt_text,q.category,q.rubric->'criteria' AS rubric,
+                      q.rubric->'source' AS source,
+                      i.required,i.allow_follow_up FROM frontdesk.question_set_items i
+               JOIN frontdesk.questions q ON (q.tenant_id,q.id)=(i.tenant_id,i.question_id)
+               WHERE i.tenant_id=%s AND i.question_set_id=%s ORDER BY i.position""",
+            (tenant, question_set),
+        ).fetchall()
+        openings = connection.execute(
+            """SELECT id,title,status FROM frontdesk.job_openings WHERE tenant_id=%s
+               AND screening_question_set_id=%s ORDER BY lower(title),id""",
+            (tenant, question_set),
+        ).fetchall()
+    return {**row, "questions": questions, "openings": openings}
 
 
 def configure_information(
@@ -100,11 +146,42 @@ def publish_questions(
     with database.transaction() as connection:
         lock(connection, f"phase2-tenant:{tenant}")
         actor = ensure_member(connection, identity)
+        set_key, version = uuid4(), 1
+        mapped_openings: set[UUID] = set()
+        if payload.replaces:
+            previous = connection.execute(
+                """SELECT set_key,version,archived_at FROM frontdesk.question_sets
+                   WHERE tenant_id=%s AND id=%s AND published_at IS NOT NULL FOR UPDATE""",
+                (tenant, payload.replaces),
+            ).fetchone()
+            if not previous:
+                raise missing()
+            if previous["archived_at"] is not None:
+                raise AppError(
+                    "QUESTION_BANK_UPDATED", "Open the latest question bank before editing.", 409
+                )
+            set_key, version = previous["set_key"], previous["version"] + 1
+            mapped_openings = {
+                row["id"]
+                for row in connection.execute(
+                    """SELECT id FROM frontdesk.job_openings WHERE tenant_id=%s AND
+                   screening_question_set_id=%s AND status IN ('draft','open')""",
+                    (tenant, payload.replaces),
+                ).fetchall()
+            }
         connection.execute(
             """INSERT INTO frontdesk.question_sets
-                  (tenant_id,id,name,authored_by_member_id,duration_minutes)
-               VALUES (%s,%s,%s,%s,%s)""",
-            (tenant, question_set, payload.name.strip(), actor, payload.duration_minutes),
+                  (tenant_id,id,name,authored_by_member_id,duration_minutes,set_key,version)
+               VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+            (
+                tenant,
+                question_set,
+                payload.name.strip(),
+                actor,
+                payload.duration_minutes,
+                set_key,
+                version,
+            ),
         )
         for position, question in enumerate(payload.questions, start=1):
             question_id = uuid4()
@@ -142,8 +219,16 @@ def publish_questions(
             (tenant, question_set),
         )
         if payload.opening_id:
-            assign(connection, tenant, payload.opening_id, question_set)
-    return {"id": question_set}
+            mapped_openings.add(payload.opening_id)
+        for opening_id in sorted(mapped_openings):
+            assign(connection, tenant, opening_id, question_set)
+        if payload.replaces:
+            connection.execute(
+                """UPDATE frontdesk.question_sets SET archived_at=now()
+                   WHERE tenant_id=%s AND id=%s""",
+                (tenant, payload.replaces),
+            )
+    return {"id": question_set, "version": version}
 
 
 def import_questions(

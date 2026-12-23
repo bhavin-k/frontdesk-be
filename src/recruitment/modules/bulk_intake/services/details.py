@@ -78,6 +78,10 @@ def save_details(
             raise AppError("INVALID_EXPERIENCE", "Relevant experience exceeds total experience.")
         if details.note.strip():
             saved["note"] = details.note.strip()
+        if details.current_city is not None:
+            saved["current_city"] = details.current_city.strip()
+        if details.current_state is not None:
+            saved["current_state"] = details.current_state.strip()
         updated = facts.model_copy(update={"email": email, "phone": phone, "name": name})
         if saved == (document.get("hr_details") or {}) and updated == facts:
             return {"revision_id": revision, "status": "ready"}

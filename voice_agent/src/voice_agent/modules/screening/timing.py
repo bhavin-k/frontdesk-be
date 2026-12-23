@@ -21,6 +21,10 @@ class ScreeningClock:
         self._call_deadline = (
             answered_monotonic + total_call_seconds if total_call_seconds is not None else None
         )
+        if session.resume_deadline:
+            self._call_deadline = self._bound_deadline(
+                monotonic() + (session.resume_deadline - datetime.now(UTC)).total_seconds()
+            )
         self.deadline = (
             self._call_deadline
             if self._call_deadline is not None

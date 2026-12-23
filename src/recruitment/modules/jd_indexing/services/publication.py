@@ -5,6 +5,7 @@ from psycopg.types.json import Jsonb
 from recruitment.common.models.database import Connection, Row
 from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.core.errors import AppError
+from recruitment.modules.audit.models.events import AuditEvent, append
 from recruitment.modules.bulk_intake.models.records import (
     enqueue,
     missing,
@@ -15,7 +16,7 @@ from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ens
 from recruitment.modules.cv_matching.adapters.embeddings import EMBEDDING_VERSION
 from recruitment.modules.cv_matching.models.match_runs import match_runs
 from recruitment.modules.document_processing.schemas.documents import DocumentFacts
-from recruitment.modules.jd_indexing.schemas.catalog import OpeningFormInput
+from recruitment.modules.jd_indexing.schemas.catalog import OpeningFormInput, OpeningStatusChange
 
 
 def data_payload(facts: DocumentFacts, pages: list[Row]) -> Row:
@@ -223,6 +224,7 @@ class JobIndex:
                 "title": row["title"],
                 "revision_id": row["id"],
                 "published": row["published_at"] is not None,
+                "opening_status": row["opening_status"],
                 "archived": row["opening_status"] == "archived",
                 "publication_job": publication,
                 "facts": facts,
@@ -233,6 +235,75 @@ class JobIndex:
                 "file_id": row["source_asset_id"],
                 "match_run": runs[0] if runs else None,
             }
+
+    def change_status(
+        self, identity: ActorIdentity, opening: UUID, payload: OpeningStatusChange
+    ) -> Row:
+        tenant, target = identity.tenant_id, payload.status
+        with self.database.transaction() as connection:
+            lock(connection, f"phase2-tenant:{tenant}")
+            lock(connection, f"phase2-opening:{tenant}:{opening}")
+            member = ensure_member(connection, identity)
+            row = current_job(connection, tenant, opening)
+            status = row["opening_status"]
+            if row["id"] != payload.revision_id:
+                raise AppError("STALE_JD", "Reload the latest JD revision.", 409)
+            if status not in {"open", "closed"}:
+                raise AppError(
+                    "OPENING_STATUS", "Publish the opening before changing its status.", 409
+                )
+            if target == status:
+                return {"opening_status": status}
+            if (
+                target == "closed"
+                and connection.execute(
+                    """SELECT 1 FROM frontdesk.screenings WHERE tenant_id=%s AND opening_id=%s
+                   AND status IN ('invited','booked','in_progress','awaiting_rebooking') LIMIT 1""",
+                    (tenant, opening),
+                ).fetchone()
+            ):
+                raise AppError(
+                    "OPENING_ACTIVE_SCREENINGS",
+                    "Finish or cancel the active screenings before closing this opening.",
+                    409,
+                )
+            connection.execute(
+                """UPDATE frontdesk.job_openings SET status=%s, updated_at=now()
+                   WHERE tenant_id=%s AND id=%s""",
+                (target, tenant, opening),
+            )
+            event = uuid4()
+            append(
+                connection,
+                AuditEvent(
+                    event,
+                    tenant,
+                    member,
+                    "opening.status_changed",
+                    "job_opening",
+                    opening,
+                    {"from": status, "to": target, "revision_id": str(row["id"])},
+                ),
+            )
+            if target == "open":
+                published = connection.execute(
+                    """SELECT id FROM frontdesk.job_revisions WHERE tenant_id=%s AND opening_id=%s
+                       AND is_searchable AND published_at IS NOT NULL""",
+                    (tenant, opening),
+                ).fetchone()
+                if published:
+                    enqueue(
+                        connection,
+                        tenant,
+                        "match_new_jd",
+                        f"reopen:{event}",
+                        {
+                            "action": "retrieve_jd",
+                            "revision": str(published["id"]),
+                            "rematch": True,
+                        },
+                    )
+            return {"opening_status": target}
 
     def revise(
         self,
@@ -249,6 +320,8 @@ class JobIndex:
             row = current_job(connection, tenant, opening)
             if row["opening_status"] == "archived":
                 raise AppError("DOCUMENT_ARCHIVED", "This job description has been archived.", 409)
+            if row["opening_status"] == "closed":
+                raise AppError("OPENING_CLOSED", "Reopen this opening before editing its JD.", 409)
             if row["id"] != revision:
                 raise AppError("STALE_JD", "Reload the latest JD revision.", 409)
             next_revision = uuid4()
@@ -289,6 +362,10 @@ class JobIndex:
             row = current_job(connection, tenant, opening)
             if row["opening_status"] == "archived":
                 raise AppError("DOCUMENT_ARCHIVED", "This job description has been archived.", 409)
+            if row["opening_status"] == "closed":
+                raise AppError(
+                    "OPENING_CLOSED", "Reopen this opening before publishing its JD.", 409
+                )
             if row["id"] != revision:
                 raise AppError("STALE_JD", "Reload the latest JD revision.", 409)
             if row["published_at"] is None:
@@ -353,7 +430,8 @@ def finish_publication(
         (search, vector, EMBEDDING_VERSION, tenant, revision),
     )
     connection.execute(
-        """UPDATE frontdesk.job_openings SET title=%s,status='open',
+        """UPDATE frontdesk.job_openings SET title=%s,
+           status=CASE WHEN status='closed' THEN status ELSE 'open' END,
            opened_at=coalesce(opened_at,now()),updated_at=now()
            WHERE tenant_id=%s AND id=%s""",
         (facts.title, tenant, opening),
@@ -361,7 +439,7 @@ def finish_publication(
     if row["source_asset_id"]:
         read_asset(connection, tenant, row["source_asset_id"])
         update_asset(connection, tenant, row["source_asset_id"], status="published")
-    if first and first["first"]:
+    if first and first["first"] and current["opening_status"] != "closed":
         enqueue(
             connection,
             tenant,

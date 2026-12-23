@@ -9,6 +9,7 @@ from recruitment.common.models.pagination import PageQuery
 from recruitment.common.services.observability import annotate
 from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.models.catalog import cv_revision, list_cvs
+from recruitment.modules.bulk_intake.models.summary import intake_metrics
 from recruitment.modules.bulk_intake.schemas.batch import (
     CandidateDetails,
     ConfirmIdentity,
@@ -36,6 +37,24 @@ def recent(filters: Annotated[PageQuery, Query()], hr: HR, feature: Feature) -> 
     return feature.batches.recent_page(hr.tenant_id, filters)
 
 
+def incoming_emails(hr: HR, feature: Feature) -> Row:
+    with feature.database.transaction() as connection:
+        items = connection.execute(
+            """SELECT m.id,m.from_address,m.subject,m.received_at,t.intake_status,
+                      m.template_data->>'intent' AS intent,
+                      CASE WHEN EXISTS (SELECT 1 FROM frontdesk.audit_events a
+                          WHERE a.tenant_id=m.tenant_id
+                            AND a.id::text=m.template_data->>'batch')
+                           THEN m.template_data->>'batch' END AS batch_id
+               FROM frontdesk.email_messages m
+               JOIN frontdesk.email_threads t ON (t.tenant_id,t.id)=(m.tenant_id,m.thread_id)
+               WHERE m.tenant_id=%s AND m.kind='application_intake'
+               ORDER BY m.received_at DESC,m.id DESC LIMIT 20""",
+            (hr.tenant_id,),
+        ).fetchall()
+    return {"items": items}
+
+
 def cv_catalog(filters: Annotated[CVCatalogQuery, Query()], hr: HR, feature: Feature) -> Row:
     with feature.database.transaction() as connection:
         return list_cvs(connection, hr.tenant_id, filters)
@@ -60,19 +79,11 @@ def rematch(revision: UUID, payload: RematchRequest, hr: HR, feature: Feature) -
 
 def summary(hr: HR, feature: Feature) -> Row:
     with feature.database.transaction() as connection:
-        row = connection.execute(
-            """SELECT count(*) FILTER (WHERE metadata->>'status'='draft') AS jd_drafts,
-                      count(*) FILTER (WHERE metadata->>'status'='identity_review')
-                          AS cv_confirmations
-               FROM frontdesk.assets
-               WHERE tenant_id=%s AND metadata ? 'phase2_batch' AND deleted_at IS NULL
-                 AND (retention_expires_at IS NULL OR retention_expires_at>now())""",
-            (hr.tenant_id,),
-        ).fetchone()
+        metrics = intake_metrics(connection, hr.tenant_id)
         runs = match_runs(connection, hr.tenant_id) + match_runs(connection, hr.tenant_id, cv=True)
     ready = feature.review.matches_page(hr.tenant_id, 1, 0)
     return {
-        **(row or {}),
+        **metrics,
         "ready_for_hr": ready["total"],
         "runs": runs,
         "review_threshold": REVIEW_THRESHOLD,

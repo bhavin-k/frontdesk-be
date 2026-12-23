@@ -1,7 +1,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Form, UploadFile
+from fastapi import Form, Query, UploadFile
 
 from recruitment.common.api.dependencies import HR, Feature
 from recruitment.common.models.database import Row
@@ -16,8 +16,21 @@ from recruitment.modules.screening.schemas.question_sets import (
 from recruitment.modules.screening.services import question_sets
 
 
-def read(hr: HR, feature: Feature, opening: UUID | None = None) -> Row:
-    return question_sets.read_question_sets(feature.database, hr.tenant_id, opening)
+def read(
+    hr: HR,
+    feature: Feature,
+    opening: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    q: Annotated[str, Query(max_length=120)] = "",
+) -> Row:
+    return question_sets.read_question_sets(
+        feature.database, hr.tenant_id, opening, limit, offset, q
+    )
+
+
+def detail(question_set: UUID, hr: HR, feature: Feature) -> Row:
+    return question_sets.question_set_details(feature.database, hr.tenant_id, question_set)
 
 
 def publish(payload: QuestionSetInput, hr: HR, feature: Feature) -> Row:

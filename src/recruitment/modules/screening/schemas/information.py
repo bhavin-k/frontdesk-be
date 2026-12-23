@@ -11,6 +11,7 @@ type InformationField = Literal[
     "full_name",
     "phone",
     "current_city",
+    "current_state",
     "notice_period",
     "expected_salary",
     "relocation",
@@ -29,4 +30,4 @@ class InformationAnswer(Contract):
 
 
 class InformationAnswers(Contract):
-    answers: list[InformationAnswer] = Field(max_length=7)
+    answers: list[InformationAnswer] = Field(max_length=8)

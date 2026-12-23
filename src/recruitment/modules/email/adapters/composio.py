@@ -198,6 +198,9 @@ class ComposioMailbox:
             mime["In-Reply-To"] = parent
             mime["References"] = parent
         mime.set_content(body)
+        from recruitment.modules.email.services.templates import frontdesk_email
+
+        mime.add_alternative(frontdesk_email(message["subject"], body), subtype="html")
         raw = urlsafe_b64encode(mime.as_bytes()).decode("ascii")
         data: Row = {"raw": raw}
         if not thread.startswith("pending:"):

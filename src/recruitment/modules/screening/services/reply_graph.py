@@ -12,6 +12,7 @@ import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from pydantic import Field
 
 from recruitment.common.models.database import Connection, Row
@@ -26,6 +27,12 @@ from recruitment.modules.email.adapters.composio import ComposioMailbox, mailer
 from recruitment.modules.email.adapters.outlook import read_reply
 from recruitment.modules.screening.schemas.information import InformationField
 from recruitment.modules.screening.services.booking_tokens import IST
+from recruitment.modules.screening.services.conversation_context import (
+    ConversationMemory,
+    message_context,
+    recent_history,
+    summarize_history,
+)
 from recruitment.modules.screening.services.information import (
     MAX_INFORMATION_FOLLOW_UPS,
     authored_reply,
@@ -47,11 +54,13 @@ type Intent = Literal[
     "question",
     "human",
     "details",
+    "irrelevant",
+    "manipulation",
+    "confirmation",
 ]
+MAX_IRRELEVANT_REPLIES = 3
 MAX_REPLY_CHARS = 12000
 MAX_RAW_MESSAGE = 2 * 1024 * 1024
-MAX_THREAD_CONTEXT = 8
-MAX_CONTEXT_CHARS = 1000
 MAX_JOB_CONTEXT = 12000
 
 
@@ -67,10 +76,17 @@ class ReplyState(TypedDict, total=False):
     job_quote: str | None
     return_on: str | None
     awaiting_details: bool
+    memory: ConversationMemory
 
 
 def record_screening_reply(
-    database: SharedDatabase, settings: Settings, tenant: UUID, mailbox: UUID, provider_id: str
+    database: SharedDatabase,
+    settings: Settings,
+    tenant: UUID,
+    mailbox: UUID,
+    provider_id: str,
+    *,
+    remote: Row | None = None,
 ) -> tuple[UUID, UUID] | None:
     with database.transaction() as connection:
         account = connection.execute(
@@ -81,54 +97,80 @@ def record_screening_reply(
     if not account:
         return None
     adapter = mailer(settings)
-    remote = (
-        read_reply(adapter, account, provider_id)
-        if account["provider"] == "outlook"
-        else read_gmail_reply(adapter, account, provider_id)
-    )
+    if remote is None:
+        remote = (
+            read_reply(adapter, account, provider_id)
+            if account["provider"] == "outlook"
+            else read_gmail_reply(adapter, account, provider_id)
+        )
     if not remote or not remote.get("threadId") or not remote.get("sender"):
         return None
     provider_id = remote["id"] or provider_id
-    sender = remote["sender"]
+    sender = remote["sender"].casefold()
     with database.transaction() as connection:
         lock(connection, f"phase2-tenant:{tenant}")
         screening = connection.execute(
-            """SELECT s.id,s.email_thread_id,s.booking_token_expires_at FROM frontdesk.screenings s
+            """SELECT s.id,s.email_thread_id,s.status FROM frontdesk.screenings s
                JOIN frontdesk.email_threads t ON (t.tenant_id,t.id)=(s.tenant_id,s.email_thread_id)
                JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
-               WHERE s.tenant_id=%s AND t.mailbox_id=%s AND t.provider_thread_id=%s AND c.email=%s
-                 AND s.status IN ('invited','booked','awaiting_rebooking','needs_recruiter')
+               WHERE s.tenant_id=%s AND t.mailbox_id=%s AND t.provider_thread_id=%s
+                 AND lower(c.email)=%s
                ORDER BY s.created_at DESC LIMIT 1""",
             (tenant, mailbox, remote["threadId"], sender),
         ).fetchone()
+        direct = screening is None
+        if direct and not remote.get("has_attachments"):
+            matches = connection.execute(
+                """SELECT s.id,s.email_thread_id,s.status
+                   FROM frontdesk.screenings s
+                   JOIN frontdesk.email_threads t
+                     ON (t.tenant_id,t.id)=(s.tenant_id,s.email_thread_id)
+                   JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
+                   JOIN frontdesk.applications a
+                     ON (a.tenant_id,a.id)=(s.tenant_id,s.application_id)
+                   WHERE s.tenant_id=%s AND t.mailbox_id=%s AND lower(c.email)=%s
+                     AND s.status IN
+                         ('invited','booked','awaiting_rebooking','in_progress','needs_recruiter')
+                     AND a.stage IN ('shortlisted','screening')
+                     AND NOT EXISTS (SELECT 1 FROM frontdesk.email_threads existing
+                         WHERE existing.tenant_id=s.tenant_id AND existing.mailbox_id=t.mailbox_id
+                           AND existing.provider_thread_id=%s) LIMIT 2""",
+                (tenant, mailbox, sender, remote["threadId"]),
+            ).fetchall()
+            if len(matches) == 1:
+                screening = matches[0]
         if not screening:
             return None
         record = connection.execute(
             """INSERT INTO frontdesk.email_messages (
                    tenant_id,id,thread_id,mailbox_id,direction,kind,provider_message_id,
                    internet_message_id,from_address,to_address,subject,body_text,
-                   delivery_status,received_at
-               ) VALUES (%s,%s,%s,%s,'inbound','candidate_reply',%s,%s,%s,%s,%s,%s,'received',now())
+                   delivery_status,received_at,template_data
+               ) VALUES (%s,%s,%s,%s,'inbound',%s,%s,%s,%s,%s,%s,%s,'received',
+                         coalesce(%s::timestamptz,now()),%s)
                ON CONFLICT (tenant_id,mailbox_id,provider_message_id) DO NOTHING RETURNING id""",
             (
                 tenant,
                 uuid4(),
                 screening["email_thread_id"],
                 mailbox,
+                "reply:in_call" if screening["status"] == "in_progress" else "candidate_reply",
                 provider_id,
                 (remote.get("internetMessageId") or "")[:250],
                 sender,
                 account["mailbox_address"],
                 remote["subject"][:250],
                 remote["content"][:MAX_REPLY_CHARS],
+                remote.get("received_at"),
+                Jsonb({"direct": direct}),
             ),
         ).fetchone()
         if not record:
             record = connection.execute(
                 """SELECT id FROM frontdesk.email_messages
-                   WHERE tenant_id=%s AND mailbox_id=%s AND provider_message_id=%s
-                     AND kind='candidate_reply'""",
-                (tenant, mailbox, provider_id),
+                   WHERE tenant_id=%s AND mailbox_id=%s AND provider_message_id=%s AND thread_id=%s
+                     AND (kind='candidate_reply' OR kind LIKE 'reply:%%')""",
+                (tenant, mailbox, provider_id, screening["email_thread_id"]),
             ).fetchone()
     return (screening["id"], record["id"]) if record else None
 
@@ -173,24 +215,38 @@ def handle_reply(
                 return None
             return connection.execute(
                 """SELECT m.body_text,j.description_text,m.thread_id,m.mailbox_id,m.created_at,
-                          %s::text[] AS information_pending
+                          %s::text[] AS information_pending,%s::jsonb AS information_answers,
+                          %s::text AS screening_status
                    FROM frontdesk.email_messages m
                    JOIN frontdesk.job_revisions j ON j.tenant_id=m.tenant_id AND j.id=%s
                    WHERE m.tenant_id=%s AND m.id=%s AND m.thread_id=%s AND m.mailbox_id=%s
-                     AND m.from_address=%s AND m.kind='candidate_reply'""",
+                     AND lower(m.from_address)=%s AND m.kind='candidate_reply'""",
                 (
                     thread["information_pending"],
+                    Jsonb(thread["information_answers"] or {}),
+                    thread["status"],
                     thread["job_revision_id"],
                     tenant,
                     message,
                     thread["email_thread_id"],
                     thread["mailbox_id"],
-                    thread["email"],
+                    thread["email"].casefold(),
                 ),
             ).fetchone()
 
     def guard(state: ReplyState) -> ReplyState:
         return {"allowed": guarded_reply() is not None}
+
+    def summarize_context(state: ReplyState) -> ReplyState:
+        reply = guarded_reply()
+        if not reply:
+            return {}
+        history = recent_history(database, tenant, message, reply)
+        return {
+            "memory": summarize_history(
+                database, sarvam, tenant, reply, history, state.get("memory")
+            )
+        }
 
     def classify(state: ReplyState) -> ReplyState:
         reply = guarded_reply()
@@ -201,21 +257,8 @@ def handle_reply(
                 "return_on": None,
                 "awaiting_details": False,
             }
-        with database.transaction() as connection:
-            history = connection.execute(
-                """SELECT direction,left(body_text,%s) AS body_text FROM frontdesk.email_messages
-                   WHERE tenant_id=%s AND thread_id=%s AND mailbox_id=%s AND created_at<%s
-                     AND delivery_status IN ('received','sent')
-                   ORDER BY created_at DESC,id DESC LIMIT %s""",
-                (
-                    MAX_CONTEXT_CHARS,
-                    tenant,
-                    reply["thread_id"],
-                    reply["mailbox_id"],
-                    reply["created_at"],
-                    MAX_THREAD_CONTEXT,
-                ),
-            ).fetchall()
+        history = recent_history(database, tenant, message, reply)
+        memory = state.get("memory")
         output = sarvam.generate(
             ReplyDecision,
             prompt("ats-screening-reply-v1.txt"),
@@ -223,9 +266,12 @@ def handle_reply(
                 data_part(
                     {
                         "reply": authored_reply(reply["body_text"]),
-                        "thread": list(reversed(history)),
+                        "conversation_summary": memory["summary"] if memory else "",
+                        "thread": message_context(list(reversed(history))),
                         "published_job": (reply["description_text"] or "")[:MAX_JOB_CONTEXT],
                         "requested_fields": reply["information_pending"],
+                        "collected_fields": reply["information_answers"],
+                        "booking_status": reply["screening_status"],
                     }
                 )
             ],
@@ -257,18 +303,57 @@ def handle_reply(
             receipt = connection.execute(
                 """UPDATE frontdesk.email_messages SET kind=%s
                    WHERE tenant_id=%s AND id=%s AND thread_id=%s AND mailbox_id=%s
-                     AND from_address=%s AND kind='candidate_reply'
-                   RETURNING internet_message_id""",
+                     AND lower(from_address)=%s AND kind='candidate_reply'
+                   RETURNING CASE WHEN template_data->>'direct'='true' THEN NULL
+                                  ELSE internet_message_id END AS internet_message_id""",
                 (
                     f"reply:{intent}",
                     tenant,
                     message,
                     thread["email_thread_id"],
                     thread["mailbox_id"],
-                    thread["email"],
+                    thread["email"].casefold(),
                 ),
             ).fetchone()
             if not receipt:
+                return {}
+            if intent in {"irrelevant", "manipulation"}:
+                count = connection.execute(
+                    """SELECT count(*) AS total FROM frontdesk.email_messages
+                       WHERE tenant_id=%s AND thread_id=%s AND direction='inbound'
+                         AND kind IN ('reply:irrelevant','reply:manipulation')""",
+                    (tenant, thread["email_thread_id"]),
+                ).fetchone()
+                if count and count["total"] >= MAX_IRRELEVANT_REPLIES:
+                    enqueue_message(
+                        connection,
+                        tenant,
+                        thread,
+                        f"flagged:{screening}",
+                        "We have paused automated recruitment follow-up because several replies "
+                        "were unrelated to this hiring process or attempted to interfere with it. "
+                        "Your application will be reviewed by the recruitment team.",
+                        parent=receipt["internet_message_id"],
+                    )
+                    connection.execute(
+                        """UPDATE frontdesk.screenings SET status='needs_recruiter',
+                                  handoff_reason='other',handoff_status='open',updated_at=now()
+                           WHERE tenant_id=%s AND id=%s""",
+                        (tenant, screening),
+                    )
+                    connection.execute(
+                        """UPDATE frontdesk.screening_bookings
+                           SET status='cancelled',cancelled_at=now()
+                           WHERE tenant_id=%s AND screening_id=%s AND status='booked'""",
+                        (tenant, screening),
+                    )
+                    connection.execute(
+                        """UPDATE frontdesk.call_attempts SET status='cancelled'
+                           WHERE tenant_id=%s AND screening_id=%s AND status='queued'""",
+                        (tenant, screening),
+                    )
+                return {}
+            if intent == "confirmation":
                 return {}
             if intent in {"booking", "reschedule", "question", "details"}:
                 connection.execute(
@@ -340,7 +425,8 @@ def handle_reply(
                     connection,
                     tenant,
                     thread,
-                    "reply_booking:" + str(message),
+                    ("reply_reschedule:" if intent == "reschedule" else "reply_booking:")
+                    + str(message),
                     content,
                     parent=receipt["internet_message_id"],
                 )
@@ -368,8 +454,8 @@ def handle_reply(
         )
         return apply_reply(state, answers)
 
-    def after_guard(state: ReplyState) -> Literal["classify", "end"]:
-        return "classify" if state.get("allowed") else "end"
+    def after_guard(state: ReplyState) -> Literal["summarize_context", "end"]:
+        return "summarize_context" if state.get("allowed") else "end"
 
     def after_classification(state: ReplyState) -> Literal["missing_information", "apply"]:
         if state.get("awaiting_details") and state.get("intent") in {
@@ -383,11 +469,15 @@ def handle_reply(
 
     graph = StateGraph(ReplyState)
     graph.add_node("guard", guard)
+    graph.add_node("summarize_context", summarize_context)
     graph.add_node("classify", classify)
     graph.add_node("missing_information", missing_information)
     graph.add_node("apply", apply)
     graph.add_edge(START, "guard")
-    graph.add_conditional_edges("guard", after_guard, {"classify": "classify", "end": END})
+    graph.add_conditional_edges(
+        "guard", after_guard, {"summarize_context": "summarize_context", "end": END}
+    )
+    graph.add_edge("summarize_context", "classify")
     graph.add_conditional_edges("classify", after_classification)
     graph.add_edge("missing_information", END)
     graph.add_edge("apply", END)
@@ -399,6 +489,10 @@ def handle_reply(
         row_factory=dict_row,
         options="-c search_path=ats_checkpoints,public",
     ) as connection:
+        # Serialize checkpoint updates for a screening across email workers.
+        connection.execute(
+            "SELECT pg_advisory_lock(hashtextextended(%s, 0))", (f"reply:{tenant}:{screening}",)
+        )
         graph.compile(checkpointer=PostgresSaver(connection)).invoke(
             {"allowed": False, "job_quote": None, "return_on": None},
             {"configurable": {"thread_id": f"{tenant}:{screening}"}},
@@ -412,6 +506,8 @@ def reply_allowed(thread: Row) -> bool:
         and thread["mailbox_status"] == "active"
         and thread["application_stage"] in {"shortlisted", "screening"}
         and thread["opening_status"] == "open"
+        and not thread["automation_paused_at"]
+        and thread["handoff_status"] != "open"
         and thread["status"] in {"invited", "booked", "awaiting_rebooking", "needs_recruiter"}
     )
 

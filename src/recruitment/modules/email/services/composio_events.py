@@ -7,7 +7,7 @@ import re
 from time import time
 
 from starlette.concurrency import run_in_threadpool
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 
 from recruitment.common.models.database import Row
 from recruitment.common.services.database import SharedDatabase
@@ -16,7 +16,7 @@ from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.models.records import enqueue
 from recruitment.modules.email.adapters.composio import INBOX_TRIGGERS
 
-MAX_WEBHOOK_BYTES = 256 * 1024
+MAX_WEBHOOK_BYTES = 16 * 1024 * 1024
 MAX_EVENT_SKEW = 300
 GMAIL_MESSAGE_ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 OUTLOOK_MESSAGE_ID = re.compile(r"^[A-Za-z0-9_+/=-]{1,1024}$")
@@ -86,10 +86,13 @@ async def receive(request: Request, database: SharedDatabase, settings: Settings
     if settings.composio_mode != "live" or not key or not key.get_secret_value():
         raise AppError("WEBHOOK_DISABLED", "The Composio webhook is unavailable.", 404)
     buffer = bytearray()
-    async for chunk in request.stream():
-        buffer.extend(chunk)
-        if len(buffer) > MAX_WEBHOOK_BYTES:
-            raise AppError("WEBHOOK_TOO_LARGE", "The event exceeds the size limit.", 413)
+    try:
+        async for chunk in request.stream():
+            buffer.extend(chunk)
+            if len(buffer) > MAX_WEBHOOK_BYTES:
+                raise AppError("WEBHOOK_TOO_LARGE", "The event exceeds the size limit.", 413)
+    except ClientDisconnect:
+        raise AppError("WEBHOOK_INCOMPLETE", "The notification was disconnected.", 400) from None
     payload = bytes(buffer)
     if not authenticated(
         payload,

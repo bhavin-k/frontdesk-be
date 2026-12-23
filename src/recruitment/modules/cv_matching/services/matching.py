@@ -127,7 +127,9 @@ def recruiter_details(row: Row) -> str:
 
 def compact(facts: DocumentFacts) -> Row:
     # Keep the original employment positions so the experience check can mark relevant intervals.
-    payload = facts.model_dump(mode="json", exclude={"name", "email", "phone"})
+    payload = facts.model_dump(
+        mode="json", exclude={"name", "email", "phone", "current_city", "current_state"}
+    )
     for item in payload["employment"]:
         item["responsibilities"] = item["responsibilities"][:8]
     return payload

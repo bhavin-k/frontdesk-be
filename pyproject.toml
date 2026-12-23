@@ -4,7 +4,6 @@ version = "0.1.0"
 description = "Tenant-isolated recruitment intake, matching and review"
 requires-python = ">=3.13,<3.14"
 dependencies = [
-    "alembic==1.20.1",
     "cryptography==50.0.2",
     "email-validator==2.3.0",
     "fastapi==0.162.0",
@@ -34,8 +33,6 @@ dependencies = [
 
 [project.scripts]
 recruitment-api = "recruitment.cli:api"
-recruitment-worker = "recruitment.cli:worker"
-recruitment-phase2-import = "recruitment.modules.bulk_intake.services.import_existing:main"
 recruitment-phase2-worker = "recruitment.modules.workflow.services.phase2_runner:main"
 
 [build-system]
@@ -47,8 +44,8 @@ packages = ["src/recruitment"]
 
 [tool.hatch.build.targets.sdist]
 include = [
-    "src/", "alembic/", "scripts/", "tests/", "docs/", "docker/", "README.md",
-    "alembic.ini", "compose.yml", "pyproject.toml", "uv.lock",
+    "src/", "database/", "scripts/", "tests/", "docs/", "docker/", "README.md",
+    "compose.yml", "pyproject.toml", "uv.lock",
     ".python-version", ".env.example", ".gitignore", ".gitattributes",
 ]
 

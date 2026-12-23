@@ -42,6 +42,8 @@ CATALOG = sql.SQL("""
                CASE WHEN o.status='open' THEN 'published' ELSE o.status END AS status,
                de.status AS deletion_status,
                j.published_at IS NULL AND o.status='open' AS has_draft,
+               j.extracted_data->'facts'->'minimum_months' AS minimum_months,
+               coalesce(j.extracted_data->'facts'->'skills','[]'::jsonb) AS skills,
                lower(concat_ws(' ',o.title,j.extracted_data->'facts'->>'title',
                        j.extracted_data->'facts'->>'roles',
                        j.extracted_data->'facts'->>'skills',
@@ -59,7 +61,7 @@ CATALOG = sql.SQL("""
         UNION ALL
         SELECT a.id,NULL::uuid,a.id,a.metadata->>'phase2_batch',a.original_filename,
                lower(a.original_filename),NULL::text,a.created_at,a.created_at,'archived',
-               de.status,false,lower(a.original_filename)
+               de.status,false,NULL::jsonb,'[]'::jsonb,lower(a.original_filename)
         FROM frontdesk.assets a
         LEFT JOIN frontdesk.workflow_jobs de ON de.tenant_id=a.tenant_id
           AND de.dedupe_key='phase2:purge-jd:' || a.id::text
@@ -69,7 +71,7 @@ CATALOG = sql.SQL("""
                           WHERE (j.tenant_id,j.source_asset_id)=(a.tenant_id,a.id))
     )
     SELECT id,revision_id,file_id,batch_id,name,date_added,updated_at,status,has_draft,
-           deletion_status,
+           deletion_status,minimum_months,skills,
            coalesce({title_family},{role_family},'other') AS category
     FROM source
     WHERE strpos(haystack,lower(%s))>0
@@ -108,6 +110,25 @@ def list_jobs(connection: Connection, tenant: UUID, filters: JobCatalogQuery) ->
         ).format(catalog=CATALOG),
         parameters,
     ).fetchall()
+    if filters.status != "archived":
+        statuses = connection.execute(
+            sql.SQL("""SELECT status,count(*) AS total FROM ({catalog}) AS jobs
+                       WHERE %s::text IS NULL OR category=%s GROUP BY status""").format(
+                catalog=CATALOG
+            ),
+            (
+                tenant,
+                tenant,
+                filters.q.strip(),
+                None,
+                None,
+                None,
+                None,
+                filters.category,
+                filters.category,
+            ),
+        ).fetchall()
+        page["statuses"] = {row["status"]: row["total"] for row in statuses}
     openings = [item["id"] for item in page["items"] if item["revision_id"]]
     if openings and filters.status != "archived":
         counts = connection.execute(

@@ -1,12 +1,8 @@
 from dataclasses import dataclass
 from uuid import UUID
 
-from psycopg.types.json import Jsonb
-from sqlalchemy import select
-
 from recruitment.common.models.database import Connection
 from recruitment.common.models.tenant import Tenant
-from recruitment.common.models.tenant_member import Member
 from recruitment.common.services.database import lock
 from recruitment.core.errors import AppError
 from recruitment.modules.auth.models.user import User
@@ -26,45 +22,41 @@ class ActorIdentity:
     role: str
 
 
-def legacy_identity(tenancy: TenancyService, actor: Principal, tenant_id: UUID) -> ActorIdentity:
+def recruiter_identity(tenancy: TenancyService, actor: Principal, tenant_id: UUID) -> ActorIdentity:
     with tenancy.scope(actor, tenant_id) as session:
         tenant = session.get(Tenant, tenant_id)
-        member = session.scalar(
-            select(Member).where(Member.tenant_id == tenant_id, Member.user_id == actor.user_id)
+        member = tenancy.membership(session, actor, tenant_id)
+        user = session.get(User, actor.user_id)
+        if not user or not tenant or member.role == "viewer":
+            raise AppError("FORBIDDEN", "Recruitment access is required.", 403)
+        return ActorIdentity(
+            tenant_id,
+            tenant.name,
+            tenant.timezone,
+            user.id,
+            user.name,
+            user.email,
+            member.id,
+            "admin" if member.role == "admin" else "recruiter",
         )
-        with tenancy.db.transaction(tenancy.db.auth) as auth_session:
-            user = auth_session.get(User, actor.user_id)
-            if not user or not tenant or not member or member.role == "viewer":
-                raise AppError("FORBIDDEN", "Recruitment access is required.", 403)
-            return ActorIdentity(
-                tenant_id,
-                tenant.name,
-                tenant.timezone,
-                user.id,
-                user.name,
-                user.email,
-                member.id,
-                "admin" if member.role == "admin" else "recruiter",
-            )
 
 
 def ensure_member(connection: Connection, identity: ActorIdentity) -> UUID:
     lock(connection, f"phase2-tenant:{identity.tenant_id}")
     tenant = connection.execute(
-        "SELECT name, settings FROM frontdesk.tenants WHERE id = %s", (identity.tenant_id,)
+        "SELECT status FROM frontdesk.tenants WHERE id = %s", (identity.tenant_id,)
     ).fetchone()
-    if tenant and tenant["settings"].get("legacy_tenant_id") != str(identity.tenant_id):
-        raise AppError("PHASE2_IDENTITY_COLLISION", "Review the shared tenant mapping.", 409)
+    if tenant and tenant["status"] != "active":
+        raise AppError("FORBIDDEN", "The workspace is inactive.", 403)
     if not tenant:
         connection.execute(
-            """INSERT INTO frontdesk.tenants (id, name, slug, timezone, settings)
-               VALUES (%s, %s, %s, %s, %s)""",
+            """INSERT INTO frontdesk.tenants (id, name, slug, timezone)
+               VALUES (%s, %s, %s, %s) ON CONFLICT (id) DO NOTHING""",
             (
                 identity.tenant_id,
                 identity.tenant_name,
                 f"recruitment-{identity.tenant_id}",
                 identity.timezone,
-                Jsonb({"legacy_tenant_id": str(identity.tenant_id)}),
             ),
         )
     connection.execute(
@@ -84,7 +76,7 @@ def ensure_member(connection: Connection, identity: ActorIdentity) -> UUID:
     )
     member = connection.execute(
         """SELECT id FROM frontdesk.tenant_members
-           WHERE tenant_id = %s AND user_id = %s AND active""",
+           WHERE tenant_id = %s AND user_id = %s AND active AND role <> 'viewer'""",
         (identity.tenant_id, identity.user_id),
     ).fetchone()
     if not member:

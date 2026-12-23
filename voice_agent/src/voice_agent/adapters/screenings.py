@@ -42,6 +42,7 @@ class QuestionGrade:
     answer_value: AnswerValue | None = None
     answer_date: date | None = None
     answered_at: datetime | None = None
+    validation_failed: bool = False
 
 
 QUESTION_FIELDS = (
@@ -94,19 +95,32 @@ class Screenings:
                     (tenant_id, screening_id),
                 )
             ).fetchall()
+            prior = await (
+                await conn.execute(
+                    """SELECT trace->'progress' AS progress FROM call_attempts
+                   WHERE (tenant_id,screening_id)=(%s,%s) AND ended_at IS NOT NULL
+                   ORDER BY ended_at,id""",
+                    (tenant_id, screening_id),
+                )
+            ).fetchall()
         if not record or not rows:
             raise ValueError("The screening fixture has no frozen questions.")
+        progress = {}
+        for attempt in prior:
+            for value in (attempt["progress"] or {}).values():
+                item = QuestionProgress.model_validate(value)
+                progress[item.position] = item
         return FrozenScreening.model_validate(
             {
                 "config": record["settings_snapshot"],
                 "language": record["language"],
                 "questions": [read_question(row) for row in rows],
-                "resolved_positions": {
-                    row["position"] for row in rows if row["answer_status"] != "unanswered"
-                },
+                "resolved_positions": set(progress)
+                | {row["position"] for row in rows if row["answer_status"] != "unanswered"},
                 "confirmed_positions": {
-                    row["position"] for row in rows if row["answer_status"] == "confirmed"
-                },
+                    position for position, item in progress.items() if item.status == "answered"
+                }
+                | {row["position"] for row in rows if row["answer_status"] == "confirmed"},
             }
         )
 
@@ -259,7 +273,8 @@ class Screenings:
                 await conn.execute(
                     """
                     SELECT id, answered_at, trace -> 'progress' AS progress,
-                        trace #> '{closure,late_evidence}' AS late_evidence
+                        trace #> '{closure,late_evidence}' AS late_evidence,
+                        trace #> '{closure,partial_answer}' AS partial_answer
                     FROM call_attempts
                     WHERE (tenant_id, screening_id) = (%s, %s) AND ended_at IS NOT NULL
                     ORDER BY ended_at DESC, id DESC
@@ -324,6 +339,19 @@ class Screenings:
                             **decision.model_dump(), question=question, attempt_id=row["id"]
                         )
                     )
+        for row in progress_rows:
+            if (partial := row["partial_answer"]) and (
+                question := pending.pop(partial["position"], None)
+            ):
+                resolved.append(
+                    ResolvedQuestion(
+                        position=question.position,
+                        question=question,
+                        attempt_id=row["id"],
+                        status="insufficient",
+                        evidence_turns=partial["evidence_turns"],
+                    )
+                )
         by_attempt: dict[UUID, list[TranscriptTurn]] = {}
         for turn in turns:
             attempt_id = UUID(str(turn.pop("attempt_id")))
@@ -402,7 +430,8 @@ class Screenings:
                 )
             await conn.execute(
                 """
-                UPDATE screenings SET grading_status = 'ready', grading_revision = 1,
+                UPDATE screenings SET grading_status = 'ready',
+                    grading_revision = grading_revision + 1,
                     grading_model = %s, grading_prompt_version = %s,
                     overall_score = %s, technical_score = %s, general_score = %s,
                     scored_count = %s, graded_at = now(), updated_at = now()

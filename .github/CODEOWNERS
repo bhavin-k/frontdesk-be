@@ -1,0 +1,8 @@
+# Files that can run code on a developer machine or in CI need an owner's review.
+/.github/ @bhavin-k
+/.githooks/ @bhavin-k
+/scripts/ @bhavin-k
+/pyproject.toml @bhavin-k
+/compose.yml @bhavin-k
+/docker/ @bhavin-k
+/.gitignore @bhavin-k

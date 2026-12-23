@@ -8,6 +8,7 @@ from recruitment.common.models.database import Row
 from recruitment.common.services.observability import annotate
 from recruitment.modules.bulk_intake.services.job_tracing import trace_recruiter_action
 from recruitment.modules.hr_review.schemas.decision import DecideMatch
+from recruitment.modules.hr_review.services.review import ScoreBand
 
 
 def matches(
@@ -21,6 +22,7 @@ def matches(
     jd: UUID | None = None,
     cv: UUID | None = None,
     run: UUID | None = None,
+    score_band: ScoreBand | None = None,
 ) -> Row:
     return feature.review.matches_page(
         hr.tenant_id,
@@ -32,6 +34,7 @@ def matches(
         jd=jd,
         cv=cv,
         run=run,
+        score_band=score_band,
     )
 
 

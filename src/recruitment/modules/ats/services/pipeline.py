@@ -5,6 +5,7 @@ from psycopg import sql
 from recruitment.common.models.database import Connection, Row
 from recruitment.common.models.pagination import page_result
 from recruitment.common.services.database import SharedDatabase, lock
+from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.ats.models.pipeline import PIPELINE, PIPELINE_FILTERS
 from recruitment.modules.ats.schemas.pipeline import ApplicationAction, PipelineQuery
@@ -12,6 +13,7 @@ from recruitment.modules.audit.models.events import AuditEvent, append
 from recruitment.modules.bulk_intake.models.records import missing
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.cv_matching.schemas.assessment import REVIEW_THRESHOLD
+from recruitment.modules.email.services.outcomes import queue_outcome
 from recruitment.modules.screening.services.information import authored_reply
 from recruitment.modules.screening.services.outreach import candidate_thread, enqueue_message
 
@@ -49,10 +51,21 @@ def pipeline(database: SharedDatabase, tenant: UUID, filters: PipelineQuery) -> 
                AND status IN ('draft','open') ORDER BY lower(title),id""",
             (tenant,),
         ).fetchall()
+        candidate = (
+            connection.execute(
+                """SELECT id,coalesce(full_name,'Candidate details needed') AS name
+                   FROM frontdesk.candidates WHERE tenant_id=%s AND id=%s
+                   AND (retention_expires_at IS NULL OR retention_expires_at>now())""",
+                (tenant, filters.candidate),
+            ).fetchone()
+            if filters.candidate
+            else None
+        )
     return {
         **results,
         "counts": {row["step"]: row["total"] for row in counts},
         "openings": openings,
+        "candidate": candidate,
     }
 
 
@@ -95,9 +108,11 @@ def application_details(database: SharedDatabase, tenant: UUID, application: UUI
                             AND starts_with(m.provider_message_id,'fake:') THEN 'captured'
                           ELSE m.delivery_status END,'direction',m.direction,
                           'subject',m.subject,'from',m.from_address,'to',m.to_address)
-                 FROM frontdesk.screenings s JOIN frontdesk.email_messages m
-                   ON (m.tenant_id,m.thread_id)=(s.tenant_id,s.email_thread_id)
-                 WHERE s.tenant_id=%s AND s.application_id=%s
+                 FROM frontdesk.email_messages m
+                 WHERE m.tenant_id=%s AND (m.template_data->>'application_id'=%s::text
+                   OR EXISTS (SELECT 1 FROM frontdesk.screenings s
+                      WHERE s.tenant_id=m.tenant_id AND s.email_thread_id=m.thread_id
+                        AND s.application_id=%s))
                  UNION ALL
                  SELECT b.id,'ats.booking',b.booked_at,NULL,
                         jsonb_build_object('action',b.status,'starts_at',b.starts_at)
@@ -105,16 +120,24 @@ def application_details(database: SharedDatabase, tenant: UUID, application: UUI
                    ON (b.tenant_id,b.screening_id)=(s.tenant_id,s.id)
                  WHERE s.tenant_id=%s AND s.application_id=%s
                ) SELECT * FROM application_events ORDER BY occurred_at DESC,id LIMIT 50""",
-            (tenant, application, tenant, application, tenant, application),
+            (tenant, application, tenant, application, application, tenant, application),
         ).fetchall()
         for event in events:
             if (event["after_data"] or {}).get("direction") == "inbound" and event["reason"]:
                 event["reason"] = authored_reply(event["reason"])
+        interview = connection.execute(
+            """SELECT after_data->>'interview_at' AS interview_at FROM frontdesk.audit_events
+               WHERE tenant_id=%s AND target_id=%s AND event_type='ats.application.action'
+                 AND after_data->>'action' IN ('interview','reschedule_interview')
+               ORDER BY occurred_at DESC,id DESC LIMIT 1""",
+            (tenant, application),
+        ).fetchone()
     combined = result.get("interview_score")
     return {
         **result,
         "interview_ready": combined is not None and combined > REVIEW_THRESHOLD,
         "events": events,
+        "interview_at": interview["interview_at"] if interview else None,
         "information_answers": details["information_answers"] if details else {},
         "screening_starts_at": details["screening_starts_at"] if details else None,
         "screening_consent_at": details["screening_consent_at"] if details else None,
@@ -124,7 +147,11 @@ def application_details(database: SharedDatabase, tenant: UUID, application: UUI
 
 
 def record_action(
-    database: SharedDatabase, identity: ActorIdentity, application: UUID, payload: ApplicationAction
+    database: SharedDatabase,
+    identity: ActorIdentity,
+    application: UUID,
+    payload: ApplicationAction,
+    settings: Settings | None = None,
 ) -> Row:
     tenant = identity.tenant_id
     with database.transaction() as connection:
@@ -132,7 +159,10 @@ def record_action(
         lock(connection, f"phase2-tenant:{tenant}")
         member = ensure_member(connection, identity)
         current = connection.execute(
-            """SELECT a.stage FROM frontdesk.applications a
+            """SELECT a.stage,EXISTS (
+                   SELECT 1 FROM frontdesk.screenings s WHERE s.tenant_id=a.tenant_id
+                     AND s.application_id=a.id AND s.status='completed'
+               ) AS completed_screening FROM frontdesk.applications a
                JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(a.tenant_id,a.candidate_id)
                WHERE a.tenant_id=%s AND a.id=%s
                  AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
@@ -141,7 +171,10 @@ def record_action(
         ).fetchone()
         if not current:
             raise missing()
-        data = {"action": payload.action}
+        data = {
+            "action": payload.action,
+            "interview_at": payload.interview_at.isoformat() if payload.interview_at else None,
+        }
         event = append(
             connection,
             AuditEvent(
@@ -159,8 +192,16 @@ def record_action(
             duplicate = connection.execute(
                 """SELECT id FROM frontdesk.audit_events WHERE tenant_id=%s AND id=%s
                    AND target_id=%s AND event_type='ats.application.action'
-                   AND after_data->>'action'=%s AND reason=%s""",
-                (tenant, payload.request_id, application, payload.action, payload.note.strip()),
+                   AND after_data->>'action'=%s AND reason=%s
+                   AND after_data->>'interview_at' IS NOT DISTINCT FROM %s""",
+                (
+                    tenant,
+                    payload.request_id,
+                    application,
+                    payload.action,
+                    payload.note.strip(),
+                    data["interview_at"],
+                ),
             ).fetchone()
             if duplicate is None:
                 raise AppError("IDEMPOTENCY_CONFLICT", "This action has already been used.", 409)
@@ -186,7 +227,34 @@ def record_action(
                     )
             elif payload.action == "reschedule":
                 reschedule(connection, tenant, application, payload.request_id)
+            elif payload.action == "reschedule_interview":
+                if stage != "interview" or settings is None:
+                    raise AppError(
+                        "INTERVIEW_UNAVAILABLE", "There is no human interview to reschedule.", 409
+                    )
+                queue_outcome(
+                    connection,
+                    settings,
+                    tenant,
+                    member,
+                    application,
+                    payload.request_id,
+                    payload.action,
+                    payload.note,
+                    payload.interview_at,
+                )
+                connection.execute(
+                    """UPDATE frontdesk.applications SET updated_at=now()
+                       WHERE tenant_id=%s AND id=%s""",
+                    (tenant, application),
+                )
             elif payload.action in {"interview", "reject"}:
+                if payload.action == "interview" and stage == "interview":
+                    raise AppError(
+                        "INTERVIEW_ALREADY_SCHEDULED",
+                        "Use Reschedule interview to change the interview time.",
+                        409,
+                    )
                 screenings = connection.execute(
                     """SELECT id,status FROM frontdesk.screenings WHERE tenant_id=%s
                        AND application_id=%s AND status IN
@@ -217,6 +285,22 @@ def record_action(
                         (tenant, active),
                     )
                 next_stage = "interview" if payload.action == "interview" else "rejected"
+                if settings and (
+                    payload.action == "interview"
+                    or stage in {"screened", "interview"}
+                    or current["completed_screening"]
+                ):
+                    queue_outcome(
+                        connection,
+                        settings,
+                        tenant,
+                        member,
+                        application,
+                        payload.request_id,
+                        payload.action,
+                        payload.note,
+                        payload.interview_at,
+                    )
                 connection.execute(
                     """UPDATE frontdesk.applications SET stage=%s,updated_at=now()
                        WHERE tenant_id=%s AND id=%s""",

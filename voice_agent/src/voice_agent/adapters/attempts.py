@@ -18,6 +18,7 @@ NO_ANSWER_RETRY_COUNT = 4
 RECONNECT_RETRY_COUNT = 3
 RECONNECT_DELAY = timedelta(seconds=15)
 NO_ANSWER_SPACING = timedelta(minutes=5)
+RECONNECT_MINIMUM_TIME = timedelta(seconds=30)
 GRADABLE_OUTCOMES = frozenset(
     {
         "completed",
@@ -123,21 +124,43 @@ class Attempts:
         return attempt_id
 
     async def get(self, attempt_id: UUID) -> Attempt | None:
-        """Look up an attempt scoped to the fixture tenant."""
+        """Look up a fixture attempt or an enabled shared ATS workspace attempt."""
         async with self.db.transaction() as conn:
             row = await (
                 await conn.execute(
                     """
                 SELECT a.id, a.tenant_id, a.screening_id, a.booking_id, a.to_phone_e164,
                     a.status, a.outcome, a.provider_call_id, a.provider_request_id, a.dialed_at,
-                    a.answered_at, a.ended_at
+                    a.answered_at, a.ended_at, a.attempt_kind
                 FROM call_attempts AS a JOIN tenants AS t ON t.id = a.tenant_id
-                WHERE a.id = %s AND (t.slug = %s OR (%s AND t.settings ? 'legacy_tenant_id'))
+                WHERE a.id = %s
+                  AND (t.slug = %s OR (%s AND t.slug = 'recruitment-' || t.id::text))
             """,
                     (attempt_id, FIXTURE_TENANT_SLUG, self.ats_enabled),
                 )
             ).fetchone()
         return Attempt.model_validate(row) if row else None
+
+    async def resume_deadline(self, attempt: Attempt) -> datetime | None:
+        async with self.db.transaction() as conn:
+            return await self.reconnect_deadline(conn, attempt)
+
+    async def reconnect_deadline(
+        self, conn: AsyncConnection[DictRow], attempt: Attempt
+    ) -> datetime | None:
+        row = await (
+            await conn.execute(
+                """SELECT least(b.ends_at, min(
+                    (a.trace#>>'{closure,screening_started_at}')::timestamptz
+                    + (a.trace#>>'{closure,duration_seconds}')::int * interval '1 second'
+                )) AS deadline
+               FROM screening_bookings b LEFT JOIN call_attempts a
+                 ON (a.tenant_id,a.booking_id)=(b.tenant_id,b.id) AND a.ended_at IS NOT NULL
+               WHERE (b.tenant_id,b.id)=(%s,%s) GROUP BY b.ends_at""",
+                (attempt.tenant_id, attempt.booking_id),
+            )
+        ).fetchone()
+        return row["deadline"] if row else None
 
     async def reserve(self, attempt: Attempt) -> bool:
         """Reserve the carrier side effect before making the network request."""
@@ -159,7 +182,8 @@ class Attempts:
                     AND consent_withdrawn_at IS NULL AND app.stage='screening'
                       AND app.automation_paused_at IS NULL
                     AND c.phone_e164=%s AND c.email_opt_out_at IS NULL
-                    AND (t.slug=%s OR (%s AND c.phone_confirmed_at IS NOT NULL))
+                    AND (t.slug=%s OR (%s AND t.slug='recruitment-' || t.id::text
+                         AND c.phone_confirmed_at IS NOT NULL))
                     FOR UPDATE OF b
             """,
                     (
@@ -250,6 +274,13 @@ class Attempts:
         }.get(outcome)
         if unknown:
             handoff = "delivery_unknown"
+        if closure and closure.get("reason") in {
+            CloseReason.OFF_TOPIC_LIMIT.value,
+            CloseReason.LANGUAGE_UNAVAILABLE.value,
+        }:
+            handoff = "other"
+        if partial:
+            closure = {**(closure or {}), "partial_answer": partial.model_dump(mode="json")}
         screening_status = (
             "needs_recruiter"
             if handoff
@@ -281,28 +312,6 @@ class Attempts:
             ).fetchone()
             if row is None:
                 return
-            if partial:
-                await conn.execute(
-                    """
-                    UPDATE screening_items SET answer_status = 'needs_review',
-                        answer_attempt_id = %s, answered_at = now(), evidence = %s,
-                        grade_reason = 'Call ended before the answer could be confirmed.'
-                    WHERE (tenant_id, screening_id, position) = (%s, %s, %s)
-                        AND answer_status = 'unanswered'
-                    """,
-                    (
-                        attempt.id,
-                        Jsonb(
-                            [
-                                {"attempt_id": str(attempt.id), "sequence_no": sequence}
-                                for sequence in partial.evidence_turns
-                            ]
-                        ),
-                        attempt.tenant_id,
-                        attempt.screening_id,
-                        partial.position,
-                    ),
-                )
             if recording:
                 await conn.execute(
                     """
@@ -350,10 +359,33 @@ class Attempts:
                 )
             if (
                 self.ats_enabled
-                and outcome in {"no_answer", "busy", "disconnected"}
+                and not handoff
+                and outcome in {"no_answer", "busy", "voicemail", "disconnected"}
                 and await self.retry_ats_call(conn, attempt, outcome)
             ):
                 return
+            if self.ats_enabled and outcome == "disconnected" and not handoff:
+                handoff, screening_status = "other", "needs_recruiter"
+            if partial:
+                await conn.execute(
+                    """UPDATE screening_items SET answer_status='needs_review',
+                           answer_attempt_id=%s,answered_at=now(),evidence=%s,
+                           grade_reason='Call ended before the answer could be confirmed.'
+                       WHERE (tenant_id,screening_id,position)=(%s,%s,%s)
+                         AND answer_status='unanswered'""",
+                    (
+                        attempt.id,
+                        Jsonb(
+                            [
+                                {"attempt_id": str(attempt.id), "sequence_no": sequence}
+                                for sequence in partial.evidence_turns
+                            ]
+                        ),
+                        attempt.tenant_id,
+                        attempt.screening_id,
+                        partial.position,
+                    ),
+                )
             await conn.execute(
                 """
                 UPDATE screenings SET status = %s, handoff_reason = %s,
@@ -368,9 +400,19 @@ class Attempts:
                     attempt.screening_id,
                 ),
             )
+            answered = row["answered_at"] is not None
+            if not answered and outcome == "disconnected":
+                previous = await (
+                    await conn.execute(
+                        """SELECT 1 FROM call_attempts WHERE tenant_id=%s AND booking_id=%s
+                       AND answered_at IS NOT NULL LIMIT 1""",
+                        (attempt.tenant_id, attempt.booking_id),
+                    )
+                ).fetchone()
+                answered = previous is not None
             booking_status = (
                 "no_answer"
-                if not row["answered_at"]
+                if not answered
                 else "cancelled"
                 if outcome == "consent_withdrawn"
                 else "completed"
@@ -394,7 +436,7 @@ class Attempts:
                 and closure.get("reason") == CloseReason.CANDIDATE_ENDED.value
                 and bool(closure.get("screening_started_at"))
             )
-            if row["answered_at"] and (outcome in GRADABLE_OUTCOMES or candidate_ended_screening):
+            if answered and (outcome in GRADABLE_OUTCOMES or candidate_ended_screening):
                 await enqueue(
                     conn,
                     attempt.tenant_id,
@@ -402,19 +444,19 @@ class Attempts:
                     f"grade:{attempt.screening_id}",
                     {"screening_id": str(attempt.screening_id)},
                 )
-            if self.ats_enabled and outcome in {"no_answer", "busy", "voicemail"}:
+            if self.ats_enabled and not handoff and outcome in {"no_answer", "busy", "voicemail"}:
                 await conn.execute(
                     """INSERT INTO workflow_jobs (tenant_id,job_type,dedupe_key,payload)
                        SELECT t.id,'screening_follow_up',%s,%s FROM tenants t
-                       WHERE t.id=%s AND t.settings ? 'legacy_tenant_id'
+                       WHERE t.id=%s AND t.slug='recruitment-' || t.id::text
                        ON CONFLICT (tenant_id,dedupe_key) DO NOTHING""",
                     (
-                        f"phase2:call-missed:{attempt.screening_id}",
+                        f"phase2:call-missed:{attempt.booking_id}",
                         Jsonb(
                             {
                                 "action": "screening_timer",
                                 "screening": str(attempt.screening_id),
-                                "kind": "call_missed",
+                                "kind": f"call_missed:{attempt.booking_id}",
                             }
                         ),
                         attempt.tenant_id,
@@ -439,7 +481,7 @@ class Attempts:
                JOIN applications a ON (a.tenant_id,a.id)=(s.tenant_id,s.application_id)
                JOIN candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
                WHERE b.tenant_id=%s AND b.id=%s AND b.status='booked'
-                 AND t.settings ? 'legacy_tenant_id' AND a.stage='screening'
+                 AND t.slug='recruitment-' || t.id::text AND a.stage='screening'
                  AND c.email_opt_out_at IS NULL AND b.consent_withdrawn_at IS NULL
                  AND b.consent_accepted_at IS NOT NULL
                FOR UPDATE OF b""",
@@ -453,10 +495,16 @@ class Attempts:
         scheduled = (
             now + RECONNECT_DELAY
             if reconnect
-            else max(now, row["starts_at"] + NO_ANSWER_SPACING * row["position"])
+            else max(
+                now + NO_ANSWER_SPACING, row["starts_at"] + NO_ANSWER_SPACING * row["position"]
+            )
         )
         if scheduled >= row["ends_at"]:
             return False
+        if reconnect:
+            deadline = await self.reconnect_deadline(conn, attempt)
+            if deadline is not None and scheduled + RECONNECT_MINIMUM_TIME >= deadline:
+                return False
         key = f"{kind}:{attempt.booking_id}:{row['position']}"
         retry = await (
             await conn.execute(

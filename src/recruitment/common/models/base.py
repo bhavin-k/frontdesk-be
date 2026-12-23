@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import (
     DateTime,
     ForeignKey,
+    MetaData,
     Text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -12,6 +13,7 @@ from recruitment.core.time import utcnow
 
 
 class Base(DeclarativeBase):
+    metadata = MetaData(schema="frontdesk")
     type_annotation_map = {str: Text()}
 
 

@@ -16,6 +16,8 @@ from voice_agent.modules.screening.contracts import ProposedGrades
 from voice_agent.modules.screening.trace import PRICE_DATE, sarvam_llm_cost
 
 T = TypeVar("T", bound=BaseModel)
+STRUCTURED_TIMEOUT_SECONDS = 35.0
+GRADING_TIMEOUT_SECONDS = 60.0
 
 
 class StructuredChoice(BaseModel):
@@ -91,7 +93,7 @@ class Sarvam:
         response = await self.client.post(
             "https://api.sarvam.ai/v2/chat/completions",
             headers=self.headers,
-            timeout=35.0,
+            timeout=GRADING_TIMEOUT_SECONDS if careful else STRUCTURED_TIMEOUT_SECONDS,
             json={
                 "model": model,
                 **({"reasoning_effort": reasoning} if reasoning is not None else {}),

@@ -21,6 +21,7 @@ router.add_api_route("/ats/mailbox/connect", outreach.connect_mailbox, methods=[
 router.add_api_route("/ats/mailbox/callback", outreach.finish_mailbox, methods=["POST"])
 router.add_api_route("/ats/mailbox/primary", outreach.select_mailbox, methods=["POST"])
 router.add_api_route("/ats/mailbox/disconnect", outreach.disconnect_mailbox, methods=["POST"])
+router.add_api_route("/ats/screenings", results.catalog, methods=["GET"])
 router.add_api_route(
     "/ats/screenings/{screening}/test-link", outreach.test_booking_link, methods=["GET"]
 )
@@ -32,12 +33,16 @@ router.add_api_route(
     "/ats/screenings/{screening}/attempts/{attempt}/audio", results.audio, methods=["GET"]
 )
 router.add_api_route(
+    "/ats/screenings/{screening}/attempts/{attempt}/waveform", results.waveform, methods=["GET"]
+)
+router.add_api_route(
     "/ats/screenings/{screening}/attempts/{attempt}/align",
     results.retry_alignment,
     methods=["POST"],
 )
 router.add_api_route("/ats/question-sets", question_sets.read, methods=["GET"])
 router.add_api_route("/ats/question-sets", question_sets.publish, methods=["POST"], status_code=201)
+router.add_api_route("/ats/question-sets/{question_set}", question_sets.detail, methods=["GET"])
 router.add_api_route("/ats/question-sets/import", question_sets.extract, methods=["POST"])
 router.add_api_route(
     "/ats/openings/{opening}/screening-information",

@@ -295,6 +295,43 @@ def test_post_call_extracts_typed_answer_from_candidate_evidence(
     assert grades[1].score == 100
 
 
+def test_text_grade_uses_cited_transcript_when_extraction_is_missing(
+    interview: ScreeningSession,
+) -> None:
+    question = interview.snapshot.questions[0].model_copy(update={"answer_type": "text"})
+    attempt = interview.attempt.id
+    answer = ConfirmedAnswer(
+        question=question, value=None, attempt_id=attempt, evidence_turn=2, evidence_turns=[2]
+    )
+    turn = TranscriptTurn(
+        sequence_no=2,
+        speaker="candidate",
+        spoken_at=datetime.now(UTC),
+        turn_text="I used a durable queue and an idempotency key.",
+    )
+    proposal = GradeProposal(
+        position=1,
+        status="answered",
+        awards=[90],
+        reason="Concrete approach.",
+        evidence_turns=[2],
+        answer_value=None,
+        answer_date=None,
+    )
+    grades = validate_grades([answer], {attempt: [turn]}, ProposedGrades(grades=[proposal]))
+    assert grades[0].score == 90
+    assert grades[0].answer_value == turn.turn_text
+    proposal.reason = "..."
+    placeholder = validate_grades([answer], {attempt: [turn]}, ProposedGrades(grades=[proposal]))
+    assert placeholder[0].score is None
+    assert placeholder[0].validation_failed
+    proposal.reason = "Concrete approach."
+    proposal.evidence_turns = [3]
+    invalid = validate_grades([answer], {attempt: [turn]}, ProposedGrades(grades=[proposal]))
+    assert invalid[0].score is None
+    assert invalid[0].validation_failed
+
+
 @pytest.mark.parametrize(
     ("reason", "language", "expected"),
     [

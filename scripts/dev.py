@@ -6,7 +6,8 @@ import sys
 
 from _environment import load_local_environment
 
-from recruitment.cli import api, worker
+from recruitment.cli import api
+from recruitment.modules.workflow.services.phase2_runner import main as worker
 
 
 def main() -> None:

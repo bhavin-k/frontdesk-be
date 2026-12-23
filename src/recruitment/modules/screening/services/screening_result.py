@@ -19,6 +19,12 @@ ATTEMPT_ASSET = """
     WHERE a.tenant_id=%s AND a.screening_id=%s
       AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
 """
+PLAYBACK_EVENTS = {
+    "screening_flow_tool_called",
+    "screening_progress_recorded",
+    "screening_call_ended",
+}
+PLAYBACK_EVENT_FIELDS = {"event", "at", "action", "question_position", "resolution", "outcome"}
 
 
 def screening_result(database: SharedDatabase, tenant: UUID, screening: UUID) -> Row:
@@ -37,7 +43,8 @@ def screening_result(database: SharedDatabase, tenant: UUID, screening: UUID) ->
         if not summary:
             raise missing()
         attempts = connection.execute(
-            f"""SELECT a.id,a.status,a.outcome,a.answered_at,a.ended_at,
+            f"""SELECT a.id,a.status,a.outcome,a.answered_at,a.ended_at,a.dialed_at,
+                       a.attempt_number,a.attempt_kind,
                        f.id IS NOT NULL AS audio_available
                 {ATTEMPT_ASSET} ORDER BY a.created_at,a.id""",
             (tenant, screening),
@@ -53,7 +60,8 @@ def screening_result(database: SharedDatabase, tenant: UUID, screening: UUID) ->
 
 def attempt(connection: Connection, tenant: UUID, screening: UUID, attempt_id: UUID) -> Row:
     row = connection.execute(
-        f"""SELECT a.id,a.status,a.answered_at,f.object_key {ATTEMPT_ASSET} AND a.id=%s""",
+        f"""SELECT a.id,a.status,a.answered_at,a.ended_at,a.trace,f.object_key
+            {ATTEMPT_ASSET} AND a.id=%s""",
         (tenant, screening, attempt_id),
     ).fetchone()
     if not row:
@@ -61,7 +69,26 @@ def attempt(connection: Connection, tenant: UUID, screening: UUID, attempt_id: U
     return row
 
 
-def transcript(database: SharedDatabase, tenant: UUID, screening: UUID, attempt_id: UUID) -> Row:
+def playback_events(trace: Row) -> list[Row]:
+    """Expose the audio markers without sharing diagnostic logs or provider details."""
+    live = trace.get("live", trace)
+    if not isinstance(live, dict) or not isinstance(live.get("events"), list):
+        return []
+    return [
+        {key: value for key, value in event.items() if key in PLAYBACK_EVENT_FIELDS}
+        for event in live["events"]
+        if isinstance(event, dict) and event.get("event") in PLAYBACK_EVENTS
+    ]
+
+
+def transcript(
+    database: SharedDatabase,
+    tenant: UUID,
+    screening: UUID,
+    attempt_id: UUID,
+    *,
+    role: str,
+) -> Row:
     with database.transaction() as connection:
         row = attempt(connection, tenant, screening, attempt_id)
         turns = connection.execute(
@@ -83,6 +110,10 @@ def transcript(database: SharedDatabase, tenant: UUID, screening: UUID, attempt_
         "id": row["id"],
         "audio_available": row["object_key"] is not None,
         "turns": turns,
+        "answered_at": row["answered_at"],
+        "ended_at": row["ended_at"],
+        "timeline_events": playback_events(row["trace"]),
+        **({"trace": row["trace"]} if role == "admin" else {}),
         "timing_status": job["status"] if job else "unavailable",
     }
 

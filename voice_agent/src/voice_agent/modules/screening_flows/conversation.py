@@ -376,6 +376,13 @@ class Conversation:
         action = IdentityCheck.model_validate(args)
         if not self.session.confirm_opening(OpeningConfirmation(gate="identity")):
             return await self._repeat_opening(args)
+        if self.session.attempt.attempt_kind == "reconnect":
+            continuation = (
+                "हमारी पिछली कॉल बीच में कट गई थी। आइए वहीं से जारी रखते हैं।"
+                if self.session.hindi
+                else "Our previous call was interrupted. Let's continue where we left off."
+            )
+            return self._say_at(Node.CONSENT, f"{continuation} {self.session.consent_prompt()}")
         acknowledgement = _complete_line(action.acknowledgement) or (
             "जी, पुष्टि के लिए धन्यवाद।" if self.session.hindi else "Great, thanks for confirming."
         )

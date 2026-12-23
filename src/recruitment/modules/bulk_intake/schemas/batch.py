@@ -42,6 +42,8 @@ class CandidateDetails(Contract):
     name: str | None = Field(default=None, min_length=1, max_length=200, pattern=r"\S")
     email: EmailStr | None = None
     phone: str | None = Field(default=None, max_length=40)
+    current_city: str | None = Field(default=None, max_length=160, pattern=r"\S")
+    current_state: str | None = Field(default=None, max_length=160, pattern=r"\S")
     total_months: int | None = Field(default=None, ge=0, le=960)
     relevant_months: int | None = Field(default=None, ge=0, le=960)
     job_revision_id: UUID | None = None

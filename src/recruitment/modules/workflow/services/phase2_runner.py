@@ -14,6 +14,7 @@ from recruitment.core.logging import configure_provider_logging
 from recruitment.modules.cv_matching.models.embedding_refresh import queue_legacy_embeddings
 from recruitment.modules.document_processing.adapters.conversion import GotenbergConverter
 from recruitment.modules.document_processing.adapters.documents import ClamAVScanner
+from recruitment.modules.email.services.gmail_polling import schedule as schedule_gmail
 from recruitment.modules.email.services.outlook_polling import POLL_SECONDS, schedule
 from recruitment.modules.phase2 import Phase2
 from recruitment.modules.workflow.adapters.streams import StreamDispatch
@@ -48,7 +49,7 @@ def main() -> None:
         settings.langfuse_environment or settings.environment,
     )
     refresh_scheduled = False
-    next_outlook_poll = 0.0
+    next_mailbox_poll = 0.0
     dispatch = (
         StreamDispatch(feature.database, settings.redis_url.get_secret_value())
         if settings.redis_url
@@ -71,10 +72,11 @@ def main() -> None:
                         if (
                             "email" in queues
                             and settings.composio_mode == "live"
-                            and time.monotonic() >= next_outlook_poll
+                            and time.monotonic() >= next_mailbox_poll
                         ):
                             schedule(feature.database)
-                            next_outlook_poll = time.monotonic() + POLL_SECONDS
+                            schedule_gmail(feature.database)
+                            next_mailbox_poll = time.monotonic() + POLL_SECONDS
                         extra = ("screening",) if "files" in queues else ()
                         dispatch.publish_due(*queues, *extra)
                         busy = any(

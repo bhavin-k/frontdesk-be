@@ -1,5 +1,6 @@
 """Assess recorded answers independently of the live call's progress decisions."""
 
+from asyncio import Semaphore, gather
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -26,6 +27,8 @@ from voice_agent.modules.screening.scoring import PRECISION, calculate_scores
 from voice_agent.prompts.loader import frozen_prompt
 
 type Evidence = dict[UUID, list[TranscriptTurn]]
+MAX_ANSWER_VALUE_CHARS = 4000
+MAX_CONCURRENT_GRADE_RETRIES = 4
 
 
 class GradeProvider(Protocol):
@@ -111,6 +114,7 @@ def unscored_answer(
         source_attempt_id=answer.attempt_id,
         status=status or "needs_review",
         answered_at=turns[-1].spoken_at if turns else None,
+        validation_failed=status is None,
     )
 
 
@@ -142,6 +146,11 @@ def validate_grades(
                 unscored_answer(answer, candidates, "Grader cited a missing or non-candidate turn.")
             )
             continue
+        if not any(character.isalnum() for character in proposal.reason) or (
+            proposal.reason.casefold().strip(" .") in {"no explanation provided", "n/a", "none"}
+        ):
+            result.append(unscored_answer(answer, candidates, "Grader returned no explanation."))
+            continue
         if proposal.status != "answered":
             if proposal.awards or proposal.answer_value is not None or proposal.answer_date:
                 result.append(
@@ -154,8 +163,17 @@ def validate_grades(
             continue
         value = proposal.answer_value if answer.value is None else answer.value
         if answer.value is None:
+            if question.answer_type == "text" and (
+                not isinstance(value, str)
+                or not value.strip()
+                or len(value) > MAX_ANSWER_VALUE_CHARS
+            ):
+                # The cited transcript already establishes a usable free-text answer.
+                value = "\n".join(turn.turn_text for turn in selected)[:MAX_ANSWER_VALUE_CHARS]
             value_is_valid = (
-                isinstance(value, str) and bool(value.strip()) and len(value) <= 4000
+                isinstance(value, str)
+                and bool(value.strip())
+                and len(value) <= MAX_ANSWER_VALUE_CHARS
                 if question.answer_type == "text"
                 else type(value) is int
                 if question.answer_type == "integer"
@@ -346,13 +364,20 @@ async def grade(
     """Grade after finalization with the pinned model and prompt version."""
     snapshot = await store.snapshot(job.tenant_id, screening_id)
     config = snapshot.config
-    provider = await select_provider(config.grader_provider)
+    repair_with_glm = job.payload.get("repair_grader") == "glm5.3"
+    provider_name: ProviderName = "sarvam" if repair_with_glm else config.grader_provider
+    reasoning: ReasoningEffort | None = "high" if repair_with_glm else config.grader_reasoning
+    provider = await select_provider(provider_name)
+    if repair_with_glm and provider is None:
+        raise GradeOutputError("GLM regrading provider is unavailable.")
     prompt = frozen_prompt("grade_screening", config.prompt_versions)
     answers, turns, progress, times = await store.evidence(job.tenant_id, screening_id)
     pending, unscored = classify_progress(progress, turns)
     answers += pending
     call_times_ist = local_call_times(answers, turns, times)
-    model = config.models["grader"] if provider else "fixture-grader"
+    model = (
+        "glm5.3" if repair_with_glm else config.models["grader"] if provider else "fixture-grader"
+    )
     proposals = ProposedGrades(grades=[])
     trace = None
     if answers and provider:
@@ -362,29 +387,60 @@ async def grade(
             model,
             prompt,
             grading_input(answers, turns, windows, config.joining_policy, call_times_ist),
-            provider_name=config.grader_provider,
-            reasoning=config.grader_reasoning,
+            provider_name=provider_name,
+            reasoning=reasoning,
         )
-        returned = {proposal.position for proposal in proposals.grades}
-        missing = [answer for answer in answers if answer.question.position not in returned]
-        if missing:
-            positions = {answer.question.position for answer in missing}
-            try:
-                extra, retry_trace = await propose_grades(
-                    provider,
-                    model,
-                    prompt,
-                    grading_input(missing, turns, windows, config.joining_policy, call_times_ist),
-                    provider_name=config.grader_provider,
-                    reasoning=config.grader_reasoning,
-                    retry=True,
+        initial = validate_grades(answers, turns, proposals)
+        invalid = {item.position: item.reason for item in initial if item.validation_failed}
+        if invalid:
+            retry_answers = [answer for answer in answers if answer.question.position in invalid]
+            positions = set(invalid)
+            semaphore = Semaphore(MAX_CONCURRENT_GRADE_RETRIES)
+            retry_prompt = prompt + (
+                "\nFor this single-question validation retry, explain the points with concrete "
+                "candidate evidence, never placeholders. Copy the exact sequence numbers from "
+                "allowed_evidence_turns. Do not use list indices or agent turns."
+            )
+
+            async def retry_answer(
+                answer: ConfirmedAnswer,
+            ) -> tuple[ProposedGrades, dict[str, object]]:
+                data = grading_input(
+                    [answer], turns, windows, config.joining_policy, call_times_ist
                 )
-                proposals.grades.extend(
-                    proposal for proposal in extra.grades if proposal.position in positions
-                )
-            except (HTTPError, ValidationError) as exc:
-                retry_trace = {"error_type": type(exc).__name__}
-            trace["missing_questions_retry"] = {"positions": sorted(positions), **retry_trace}
+                data["validation_feedback"] = invalid[answer.question.position]
+                async with semaphore:
+                    try:
+                        return await propose_grades(
+                            provider,
+                            model,
+                            retry_prompt,
+                            data,
+                            provider_name=provider_name,
+                            reasoning=reasoning,
+                            retry=True,
+                        )
+                    except (HTTPError, ValidationError) as exc:
+                        return ProposedGrades(grades=[]), {"error_type": type(exc).__name__}
+
+            retries = await gather(*(retry_answer(answer) for answer in retry_answers))
+            retry_traces = {}
+            for answer, (extra, retry_trace) in zip(retry_answers, retries, strict=True):
+                position = answer.question.position
+                retry_traces[str(position)] = retry_trace
+                if not validate_grades([answer], turns, extra)[0].validation_failed:
+                    proposals.grades = [
+                        item for item in proposals.grades if item.position != position
+                    ] + [item for item in extra.grades if item.position == position]
+            trace_key = (
+                "missing_questions_retry"
+                if all(reason.startswith("Grader did not return") for reason in invalid.values())
+                else "invalid_questions_retry"
+            )
+            trace[trace_key] = {
+                "positions": sorted(positions),
+                **(retries[0][1] if len(retries) == 1 else {"questions": retry_traces}),
+            }
     elif answers:
         proposals = ProposedGrades(
             grades=[

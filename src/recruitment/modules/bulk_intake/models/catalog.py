@@ -26,14 +26,38 @@ ACCEPTED_OPENINGS = sql.SQL("""
                   AND m.resume_revision_id=r.id AND m.job_revision_id=j.id)
 """)
 
+LOCATION_FIELDS = sql.SQL("""
+    coalesce(nullif(btrim(r.extracted_data->'hr_details'->>'current_city'),''),
+             nullif(btrim(location.answers->>'current_city'),''),
+             nullif(btrim(r.extracted_data->'candidate_note_answers'->>'current_city'),''),
+             nullif(btrim(r.extracted_data->'facts'->>'current_city'),''),
+             nullif(btrim(a.metadata->'facts'->>'current_city'),'')) AS city,
+    coalesce(nullif(btrim(r.extracted_data->'hr_details'->>'current_state'),''),
+             nullif(btrim(r.extracted_data->'candidate_note_answers'->>'current_state'),''),
+             nullif(btrim(r.extracted_data->'facts'->>'current_state'),''),
+             nullif(btrim(a.metadata->'facts'->>'current_state'),'')) AS state
+""")
+
+LOCATION_JOIN = sql.SQL("""
+    LEFT JOIN LATERAL (
+        SELECT s.information_answers AS answers FROM frontdesk.screenings s
+        WHERE s.tenant_id=c.tenant_id AND s.candidate_id=c.id
+          AND nullif(btrim(s.information_answers->>'current_city'),'') IS NOT NULL
+        ORDER BY s.updated_at DESC,s.id LIMIT 1
+    ) location ON true
+""")
+
 CV_CATALOG = sql.SQL("""
     SELECT a.id,a.metadata->>'phase2_batch' AS batch_id,
            a.original_filename AS filename,a.created_at AS date_added,
+           CASE WHEN a.metadata->'email_source'->>'sender' IS NOT NULL
+                THEN 'email' ELSE 'upload' END AS source,
            coalesce(c.full_name,nullif(a.metadata->'facts'->>'name',''),
                     a.original_filename) AS name,
            a.metadata->>'status' AS status,a.metadata->>'code' AS code,
            a.metadata->'facts'->>'title' AS title,r.id AS revision_id,
            coalesce(r.is_searchable,false) AS indexed,
+           {location_fields},
            CASE WHEN a.metadata ? 'facts' THEN array_remove(ARRAY[
              CASE WHEN c.full_name IS NULL THEN 'Name' END,
              CASE WHEN c.email IS NULL THEN 'Email' END,
@@ -55,23 +79,29 @@ CV_CATALOG = sql.SQL("""
     LEFT JOIN frontdesk.workflow_jobs de ON de.tenant_id=a.tenant_id
       AND de.dedupe_key='phase2:purge-cv:' || a.id::text
     LEFT JOIN LATERAL ({accepted}) accepted ON true
+    {location_join}
     WHERE a.tenant_id=%s AND a.kind='cv' AND a.metadata ? 'phase2_batch'
       AND a.deleted_at IS NULL AND (a.retention_expires_at IS NULL OR a.retention_expires_at>now())
       AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
+      AND a.metadata->>'status' IS DISTINCT FROM 'duplicate'
       AND (%s::text IS NULL OR a.metadata->>'status'=%s)
       AND (%s::text='archived' OR a.metadata->>'status' IS DISTINCT FROM 'archived')
       AND strpos(lower(concat_ws(' ',c.full_name,a.original_filename,
             a.metadata->'facts'->>'name',a.metadata->'facts'->>'title',
             a.metadata->'facts'->>'roles',a.metadata->'facts'->>'skills')),lower(%s))>0
-""").format(accepted=ACCEPTED_OPENINGS)
+""").format(
+    accepted=ACCEPTED_OPENINGS, location_fields=LOCATION_FIELDS, location_join=LOCATION_JOIN
+)
 
 
 def list_cvs(connection: Connection, tenant: UUID, filters: CVCatalogQuery) -> Row:
     return page_result(
         connection,
-        sql.SQL("SELECT * FROM ({}) cv WHERE NOT %s OR cardinality(missing_details)>0").format(
-            CV_CATALOG
-        ),
+        sql.SQL("""SELECT * FROM ({}) cv
+                    WHERE (NOT %s OR cardinality(missing_details)>0)
+                    AND (%s::text IS NULL OR source=%s)
+                    AND strpos(lower(coalesce(city,'')),lower(%s))>0
+                    AND strpos(lower(coalesce(state,'')),lower(%s))>0""").format(CV_CATALOG),
         (
             tenant,
             filters.status,
@@ -79,6 +109,10 @@ def list_cvs(connection: Connection, tenant: UUID, filters: CVCatalogQuery) -> R
             filters.status,
             filters.q.strip(),
             filters.needs_details,
+            filters.source,
+            filters.source,
+            filters.city.strip(),
+            filters.state.strip(),
         ),
         page_order("name" if filters.sort == "name" else "date_added", filters.direction),
         filters.limit,
@@ -92,9 +126,12 @@ def cv_revision(connection: Connection, tenant: UUID, revision: UUID) -> Row:
                   a.metadata->>'phase2_batch' AS batch_id,a.metadata->>'status' AS status,
                   r.extracted_data->'facts' || jsonb_build_object(
                       'name',c.full_name,'email',c.email) AS facts,r.is_searchable AS indexed,
-                    r.extracted_data->>'candidate_notes' AS candidate_notes,
+                  r.extracted_data->>'candidate_notes' AS candidate_notes,
+                  r.extracted_data->>'secondary_email' AS secondary_email,
+                  r.extracted_data->'email_source' AS email_source,
                     r.extracted_data->'hr_details' AS hr_details,
                     r.extracted_data->'candidate_note_answers' AS candidate_note_answers,
+                  {location_fields},
                   c.email IS NULL AS contact_needed,
                   coalesce(accepted.openings,'[]') AS accepted,
                   coalesce(jsonb_array_length(r.extracted_data->'pages'),0) AS page_count
@@ -104,9 +141,10 @@ def cv_revision(connection: Connection, tenant: UUID, revision: UUID) -> Row:
              AND a.deleted_at IS NULL
              AND (a.retention_expires_at IS NULL OR a.retention_expires_at>now())
            LEFT JOIN LATERAL ({accepted}) accepted ON true
+           {location_join}
            WHERE r.tenant_id=%s AND r.id=%s AND r.extracted_data ? 'facts'
              AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())""").format(
-            accepted=ACCEPTED_OPENINGS
+            accepted=ACCEPTED_OPENINGS, location_fields=LOCATION_FIELDS, location_join=LOCATION_JOIN
         ),
         (tenant, revision),
     ).fetchone()

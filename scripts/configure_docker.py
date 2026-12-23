@@ -13,7 +13,7 @@ from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKER_ENV = ROOT / ".env.docker"
-ROLES = ("API", "AUTH", "WORKER", "DISPATCHER")
+ROLES = ("AUTH",)
 DATABASE_PASSWORDS = (
     "FRONTDESK_POSTGRES_PASSWORD",
     "FRONTDESK_PHASE2_PASSWORD",
@@ -134,6 +134,9 @@ def main() -> None:
             "RECRUITMENT_SCREENING_EMAIL_LIMIT_PER_HOUR",
             "RECRUITMENT_MAILBOX_PROVIDER_MODE",
             "RECRUITMENT_ENABLED_MAILBOX_METHODS",
+            "RECRUITMENT_DB_API_PASSWORD",
+            "RECRUITMENT_DB_WORKER_PASSWORD",
+            "RECRUITMENT_DB_DISPATCHER_PASSWORD",
         }:
             del settings[field]
     settings.setdefault("FRONTDESK_AUTH_SIGNING_KEY", secrets.token_urlsafe(32))

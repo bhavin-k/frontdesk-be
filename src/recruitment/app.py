@@ -23,27 +23,15 @@ from recruitment.common.services.sqlalchemy_database import Database
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
 from recruitment.core.logging import configure_provider_logging
-from recruitment.modules.alerts.routes import alerts
 from recruitment.modules.ats.routes import router as ats_router
 from recruitment.modules.auth.routes import auth
 from recruitment.modules.auth.services.auth import AuthService
 from recruitment.modules.bulk_intake.routes import router as bulk_router
-from recruitment.modules.candidates.services.candidates import CandidateService
-from recruitment.modules.careers.routes import careers
-from recruitment.modules.company.routes import company_services, tenants, workspace
+from recruitment.modules.company.routes import tenants
 from recruitment.modules.company.services.tenancy import TenancyService
-from recruitment.modules.dashboard.routes import analytics, dashboard, search
-from recruitment.modules.dashboard.services.overview import OverviewService
-from recruitment.modules.document_processing.adapters.file_storage import PostgresFileStorage
 from recruitment.modules.hr_review.routes import router as phase2_review_router
-from recruitment.modules.intake.routes import intake, recruitment
-from recruitment.modules.intake.services.recruitment import RecruitmentService
-from recruitment.modules.interviews.routes import interviews
 from recruitment.modules.jd_indexing.routes import router as jd_index_router
-from recruitment.modules.openings.routes import opening_routes
-from recruitment.modules.openings.services.openings import OpeningService
 from recruitment.modules.phase2 import Phase2
-from recruitment.modules.ranking.routes import ranking
 from recruitment.modules.screening.routes import screening
 
 
@@ -101,15 +89,7 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
     db = Database(settings)
     providers = providers or Providers.from_settings(settings)
     tenancy = TenancyService(db)
-    services = Container(
-        db,
-        AuthService(db, settings),
-        tenancy,
-        RecruitmentService(tenancy, providers, PostgresFileStorage, settings),
-        CandidateService(tenancy),
-        OverviewService(tenancy),
-        OpeningService(tenancy, providers),
-    )
+    services = Container(AuthService(db, settings), tenancy)
     phase2 = Phase2.configured(settings, providers.scanner, providers.converter)
 
     @asynccontextmanager
@@ -136,10 +116,7 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
             try:
                 await run_in_threadpool(shutdown, telemetry)
             finally:
-                try:
-                    providers.close()
-                finally:
-                    db.dispose()
+                db.dispose()
 
     app = FastAPI(
         title="Frontdesk API",
@@ -204,14 +181,8 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
 
     @app.get("/health/ready", tags=["Health"])
     def ready() -> dict[str, str]:
-        for engine in (db.api, db.auth, db.worker, db.dispatcher):
-            with db.transaction(engine) as session:
-                session.execute(text("SELECT 1"))
-        with db.transaction(db.api) as session:
-            session.execute(text("SELECT match_result FROM role_assessments LIMIT 0"))
-            session.execute(text("SELECT id FROM screening_requests LIMIT 0"))
-            session.execute(text("SELECT mailbox_connection_id FROM screening_threads LIMIT 0"))
-            session.execute(text("SELECT id FROM mail_attachment_uploads LIMIT 0"))
+        with db.transaction(db.auth) as session:
+            session.execute(text("SELECT id FROM frontdesk.auth_sessions LIMIT 0"))
         if phase2.database.enabled:
             with phase2.database.transaction() as connection:
                 connection.execute("SELECT id FROM assets LIMIT 0")
@@ -223,20 +194,7 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
     }
     for router in (
         auth.router,
-        dashboard.router,
         tenants.router,
-        recruitment.router,
-        opening_routes.router,
-        intake.router,
-        workspace.router,
-        careers.router,
-        careers.public,
-        company_services.router,
-        interviews.router,
-        analytics.router,
-        ranking.router,
-        search.router,
-        alerts.router,
         bulk_router,
         jd_index_router,
         phase2_review_router,

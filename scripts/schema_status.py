@@ -1,58 +1,25 @@
-"""Read-only check: compare the configured database with the tables the code expects.
+"""Inspect the configured shared Frontdesk database without modifying it."""
 
-Run from the backend folder: uv run --frozen python scripts/schema_status.py
-It reads backend/.env, connects with the worker role and changes nothing.
-"""
-
-from sqlalchemy import create_engine, pool, text
-
-from recruitment.common.models.registry import MODEL_METADATA
+from recruitment.common.services.database import SharedDatabase
 from recruitment.core.config import Settings
 
 
 def main() -> None:
-    settings = Settings()  # type: ignore[call-arg]
-    engine = create_engine(
-        settings.worker_database_url.get_secret_value(),
-        poolclass=pool.NullPool,
-        hide_parameters=True,
-    )
-    missing_tables: list[str] = []
-    missing_columns: list[str] = []
-    with engine.connect() as connection:
-        try:
-            revision = connection.scalar(text("SELECT version_num FROM alembic_version"))
-            print(f"Database revision: {revision}")
-        except Exception:
-            connection.rollback()
-            print("Database revision: not readable with the worker role")
-        # One catalogue query instead of a round trip per table (remote databases are slow).
+    settings = Settings.model_validate({})
+    database = SharedDatabase(settings.phase2_database_url, local_docker=settings.local_docker)
+    with database.transaction() as connection:
         rows = connection.execute(
-            text(
-                "SELECT c.relname, a.attname FROM pg_class c "
-                "JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public' "
-                "LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 "
-                "AND NOT a.attisdropped WHERE c.relkind IN ('r', 'p')"
-            )
-        )
-        present: dict[str, set[str]] = {}
-        for table_name, column_name in rows:
-            present.setdefault(table_name, set()).add(column_name)
-    for table in sorted(MODEL_METADATA.tables.values(), key=lambda t: t.name):
-        if table.name not in present:
-            missing_tables.append(table.name)
-            continue
-        missing_columns.extend(
-            f"{table.name}.{column.name}"
-            for column in table.columns
-            if column.name not in present[table.name]
-        )
-    engine.dispose()
-    print(f"Tables checked: {len(MODEL_METADATA.tables)}")
-    print("Missing tables:", ", ".join(missing_tables) or "none")
-    print("Missing columns:", ", ".join(missing_columns) or "none")
-    if missing_tables or missing_columns:
-        print("The database is behind the code. Apply the pending migrations (see docs).")
+            """SELECT schemaname,count(*) AS tables FROM pg_tables
+               WHERE schemaname IN ('frontdesk','public','ats_checkpoints')
+               GROUP BY schemaname ORDER BY schemaname"""
+        ).fetchall()
+        for row in rows:
+            print(f"{row['schemaname']}: {row['tables']} tables")
+        legacy = connection.execute(
+            "SELECT EXISTS (SELECT FROM pg_tables WHERE schemaname='public') AS present"
+        ).fetchone()
+        if legacy and legacy["present"]:
+            raise RuntimeError("The obsolete public recruitment tables are still installed.")
 
 
 if __name__ == "__main__":

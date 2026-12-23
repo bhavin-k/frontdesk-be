@@ -100,8 +100,21 @@ class ScreeningSession:
         sequence: int = 1,
         *,
         saved_progress: list[QuestionProgress] | None = None,
+        resume_deadline: datetime | None = None,
     ) -> None:
         self.attempt, self.snapshot, self.store = attempt, snapshot, store
+        self.resume_deadline = resume_deadline
+        self.resume_duration = (
+            max(
+                1,
+                min(
+                    snapshot.config.duration_seconds,
+                    int((resume_deadline - datetime.now(UTC)).total_seconds()),
+                ),
+            )
+            if resume_deadline
+            else None
+        )
         self.phase = Phase.IDENTITY
         self._saved_progress = {item.position: item for item in saved_progress or ()}
         self.resolved = snapshot.resolved_positions | self._saved_progress.keys()
@@ -431,7 +444,8 @@ class ScreeningSession:
     def consent_prompt(self) -> str:
         """Disclose what will be captured before asking to proceed."""
         config = self.snapshot.config
-        minutes, remainder = divmod(config.duration_seconds, SECONDS_PER_MINUTE)
+        duration = self.resume_duration or config.duration_seconds
+        minutes, remainder = divmod(duration, SECONDS_PER_MINUTE)
         if remainder:
             amount, english_unit, hindi_unit = config.duration_seconds, "seconds", "सेकंड"
         else:

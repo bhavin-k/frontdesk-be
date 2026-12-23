@@ -1,4 +1,4 @@
-"""Access the locked Frontdesk namespace without changing legacy SQLAlchemy bindings."""
+"""Access the shared Frontdesk schema for recruitment and screening."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager

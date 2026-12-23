@@ -14,8 +14,6 @@ RUN uv sync --locked --no-dev --no-install-project
 COPY src/ ./src/
 RUN uv sync --locked --no-dev --no-editable
 
-COPY alembic.ini ./
-COPY alembic/ ./alembic/
 COPY config/ ./config/
 COPY database/ ./database/
 COPY scripts/ ./scripts/

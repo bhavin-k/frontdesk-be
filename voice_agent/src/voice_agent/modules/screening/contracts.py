@@ -140,6 +140,7 @@ class Attempt(Contract):
     booking_id: UUID
     to_phone_e164: str
     status: str
+    attempt_kind: Literal["initial", "no_answer_retry", "reconnect"] = "initial"
     outcome: Outcome | None = None
     provider_call_id: str | None = None
     provider_request_id: str | None = None
@@ -243,8 +244,12 @@ class GradeProposal(Contract):
         description="Assess the transcript independently. Use answered for usable partial credit."
     )
     awards: list[int]
-    reason: ShortText
-    evidence_turns: list[int]
+    reason: ShortText = Field(
+        description="Explain the awarded points using specific candidate evidence."
+    )
+    evidence_turns: list[int] = Field(
+        description="Exact sequence numbers from allowed_evidence_turns."
+    )
     answer_value: AnswerValue | None = Field(
         description=(
             "When extract_answer is true, extract a typed value from the candidate's transcript. "

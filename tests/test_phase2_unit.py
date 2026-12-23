@@ -1,9 +1,12 @@
 import base64
 import hmac
 import json
+import struct
+import wave
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from time import time
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pymupdf
@@ -30,6 +33,7 @@ from recruitment.modules.cv_matching.services.matching import facts_for, verify_
 from recruitment.modules.document_processing.adapters.documents import PDF
 from recruitment.modules.document_processing.schemas.documents import (
     DocumentFacts,
+    DocumentPage,
     Employment,
     Evidence,
 )
@@ -44,8 +48,88 @@ from recruitment.modules.email.services.composio_events import authenticated
 from recruitment.modules.hr_review.services.evidence_review import evidence_review
 from recruitment.modules.screening.schemas.information import InformationAnswer, InformationAnswers
 from recruitment.modules.screening.schemas.question_sets import ImportedQuestions
-from recruitment.modules.screening.services import booking
+from recruitment.modules.screening.services import booking, screening_result
 from recruitment.modules.screening.services.information import authored_reply, verified_answers
+from recruitment.modules.screening.services.recording_waveform import recording_waveform
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_vision_transcription_checks_page_coverage_before_accepting(complete, monkeypatch):
+    model = SarvamDocuments(None, 1)
+    calls = []
+
+    def provider(endpoint, body):
+        calls.append((endpoint, body))
+        if endpoint == "chat/completions":
+            assert "response_format" not in body
+            text = (
+                "Candidate name"
+                if body["reasoning_effort"] == "low"
+                else "Candidate name\nBuilt REST APIs"
+            )
+            return {"choices": [{"finish_reason": "stop", "message": {"content": text}}]}
+        omitted = body["state"]["transcription"] == "Candidate name" or not complete
+        return {"answers": {"omissions": {"noul": int(omitted)}}}
+
+    monkeypatch.setattr(model, "post", provider)
+    page = DocumentPage(number=1, image="data:image/jpeg;base64,fictional")
+    if complete:
+        assert model.transcribe(page, "Transcribe page.").text == "Candidate name\nBuilt REST APIs"
+    else:
+        with pytest.raises(ProviderError, match="INCOMPLETE_TRANSCRIPTION"):
+            model.transcribe(page, "Transcribe page.")
+    assert [
+        body["reasoning_effort"] for endpoint, body in calls if endpoint == "chat/completions"
+    ] == ["low", "high"]
+
+
+@pytest.mark.parametrize("role", ["admin", "recruiter", "manager"])
+def test_screening_transcript_diagnostics_are_admin_only(monkeypatch, role):
+    database = MagicMock()
+    connection = database.transaction.return_value.__enter__.return_value
+    connection.execute.return_value.fetchall.return_value = []
+    connection.execute.return_value.fetchone.return_value = {"status": "succeeded"}
+    attempt = uuid4()
+    marker = {
+        "event": "screening_flow_tool_called",
+        "at": "2026-12-21T07:38:10Z",
+        "action": "confirm_answer",
+    }
+    trace = {
+        "live": {
+            "events": [{**marker, "latency_ms": 100}, {"event": "pipecat_metric"}],
+            "cost": {"subtotal": 1},
+        },
+        "grading": {"provider_request_id": "private"},
+    }
+    monkeypatch.setattr(
+        screening_result,
+        "attempt",
+        lambda *_: {
+            "id": attempt,
+            "object_key": None,
+            "answered_at": None,
+            "ended_at": None,
+            "trace": trace,
+        },
+    )
+    response = screening_result.transcript(database, uuid4(), uuid4(), attempt, role=role)
+    assert response["timeline_events"] == [marker]
+    assert ("trace" in response) == (role == "admin")
+    if role == "admin":
+        assert response["trace"] == trace
+
+
+def test_recording_waveform_uses_separate_audio_channels(tmp_path):
+    path = tmp_path / "fictional.wav"
+    frames = [(12000, 0)] * 80 + [(0, 15000)] * 80 + [(0, 0)] * 80
+    with wave.open(str(path), "wb") as audio:
+        audio.setparams((2, 2, 8000, 0, "NONE", ""))
+        audio.writeframes(b"".join(struct.pack("<hh", *frame) for frame in frames))
+    result = recording_waveform(path)
+    assert [track["speaker"] for track in result["tracks"]] == ["candidate", "agent"]
+    assert [track["active_percent"] for track in result["tracks"]] == [33, 33]
+    assert result["quiet_percent"] == 33
 
 
 def test_temporary_screening_slot_is_available_only_for_the_configured_application():
@@ -535,3 +619,56 @@ def test_outlook_read_reply_checks_recipient_and_returns_graph_conversation(monk
     result = read_reply(adapter, {"mailbox_address": "recruiting@example.com"}, "message")
     assert result["sender"] == "candidate@example.com"
     assert result["threadId"] == "conversation"
+
+
+def test_incoming_gmail_attachment_and_email_html(monkeypatch):
+    from base64 import urlsafe_b64encode
+
+    from recruitment.modules.email.adapters.incoming import (
+        attachments,
+        download,
+        read_message,
+    )
+    from recruitment.modules.email.services.templates import frontdesk_email
+
+    adapter = ComposioMailbox("fictional", fake=False)
+    mailbox = {"provider": "gmail", "mailbox_address": "hr@example.com"}
+    encoded = urlsafe_b64encode(b"PDF!").decode()
+    responses = iter(
+        [
+            {
+                "id": "message",
+                "threadId": "thread",
+                "labelIds": ["INBOX"],
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Candidate <sender@example.com>"},
+                        {"name": "To", "value": "hr@example.com"},
+                        {"name": "Subject", "value": "CV"},
+                    ],
+                    "parts": [
+                        {"mimeType": "text/plain", "body": {"data": "Q1YgYXR0YWNoZWQu"}},
+                        {
+                            "mimeType": "application/pdf",
+                            "filename": "resume.pdf",
+                            "body": {"size": 4, "attachmentId": "attachment"},
+                        },
+                    ],
+                },
+            },
+            {"data": encoded},
+        ]
+    )
+    monkeypatch.setattr(adapter, "gmail", lambda *args, **kwargs: next(responses))
+    message = read_message(adapter, mailbox, "message")
+    assert message["sender"] == "sender@example.com"
+    assert message["content"] == "CV attached."
+    attachment = attachments(adapter, mailbox, message)[0]
+    assert download(adapter, mailbox, message, attachment) == b"PDF!"
+    with pytest.raises(ProviderError, match="FILE_SIZE"):
+        download(adapter, mailbox, message, {"size": 10 * 1024 * 1024 + 1, "name": "too-big.pdf"})
+    html = frontdesk_email(
+        "Interview <script>", "Hello <candidate>\n\nhttps://example.com/screening-booking/abc"
+    )
+    assert "&lt;script&gt;" in html and "&lt;candidate&gt;" in html
+    assert "Choose your screening time" in html and "Frontdesk" in html

@@ -41,13 +41,10 @@ class Settings(BaseSettings):
 
     environment: Literal["development", "test", "production"] = "development"
     local_docker: bool = False
-    database_url: SecretStr
     auth_database_url: SecretStr
     auth_signing_key: SecretStr | None = None
     google_client_id: str = ""
     google_client_secret: SecretStr = SecretStr("")
-    worker_database_url: SecretStr
-    dispatcher_database_url: SecretStr
     provider_mode: Literal["real", "fake"] = "real"
     usage_rates_inr: dict[str, ModelRate] = Field(default_factory=dict, max_length=100)
     usage_monthly_budget_inr: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -179,22 +176,22 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def phase2_uses_local_postgres(self) -> "Settings":
         if self.phase2_database_url:
-            urls = (
-                self.phase2_database_url,
-                self.database_url,
-                self.auth_database_url,
-                self.worker_database_url,
-                self.dispatcher_database_url,
+            urls = tuple(
+                urlsplit(url.get_secret_value())
+                for url in (
+                    self.phase2_database_url,
+                    self.auth_database_url,
+                )
             )
             if any(
-                not is_local_postgres_host(
-                    urlsplit(url.get_secret_value()).hostname, local_docker=self.local_docker
-                )
+                not is_local_postgres_host(url.hostname, local_docker=self.local_docker)
                 for url in urls
             ):
                 raise ValueError(
-                    "Phase 2 requires local PostgreSQL for intake and legacy services."
+                    "Frontdesk requires local PostgreSQL for intake and authentication."
                 )
+            if len({(url.port or 5432, url.path) for url in urls}) != 1:
+                raise ValueError("Authentication and intake must use the same Frontdesk database.")
         return self
 
     def llm_key(self) -> SecretStr | None:

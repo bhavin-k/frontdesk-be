@@ -11,7 +11,11 @@ from recruitment.modules.bulk_intake.services.identity import ensure_member
 from recruitment.modules.bulk_intake.services.job_tracing import trace_recruiter_action
 from recruitment.modules.document_processing.schemas.documents import Contract, DocumentFacts
 from recruitment.modules.jd_indexing.models.catalog import list_jobs
-from recruitment.modules.jd_indexing.schemas.catalog import JobCatalogQuery, OpeningFormInput
+from recruitment.modules.jd_indexing.schemas.catalog import (
+    JobCatalogQuery,
+    OpeningFormInput,
+    OpeningStatusChange,
+)
 
 
 class Publish(Contract):
@@ -34,6 +38,10 @@ def create_opening(payload: OpeningFormInput, hr: HR, feature: Feature) -> Row:
 
 def draft(opening: UUID, hr: HR, feature: Feature) -> Row:
     return feature.jobs.draft(hr.tenant_id, opening)
+
+
+def change_status(opening: UUID, payload: OpeningStatusChange, hr: HR, feature: Feature) -> Row:
+    return feature.jobs.change_status(hr, opening, payload)
 
 
 def revise(opening: UUID, request: Revise, hr: HR, feature: Feature) -> Row:

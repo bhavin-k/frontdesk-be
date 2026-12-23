@@ -25,6 +25,7 @@ from recruitment.modules.bulk_intake.models.records import read_asset, update_as
 from recruitment.modules.bulk_intake.services.archive import purge_document
 from recruitment.modules.bulk_intake.services.candidates import register_cv
 from recruitment.modules.bulk_intake.services.job_tracing import trace_job
+from recruitment.modules.candidates.models.profiles import normalize_phone
 from recruitment.modules.cv_matching.adapters.embeddings import SarvamEmbeddings
 from recruitment.modules.cv_matching.models.embedding_refresh import (
     legacy_embedding_source,
@@ -42,11 +43,12 @@ from recruitment.modules.cv_matching.services.matching import (
     search_content,
 )
 from recruitment.modules.document_processing.services.processor import DocumentProcessor, normalized
+from recruitment.modules.email.services.gmail_polling import sync as sync_gmail
+from recruitment.modules.email.services.intake_graph import process_incoming
 from recruitment.modules.email.services.outlook_polling import sync
 from recruitment.modules.jd_indexing.schemas.catalog import JobNotes
 from recruitment.modules.jd_indexing.services.publication import create_draft, finish_publication
 from recruitment.modules.screening.services.information import extract_answers
-from recruitment.modules.screening.services.reply_graph import handle_reply, record_screening_reply
 from recruitment.modules.screening.services.screening_mail_jobs import (
     MailDeferred,
     ScreeningMailJobs,
@@ -291,6 +293,8 @@ class JobWorker:
             screening, message = UUID(payload["screening"]), UUID(payload["message"])
             self.mail.prepare_information(tenant, screening, message, self.matcher.sarvam)
             self.mail.send(tenant, screening, message)
+        elif self.mail and action == "send_application_email":
+            self.mail.send_outcome(tenant, UUID(payload["application"]), UUID(payload["message"]))
         elif self.mail and action == "screening_timer":
             self.mail.timer(tenant, UUID(payload["screening"]), payload["kind"])
         elif self.mail and action == "screening_reminder":
@@ -302,16 +306,18 @@ class JobWorker:
             )
         elif self.mail and action == "poll_outlook":
             sync(self.database, self.mail.settings, tenant, UUID(payload["mailbox"]))
+        elif self.mail and action == "poll_gmail":
+            sync_gmail(self.database, self.mail.settings, tenant, UUID(payload["mailbox"]))
         elif self.mail and action == "record_screening_reply":
-            reply = record_screening_reply(
+            process_incoming(
                 self.database,
+                self.storage,
                 self.mail.settings,
+                self.documents.sarvam,
                 tenant,
                 UUID(payload["mailbox"]),
                 payload["provider_message"],
             )
-            if reply:
-                handle_reply(self.database, self.documents.sarvam, tenant, *reply)
         elif action == "purge_document":
             with self.owned(lease) as connection:
                 files = purge_document(
@@ -487,13 +493,25 @@ class JobWorker:
             if asset["metadata"]["status"] not in {"queued", "processing", "failed"}:
                 return
             update_asset(connection, lease.tenant, file, status="processing")
+            notes = asset["metadata"].get("additional_details")
+            if source := asset["metadata"].get("email_source"):
+                email = connection.execute(
+                    """SELECT body_text FROM frontdesk.email_messages
+                       WHERE tenant_id=%s AND id=%s AND kind='application_intake'""",
+                    (lease.tenant, source["message_id"]),
+                ).fetchone()
+                if email:
+                    notes = email["body_text"]
         content = self.storage.read(lease.tenant, file)
         if (
             len(content) != asset["byte_length"]
             or hashlib.sha256(content).digest() != asset["sha256"]
         ):
             raise ProviderError("ASSET_INTEGRITY")
-        facts, pages = self.documents.read(content, asset["mime_type"], asset["kind"])
+        if (asset["metadata"].get("email_source") or {}).get("body_only"):
+            facts, pages = self.documents.read_email_profile(content)
+        else:
+            facts, pages = self.documents.read(content, asset["mime_type"], asset["kind"])
         if not any(page.text.strip() for page in pages):
             raise ProviderError("EMPTY_DOCUMENT")
         metadata = {
@@ -505,14 +523,36 @@ class JobWorker:
             ],
             "code": None,
             "retryable": False,
+            "email_source": asset["metadata"].get("email_source"),
         }
-        if asset["kind"] == "cv" and (notes := asset["metadata"].get("additional_details")):
+        if asset["kind"] == "cv" and notes:
             metadata["candidate_notes"] = notes
-            metadata["candidate_note_answers"] = extract_answers(
+            answers = extract_answers(
                 self.matcher.sarvam,
-                ["current_city", "notice_period", "expected_salary", "relocation", "work_mode"],
+                [
+                    "full_name",
+                    "phone",
+                    "current_city",
+                    "current_state",
+                    "notice_period",
+                    "expected_salary",
+                    "relocation",
+                    "work_mode",
+                ],
                 notes,
             )
+            metadata["candidate_note_answers"] = answers
+            facts = facts.model_copy(
+                update={
+                    "name": facts.name or answers.get("full_name"),
+                    "phone": facts.phone
+                    if normalize_phone(facts.phone or "")
+                    else answers.get("phone"),
+                    "current_city": facts.current_city or answers.get("current_city"),
+                    "current_state": facts.current_state or answers.get("current_state"),
+                }
+            )
+            metadata["facts"] = facts.model_dump(mode="json")
         if asset["kind"] == "jd" and (notes := asset["metadata"].get("additional_details")):
             output = self.matcher.sarvam.generate(
                 JobNotes,

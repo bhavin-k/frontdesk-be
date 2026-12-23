@@ -68,3 +68,6 @@ docs/*
 !docs/company-workspace.md
 data
 /output/
+config.bat
+node_modules/
+.agents/

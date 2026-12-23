@@ -1,7 +1,8 @@
 """Run explicitly against a dedicated local test database with the voice settings."""
 
 import asyncio
-from datetime import UTC, date, datetime
+import os
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -15,8 +16,9 @@ from pydantic import SecretStr
 from voice_agent.adapters.attempts import Attempts
 from voice_agent.adapters.database import Database, initialize_database
 from voice_agent.adapters.fixtures import seed
-from voice_agent.adapters.jobs import DIAL_JOBS, GRADE_JOBS
+from voice_agent.adapters.jobs import DIAL_JOBS, GRADE_JOBS, Jobs
 from voice_agent.adapters.recordings import RecordingAsset
+from voice_agent.adapters.screenings import Screenings
 from voice_agent.adapters.voice_settings import VoiceModels
 from voice_agent.cli import BASELINE, FAKE_NUMBER, FIXTURE
 from voice_agent.core.config import Settings
@@ -25,11 +27,249 @@ from voice_agent.modules.screening.contracts import (
     CloseReason,
     GradeProposal,
     OpeningConfirmation,
+    PartialAnswer,
     ProposedGrades,
+    QuestionProgress,
     QuestionResolution,
     ScreeningFixture,
+    TranscriptTurn,
 )
 from voice_agent.modules.screening.session import SaveFailure
+
+
+@pytest.mark.integration
+def test_shared_ats_workspace_dial_without_legacy_tenant_marker() -> None:
+    asyncio.run(exercise_shared_ats_workspace(), loop_factory=asyncio.SelectorEventLoop)
+
+
+async def exercise_shared_ats_workspace() -> None:
+    settings = Settings(mode="fake", ats_enabled=True)
+    assert settings.secret_database_url().endswith("/frontdesk_voice_test")
+    await initialize_database(settings, BASELINE)
+    owner = Database(settings.secret_database_url(owner=True))
+    database = Database(settings.secret_database_url())
+    # The shared ATS migration adds the automation pause column and runtime grant.
+    async with owner.transaction() as conn:
+        await conn.execute(BASELINE.with_name("008_ats_interview_readiness.sql").read_text())
+    fixture = ScreeningFixture.model_validate_json(FIXTURE.read_bytes())
+    screening, booking = await seed(
+        owner, fixture, FAKE_NUMBER, settings.sarvam_voice, None, accepted=True
+    )
+    fixture_attempts = Attempts(database)
+    attempt_id = await fixture_attempts.queue(screening, booking)
+    attempt = await fixture_attempts.get(attempt_id)
+    assert attempt is not None
+    async with owner.transaction() as conn:
+        await conn.execute(
+            "UPDATE tenants SET slug='recruitment-' || id::text WHERE id=%s",
+            (attempt.tenant_id,),
+        )
+        job = await (
+            await conn.execute(
+                """SELECT id FROM workflow_jobs WHERE tenant_id=%s AND job_type='dial_attempt'
+                   AND payload->>'attempt_id'=%s""",
+                (attempt.tenant_id, str(attempt_id)),
+            )
+        ).fetchone()
+    assert job is not None
+    try:
+        assert await fixture_attempts.get(attempt_id) is None
+        assert await Jobs(database).claim(DIAL_JOBS, attempt.tenant_id, job["id"]) is None
+        ats_attempts = Attempts(database, ats_enabled=True)
+        ats_jobs = Jobs(database, ats_enabled=True)
+        claimed = await ats_jobs.claim(DIAL_JOBS, attempt.tenant_id, job["id"])
+        assert claimed is not None and claimed.id == job["id"]
+        eligible = await ats_attempts.get(attempt_id)
+        assert eligible is not None and await ats_attempts.reserve(eligible)
+        await ats_attempts.finish(eligible, "no_answer")
+        assert await ats_jobs.finish(claimed)
+        async with owner.transaction() as conn:
+            retry = await (
+                await conn.execute(
+                    """SELECT id FROM call_attempts WHERE tenant_id=%s AND booking_id=%s
+                       AND attempt_kind='no_answer_retry'""",
+                    (attempt.tenant_id, booking),
+                )
+            ).fetchone()
+        assert retry is not None
+        for outcome in ("busy", "voicemail", "no_answer", "no_answer"):
+            async with owner.transaction() as conn:
+                queued = await (
+                    await conn.execute(
+                        """SELECT j.id,a.id AS attempt_id FROM workflow_jobs j JOIN call_attempts a
+                       ON (j.tenant_id,j.payload->>'attempt_id')=(a.tenant_id,a.id::text)
+                       WHERE j.tenant_id=%s AND a.booking_id=%s AND j.status='queued'
+                         AND j.job_type='dial_attempt'""",
+                        (attempt.tenant_id, booking),
+                    )
+                ).fetchone()
+                assert queued
+                await conn.execute(
+                    "UPDATE workflow_jobs SET run_at=now() WHERE id=%s", (queued["id"],)
+                )
+            lease = await ats_jobs.claim(DIAL_JOBS, attempt.tenant_id, queued["id"])
+            assert lease
+            retry_attempt = await ats_attempts.get(queued["attempt_id"])
+            assert retry_attempt and await ats_attempts.reserve(retry_attempt)
+            await ats_attempts.finish(retry_attempt, outcome)
+            assert await ats_jobs.finish(lease)
+        async with owner.transaction() as conn:
+            totals = await (
+                await conn.execute(
+                    """SELECT count(*) AS total,count(*) FILTER (WHERE status='queued') AS queued
+                   FROM call_attempts WHERE tenant_id=%s AND booking_id=%s""",
+                    (attempt.tenant_id, booking),
+                )
+            ).fetchone()
+            assert totals == {"total": 5, "queued": 0}
+            missed = await (
+                await conn.execute(
+                    """SELECT payload->>'kind' AS kind FROM workflow_jobs WHERE tenant_id=%s
+                   AND job_type='screening_follow_up' AND payload->>'screening'=%s""",
+                    (attempt.tenant_id, str(screening)),
+                )
+            ).fetchall()
+            assert missed == [{"kind": f"call_missed:{booking}"}]
+    finally:
+        async with owner.transaction() as conn:
+            await conn.execute(
+                "UPDATE tenants SET slug='standalone-voice-fixture' WHERE id=%s",
+                (attempt.tenant_id,),
+            )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("end_reason", ["off_topic_limit", "deadline"])
+def test_reconnect_preserves_progress_and_remaining_time(
+    monkeypatch: pytest.MonkeyPatch, end_reason: str
+) -> None:
+    asyncio.run(exercise_reconnect(monkeypatch, end_reason), loop_factory=asyncio.SelectorEventLoop)
+
+
+async def exercise_reconnect(monkeypatch: pytest.MonkeyPatch, end_reason: str) -> None:
+    settings = Settings(mode="fake", ats_enabled=True)
+    assert settings.secret_database_url().endswith("/frontdesk_voice_test")
+    await initialize_database(settings, BASELINE)
+    owner = Database(settings.secret_database_url(owner=True))
+    database = Database(settings.secret_database_url())
+    async with owner.transaction() as conn:
+        await conn.execute(BASELINE.with_name("008_ats_interview_readiness.sql").read_text())
+    fixture = ScreeningFixture.model_validate_json(FIXTURE.read_bytes())
+    screening, booking = await seed(
+        owner, fixture, FAKE_NUMBER, settings.sarvam_voice, None, accepted=True
+    )
+    fixture_attempts = Attempts(database)
+    initial = await fixture_attempts.get(await fixture_attempts.queue(screening, booking))
+    assert initial
+    async with owner.transaction() as conn:
+        await conn.execute(
+            "UPDATE tenants SET slug='recruitment-' || id::text WHERE id=%s", (initial.tenant_id,)
+        )
+    attempts = Attempts(database, ats_enabled=True)
+    screenings = Screenings(database)
+    try:
+        assert await attempts.reserve(initial)
+        assert await attempts.bind(initial, str(uuid4()), answered=True)
+        started = datetime.now(UTC) - timedelta(minutes=1)
+        await screenings.transcript(
+            initial,
+            TranscriptTurn(
+                sequence_no=1,
+                speaker="candidate",
+                spoken_at=started,
+                turn_text="I added an index and measured latency.",
+            ),
+        )
+        assert await screenings.save_progress(
+            initial,
+            QuestionProgress(position=1, status="answered", evidence_turns=[1]),
+            previous=None,
+        )
+        await screenings.transcript(
+            initial,
+            TranscriptTurn(
+                sequence_no=2,
+                speaker="candidate",
+                spoken_at=datetime.now(UTC),
+                turn_text="I was explaining the next question.",
+            ),
+        )
+        await attempts.finish(
+            initial,
+            "disconnected",
+            closure={
+                "reason": "disconnected",
+                "screening_started_at": started.isoformat(),
+                "duration_seconds": 600,
+            },
+            partial=PartialAnswer(position=2, evidence_turns=[2]),
+        )
+        async with owner.transaction() as conn:
+            row = await (
+                await conn.execute(
+                    "SELECT id FROM call_attempts WHERE booking_id=%s AND attempt_kind='reconnect'",
+                    (booking,),
+                )
+            ).fetchone()
+        assert row
+        retry = await attempts.get(row["id"])
+        assert retry and retry.attempt_kind == "reconnect"
+        snapshot = await screenings.snapshot(initial.tenant_id, screening)
+        assert snapshot.resolved_positions == {1}
+        assert snapshot.confirmed_positions == {1}
+        deadline = await attempts.resume_deadline(retry)
+        assert deadline and 0 < (deadline - datetime.now(UTC)).total_seconds() < 600
+        assert await attempts.reserve(retry)
+        assert await attempts.bind(retry, str(uuid4()), answered=True)
+        async with httpx.AsyncClient(trust_env=False) as client:
+            _, worker = build_worker(settings, client)
+            session = await worker.calls.new_session(retry)
+            assert session.question and session.question.position == 2
+            assert session.resume_deadline == deadline
+        if os.environ.get("VOICE_LIVE_RECONNECT_TEST") == "1" and end_reason == "off_topic_limit":
+            from dotenv import dotenv_values
+            from flows_replay_transport import open_text_call
+
+            key = dotenv_values(Path(__file__).resolve().parents[2] / ".env.docker").get(
+                "RECRUITMENT_SARVAM_API_KEY"
+            )
+            assert key, "Configure Sarvam for the fictional live voice replay."
+            async with open_text_call(session, key, monkeypatch) as (caller, _):
+                assert "Asha" in await caller.hear()
+                opening = await caller.say("Yes, this is Asha.")
+                assert "previous call was interrupted" in opening
+                await caller.say("Yes, I consent to continue and keep the transcript.")
+                assert session.screening_started_at and session.question_presented
+                assert session.question and session.question.position == 2
+        closure = (
+            {"reason": "off_topic_limit"}
+            if end_reason == "off_topic_limit"
+            else {
+                "reason": "disconnected",
+                "screening_started_at": (datetime.now(UTC) - timedelta(seconds=599)).isoformat(),
+                "duration_seconds": 600,
+            }
+        )
+        await attempts.finish(retry, "disconnected", closure=closure)
+        async with owner.transaction() as conn:
+            result = await (
+                await conn.execute(
+                    "SELECT status,handoff_status FROM screenings WHERE id=%s", (screening,)
+                )
+            ).fetchone()
+            assert result == {"status": "needs_recruiter", "handoff_status": "open"}
+            more = await (
+                await conn.execute(
+                    "SELECT count(*) AS total FROM call_attempts WHERE booking_id=%s", (booking,)
+                )
+            ).fetchone()
+            assert more["total"] == 2
+    finally:
+        async with owner.transaction() as conn:
+            await conn.execute(
+                "UPDATE tenants SET slug='standalone-voice-fixture' WHERE id=%s",
+                (initial.tenant_id,),
+            )
 
 
 @pytest.mark.integration

@@ -6,7 +6,7 @@ from fastapi import Depends, Request
 from recruitment.common.api.services import Services
 from recruitment.core.errors import AppError
 from recruitment.modules.auth.routes.dependencies import Actor
-from recruitment.modules.bulk_intake.services.identity import ActorIdentity, legacy_identity
+from recruitment.modules.bulk_intake.services.identity import ActorIdentity, recruiter_identity
 from recruitment.modules.phase2 import Phase2
 
 
@@ -18,7 +18,7 @@ def phase2(request: Request) -> Phase2:
 
 
 def hr_identity(tenant_id: UUID, actor: Actor, services: Services) -> ActorIdentity:
-    return legacy_identity(services.tenants, actor, tenant_id)
+    return recruiter_identity(services.tenants, actor, tenant_id)
 
 
 Feature = Annotated[Phase2, Depends(phase2)]

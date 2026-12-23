@@ -1,7 +1,6 @@
-"""SQLAlchemy sessions for the recruitment API and workers."""
+"""Restricted SQLAlchemy sessions for authentication and workspace identity."""
 
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from importlib import import_module
 from uuid import UUID
@@ -18,14 +17,7 @@ import_module("recruitment.common.models.registry")
 
 class Database:
     def __init__(self, settings: Settings) -> None:
-        self.api = self._engine(settings.database_url.get_secret_value(), "recruitment_api")
         self.auth = self._engine(settings.auth_database_url.get_secret_value(), "recruitment_auth")
-        self.worker = self._engine(
-            settings.worker_database_url.get_secret_value(), "recruitment_worker"
-        )
-        self.dispatcher = self._engine(
-            settings.dispatcher_database_url.get_secret_value(), "recruitment_dispatcher"
-        )
 
     @staticmethod
     def _engine(url: str, role: str) -> Engine:
@@ -67,13 +59,8 @@ class Database:
             yield session
 
     def dispose(self) -> None:
-        for engine in (self.api, self.auth, self.worker, self.dispatcher):
-            engine.dispose()
+        self.auth.dispose()
 
     def warm(self) -> None:
-        def check(engine: Engine) -> None:
-            with self.transaction(engine) as session:
-                session.execute(text("SELECT 1"))
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(check, (self.api, self.auth)))
+        with self.transaction(self.auth) as session:
+            session.execute(text("SELECT id FROM frontdesk.users LIMIT 0"))

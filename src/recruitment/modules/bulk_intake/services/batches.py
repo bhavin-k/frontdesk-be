@@ -27,6 +27,7 @@ from recruitment.modules.cv_matching.schemas.assessment import documented_experi
 from recruitment.modules.document_processing.adapters.documents import DOCX, MAX_BYTES, PDF
 
 MIME_BY_EXT = {".pdf": PDF, ".docx": DOCX}
+EMAIL_BODY_MIME = "text/plain"
 
 
 class BulkIntake:
@@ -34,8 +35,12 @@ class BulkIntake:
         self.database = database
         self.storage = storage
 
-    def create(self, identity: ActorIdentity, request: CreateBatch) -> Row:
+    def create(
+        self, identity: ActorIdentity, request: CreateBatch, *, email_source: Row | None = None
+    ) -> Row:
         manifest = request.model_dump(mode="json", exclude_none=True)
+        if email_source:
+            manifest["email_source"] = email_source
         tenant = identity.tenant_id
         with self.database.transaction() as connection:
             actor = ensure_member(connection, identity)
@@ -63,6 +68,14 @@ class BulkIntake:
     def batch(self, tenant: UUID, batch: UUID) -> Row:
         with self.database.transaction() as connection:
             manifest = read_batch(connection, tenant, batch)["after_data"]
+            errors: Row = {}
+            if source := manifest.get("email_source"):
+                email = connection.execute(
+                    """SELECT template_data->'attachment_errors' AS errors
+                       FROM frontdesk.email_messages WHERE tenant_id=%s AND id=%s""",
+                    (tenant, source["message_id"]),
+                ).fetchone()
+                errors = (email or {}).get("errors") or {}
             assets = connection.execute(
                 """SELECT id, metadata FROM frontdesk.assets
                    WHERE tenant_id = %s AND metadata->>'phase2_batch' = %s
@@ -70,11 +83,12 @@ class BulkIntake:
                 (tenant, str(batch)),
             ).fetchall()
         states = {str(row["id"]): row["metadata"] for row in assets}
+        email_body = bool((manifest.get("email_source") or {}).get("body_only"))
         files = []
         for index, descriptor in enumerate(manifest["files"]):
             file = str(manifest_id(batch, index))
             state = states.get(file, {})
-            issue = descriptor_issue(descriptor)
+            issue = descriptor_issue(descriptor, email_body=email_body) or errors.get(file)
             files.append(
                 {
                     "id": file,
@@ -85,16 +99,25 @@ class BulkIntake:
                     "code": state.get("code", issue),
                     "retryable": state.get("retryable", False),
                     "revision_id": state.get("revision_id"),
+                    "duplicate_revision_id": state.get("duplicate_revision_id"),
                     "opening_id": state.get("opening_id"),
                     "contact_needed": state.get("contact_needed", False),
+                    "has_asset": bool(state),
                 }
             )
-        return {"id": batch, "kind": manifest["kind"], "files": files}
+        return {
+            "id": batch,
+            "kind": manifest["kind"],
+            "files": files,
+            "source": "email" if manifest.get("email_source") else "upload",
+        }
 
     def recent(self, tenant: UUID) -> list[Row]:
         with self.database.transaction() as connection:
             return connection.execute(
                 """SELECT id,occurred_at,after_data->>'kind' AS kind,
+                          CASE WHEN after_data ? 'email_source' THEN 'email'
+                               ELSE 'upload' END AS source,
                           jsonb_array_length(after_data->'files') AS file_count
                    FROM frontdesk.audit_events WHERE tenant_id=%s AND event_type=%s
                    ORDER BY occurred_at DESC,id DESC LIMIT 30""",
@@ -106,6 +129,8 @@ class BulkIntake:
             return page_result(
                 connection,
                 sql.SQL("""SELECT id,occurred_at,after_data->>'kind' AS kind,
+                                  CASE WHEN after_data ? 'email_source' THEN 'email'
+                                       ELSE 'upload' END AS source,
                                   jsonb_array_length(after_data->'files') AS file_count
                            FROM frontdesk.audit_events WHERE tenant_id=%s AND event_type=%s"""),
                 (tenant, BATCH_EVENT),
@@ -129,7 +154,12 @@ class BulkIntake:
             )
             if descriptor is None:
                 raise missing()
-            if descriptor_issue(descriptor) or len(content) != descriptor["size"]:
+            email_source = manifest.get("email_source") or {}
+            email_body = bool(email_source.get("body_only"))
+            if (
+                descriptor_issue(descriptor, email_body=email_body)
+                or len(content) != descriptor["size"]
+            ):
                 raise AppError("FILE_SIZE_OR_TYPE", "Upload the PDF or DOCX selected for this row.")
             fingerprint = hashlib.sha256(content).digest()
             lock(connection, f"phase2-file:{tenant}:{file}")
@@ -141,7 +171,11 @@ class BulkIntake:
                 if existing["sha256"] != fingerprint:
                     raise AppError("IDEMPOTENCY_CONFLICT", "This row already contains a file.", 409)
             else:
-                mime_type = MIME_BY_EXT[PurePath(descriptor["name"]).suffix.casefold()]
+                mime_type = (
+                    EMAIL_BODY_MIME
+                    if email_body
+                    else MIME_BY_EXT[PurePath(descriptor["name"]).suffix.casefold()]
+                )
                 kind = manifest["kind"]
                 try:
                     self.storage.write(tenant, file, content)
@@ -151,14 +185,15 @@ class BulkIntake:
                     ) from exc
                 connection.execute(
                     """INSERT INTO frontdesk.assets
-                       (tenant_id,id,kind,storage_backend,bucket,object_key,original_filename,
+                       (tenant_id,id,kind,source_message_id,storage_backend,bucket,object_key,original_filename,
                         mime_type,byte_length,sha256,metadata,retention_expires_at)
-                       SELECT id,%s,%s,'local','phase2',%s,%s,%s,%s,%s,%s,
+                       SELECT id,%s,%s,%s,'local','phase2',%s,%s,%s,%s,%s,%s,
                               now() + candidate_retention_days * interval '1 day'
                        FROM frontdesk.tenants WHERE id = %s""",
                     (
                         file,
                         kind,
+                        UUID(email_source["message_id"]) if email_source else None,
                         f"{tenant}/{file}",
                         descriptor["name"],
                         mime_type,
@@ -171,6 +206,7 @@ class BulkIntake:
                                 "member_id": str(actor),
                                 "additional_details": descriptor.get("additional_details", ""),
                                 "replacement_opening_id": manifest.get("opening_id"),
+                                "email_source": manifest.get("email_source"),
                             }
                         ),
                         tenant,
@@ -214,7 +250,12 @@ class BulkIntake:
                     "revision_id",
                     "opening_id",
                     "contact_needed",
-                      "hr_details",
+                    "email_source",
+                    "candidate_notes",
+                    "candidate_note_answers",
+                    "secondary_email",
+                    "duplicate_revision_id",
+                    "hr_details",
                 )
             },
         }
@@ -246,11 +287,13 @@ class BulkIntake:
         return self.details(tenant, file)
 
 
-def descriptor_issue(file: Row) -> str | None:
+def descriptor_issue(file: Row, *, email_body: bool = False) -> str | None:
     if file["size"] == 0:
         return "EMPTY_DOCUMENT"
     if file["size"] > MAX_BYTES:
         return "FILE_SIZE"
+    if email_body:
+        return None if file["name"] == "Email application.txt" else "UNSUPPORTED_FILE"
     if PurePath(file["name"]).suffix.casefold() not in MIME_BY_EXT:
         return "UNSUPPORTED_FILE"
     return None

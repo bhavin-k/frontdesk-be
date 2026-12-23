@@ -10,7 +10,7 @@ from psycopg.rows import DictRow, dict_row
 
 from voice_agent.core.config import FIXTURE_TENANT_SLUG, Settings
 
-BASELINE_TABLE_COUNT = 28
+BASELINE_TABLE_COUNT = 26
 
 
 class Database:
@@ -87,6 +87,10 @@ async def initialize_database(settings: Settings, schema_path: Path) -> None:
             raise RuntimeError("Refusing to apply the voice baseline to the recruitment database.")
         if row[0] is None:
             await connection.execute(schema_path.read_text(encoding="utf-8-sig"), prepare=False)
+        await connection.execute(
+            schema_path.with_name("009_remove_better_auth.sql").read_text(encoding="utf-8"),
+            prepare=False,
+        )
         count = await (
             await connection.execute("""
             SELECT count(*) FROM information_schema.tables
@@ -137,6 +141,10 @@ async def initialize_database(settings: Settings, schema_path: Path) -> None:
                         sql.Literal(unquote(runtime_url.password))
                     )
                 )
+            await connection.execute(
+                schema_path.with_name("008_ats_interview_readiness.sql").read_text(encoding="utf-8"),
+                prepare=False,
+            )
             await connection.execute(
                 """
                 INSERT INTO frontdesk.tenants (slug, name) VALUES (%s, %s)

@@ -3,7 +3,7 @@ from uuid import UUID, uuid5
 
 from psycopg import sql
 
-from recruitment.common.models.database import Row
+from recruitment.common.models.database import Connection, Row
 from recruitment.common.models.pagination import page_result
 from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.core.errors import AppError
@@ -43,6 +43,16 @@ MATCH_FROM = """
     WHERE m.tenant_id=%s AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
 """
 MATCHES = f"SELECT {MATCH_FIELDS} {MATCH_FROM}"
+BEST_MATCHES = f"""
+    SELECT DISTINCT ON (candidate_id) matches.*,
+      CASE WHEN score<=25 THEN '0-25'
+           WHEN score<=50 THEN '25-50'
+           WHEN score<=75 THEN '50-75'
+           ELSE '75-100' END AS score_band
+    FROM ({MATCHES}) matches
+    WHERE status='scored' AND score IS NOT NULL AND active
+    ORDER BY candidate_id,score DESC,resume_revision_id,job_revision_id
+"""
 MATCH_DETAILS = f"""
     SELECT {MATCH_FIELDS},
       CASE WHEN m.status='needs_review' AND m.score IS NULL THEN r.extracted_data END AS cv_review,
@@ -50,6 +60,16 @@ MATCH_DETAILS = f"""
     {MATCH_FROM}
     AND m.resume_revision_id=%s AND m.job_revision_id=%s
 """
+
+type ScoreBand = Literal["0-25", "25-50", "50-75", "75-100"]
+
+
+def score_distribution(connection: Connection, tenant: UUID) -> dict[str, int]:
+    rows = connection.execute(
+        f"SELECT score_band,count(*) AS total FROM ({BEST_MATCHES}) best GROUP BY score_band",
+        (tenant,),
+    ).fetchall()
+    return {row["score_band"]: row["total"] for row in rows}
 
 
 def _review_action(row: Row) -> Literal["queue", "manual_review"] | None:
@@ -78,7 +98,9 @@ class HRReview:
         jd: UUID | None = None,
         cv: UUID | None = None,
         run: UUID | None = None,
+        score_band: ScoreBand | None = None,
     ) -> Row:
+        filtering: sql.Composable
         if mode == "history":
             filtering = sql.SQL("status='scored'")
         elif mode == "uncertain":
@@ -90,6 +112,10 @@ class HRReview:
             sql.SQL("ASC" if direction == "asc" else "DESC"),
         )
         values = (tenant, REVIEW_THRESHOLD) if mode == "pending" else (tenant,)
+        source = BEST_MATCHES if score_band else MATCHES
+        if score_band:
+            filtering += sql.SQL(" AND score_band=%s")
+            values = (*values, score_band)
         query = sql.SQL("""
             SELECT * FROM ({query}) AS matches WHERE {filtering}
                 AND (%s::uuid IS NULL OR job_revision_id=%s)
@@ -111,7 +137,7 @@ class HRReview:
                                    ? matches.resume_revision_id::text)
                         ))
                 ))
-        """).format(query=sql.SQL(MATCHES), filtering=filtering)
+        """).format(query=sql.SQL(source), filtering=filtering)
         run_key = str(run) if run is not None else None
         with self.database.transaction() as connection:
             return page_result(

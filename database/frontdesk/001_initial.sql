@@ -1,5 +1,4 @@
 -- Frontdesk PostgreSQL schema for a fresh database namespace.
--- The existing application's public schema has its own migration history.
 -- PostgreSQL 15+, pgvector 0.8+, btree_gist. Object bytes live in object storage.
 BEGIN;
 
@@ -19,54 +18,6 @@ CREATE TABLE users (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX users_normalized_email ON users (lower(email));
-
-CREATE TABLE better_auth_accounts (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    account_id text NOT NULL,
-    provider_id text NOT NULL,
-    password text,
-    access_token text,
-    refresh_token text,
-    id_token text,
-    access_token_expires_at timestamptz,
-    refresh_token_expires_at timestamptz,
-    scope text,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (provider_id, account_id)
-);
-CREATE INDEX better_auth_accounts_user ON better_auth_accounts (user_id);
-
-CREATE TABLE better_auth_sessions (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    token text NOT NULL UNIQUE,
-    expires_at timestamptz NOT NULL,
-    ip_address text,
-    user_agent text,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX better_auth_sessions_user ON better_auth_sessions (user_id);
-
-CREATE TABLE better_auth_verifications (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    identifier text NOT NULL,
-    value text NOT NULL,
-    expires_at timestamptz NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX better_auth_verifications_identifier
-    ON better_auth_verifications (identifier);
-
-CREATE TABLE better_auth_rate_limits (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    key text NOT NULL UNIQUE,
-    count integer NOT NULL,
-    last_request bigint NOT NULL
-);
 
 CREATE TABLE tenants (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

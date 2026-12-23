@@ -6,13 +6,10 @@ x-runtime: &runtime
   environment:
     RECRUITMENT_LOCAL_DOCKER: "true"
     RECRUITMENT_PROVIDER_MODE: ${FRONTDESK_PROVIDER_MODE:-real}
-    RECRUITMENT_DATABASE_URL: postgresql+psycopg://recruitment_api:${RECRUITMENT_DB_API_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
     RECRUITMENT_AUTH_DATABASE_URL: postgresql+psycopg://recruitment_auth:${RECRUITMENT_DB_AUTH_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
     RECRUITMENT_AUTH_SIGNING_KEY: ${FRONTDESK_AUTH_SIGNING_KEY:?Run scripts/configure_docker.py}
     RECRUITMENT_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
     RECRUITMENT_GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
-    RECRUITMENT_WORKER_DATABASE_URL: postgresql+psycopg://recruitment_worker:${RECRUITMENT_DB_WORKER_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
-    RECRUITMENT_DISPATCHER_DATABASE_URL: postgresql+psycopg://recruitment_dispatcher:${RECRUITMENT_DB_DISPATCHER_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
     RECRUITMENT_PHASE2_DATABASE_URL: postgresql://frontdesk_recruitment:${FRONTDESK_PHASE2_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
     RECRUITMENT_PHASE2_ASSET_DIR: /app/.local/documents
     RECRUITMENT_RECORDINGS_DIR: /app/.local/recordings
@@ -104,10 +101,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-frontdesk_voice_dev}
       FRONTDESK_POSTGRES_PASSWORD: ${FRONTDESK_POSTGRES_PASSWORD:?Run scripts/configure_docker.py}
-      RECRUITMENT_DB_API_PASSWORD: ${RECRUITMENT_DB_API_PASSWORD:?Run scripts/configure_docker.py}
       RECRUITMENT_DB_AUTH_PASSWORD: ${RECRUITMENT_DB_AUTH_PASSWORD:?Run scripts/configure_docker.py}
-      RECRUITMENT_DB_WORKER_PASSWORD: ${RECRUITMENT_DB_WORKER_PASSWORD:?Run scripts/configure_docker.py}
-      RECRUITMENT_DB_DISPATCHER_PASSWORD: ${RECRUITMENT_DB_DISPATCHER_PASSWORD:?Run scripts/configure_docker.py}
       FRONTDESK_PHASE2_PASSWORD: ${FRONTDESK_PHASE2_PASSWORD:?Run scripts/configure_docker.py}
       FRONTDESK_VOICE_PASSWORD: ${FRONTDESK_VOICE_PASSWORD:?Run scripts/configure_docker.py}
     networks:
@@ -170,7 +164,7 @@ services:
       - conversion-entrypoint
     read_only: true
     tmpfs:
-      - /tmp:rw,nosuid,size=16m,uid=101,gid=101
+      - /tmp:rw,nosuid,size=32m,uid=101,gid=101
       - /var/cache/nginx:rw,nosuid,size=16m,uid=101,gid=101
     cap_drop:
       - ALL
@@ -201,10 +195,10 @@ services:
       timeout: 5s
       retries: 12
 
-  worker:
+  phase2-worker:
     <<: *runtime
-    command: ["recruitment-worker"]
-    depends_on: &worker-dependencies
+    command: ["recruitment-phase2-worker", "--queue", "files"]
+    depends_on:
       frontdesk-api:
         condition: service_healthy
       clamav:
@@ -213,11 +207,6 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-
-  phase2-worker:
-    <<: *runtime
-    command: ["recruitment-phase2-worker", "--queue", "files"]
-    depends_on: *worker-dependencies
 
   screening-email-worker:
     <<: *runtime

@@ -5,6 +5,7 @@ from recruitment.modules.bulk_intake.controllers import archive, batches
 router = APIRouter(prefix="/api/v1/tenants/{tenant_id}/phase2", tags=["Bulk intake"])
 router.add_api_route("/batches", batches.create_batch, methods=["POST"], status_code=201)
 router.add_api_route("/batches", batches.recent, methods=["GET"])
+router.add_api_route("/email-intake", batches.incoming_emails, methods=["GET"])
 router.add_api_route("/summary", batches.summary, methods=["GET"])
 router.add_api_route("/cvs", batches.cv_catalog, methods=["GET"])
 router.add_api_route("/cvs/{revision}", batches.cv_details, methods=["GET"])

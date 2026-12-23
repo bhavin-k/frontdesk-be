@@ -73,9 +73,11 @@ def reconcile(adapter: ComposioMailbox, mailbox: Row, message: Row) -> Row | Non
 
 
 def send(adapter: ComposioMailbox, mailbox: Row, message: Row, body: str) -> Row:
+    from recruitment.modules.email.services.templates import frontdesk_email
+
     payload = {
         "subject": message["subject"],
-        "body": {"contentType": "text", "content": body},
+        "body": {"contentType": "html", "content": frontdesk_email(message["subject"], body)},
         "toRecipients": [{"emailAddress": {"address": message["to_address"]}}],
         "ccRecipients": [],
         "bccRecipients": [],

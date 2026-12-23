@@ -56,6 +56,8 @@ class DocumentFacts(Contract):
     name: str | None = Field(max_length=200)
     email: str | None = Field(max_length=320)
     phone: str | None = Field(max_length=80)
+    current_city: str | None = Field(default=None, max_length=160)
+    current_state: str | None = Field(default=None, max_length=160)
     roles: list[str] = Field(max_length=60)
     responsibilities: list[str] = Field(max_length=80)
     skills: list[str] = Field(max_length=100)

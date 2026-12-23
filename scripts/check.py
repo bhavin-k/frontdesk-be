@@ -15,11 +15,11 @@ def main() -> None:
     if state.exists():
         for key, value in json.loads(state.read_text("utf-8"))["environment"].items():
             environment.setdefault(key, value)
-    if not environment.get("RECRUITMENT_TEST_ADMIN_URL"):
+    if not environment.get("FRONTDESK_PHASE2_TEST_OWNER"):
         raise SystemExit("Start the dedicated test database before running the complete checks.")
     commands = [
-        ["ruff", "check", "src", "tests", "scripts", "alembic"],
-        ["ruff", "format", "--check", "src", "tests", "scripts", "alembic"],
+        ["ruff", "check", "src", "tests", "scripts"],
+        ["ruff", "format", "--check", "src", "tests", "scripts"],
         ["mypy", "src/recruitment"],
         ["pytest", "--cov=recruitment", "--cov-report=term-missing"],
         ["compileall", "-q", "src"],

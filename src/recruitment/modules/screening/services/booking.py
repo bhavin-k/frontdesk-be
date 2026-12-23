@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -37,6 +37,7 @@ VOICE_PROMPTS = {
     "translate_screening": "translate_screening.md",
 }
 VOICE_PROMPT_DIRECTORY = Path("voice_agent/src/voice_agent/prompts")
+SCREENING_REMINDER_LEAD = timedelta(minutes=5)
 
 
 def resolve(connection: Connection, settings: Settings, token: str) -> Row:
@@ -164,8 +165,9 @@ def frozen_voice(connection: Connection, tenant: UUID, screening: UUID) -> Row:
             "rp": "sarvam-105b-conversations",
             "tts": "bulbul:v4-flash",
             "frp": "sarvam-105b",
-            "grader": "sarvam-105b",
+            "grader": "glm5.3",
         },
+        "grader_reasoning": "high",
         "duration_seconds": row["duration_seconds"],
         "prompt_versions": fingerprints,
         "record_audio": True,
@@ -301,7 +303,7 @@ def book(database: SharedDatabase, settings: Settings, token: str, payload: Book
         )
         if settings.ats_dial_enabled:
             queue_dial(connection, tenant, screening, booking, phone, start)
-        reminder = start - SLOT_DURATION
+        reminder = start - SCREENING_REMINDER_LEAD
         label = start.astimezone(IST).strftime("%d %b at %I:%M %p IST")
         enqueue_message(
             connection,
@@ -310,23 +312,24 @@ def book(database: SharedDatabase, settings: Settings, token: str, payload: Book
             f"confirmation:{booking}",
             f"Your screening is booked for {label}.",
         )
-        enqueue(
-            connection,
-            tenant,
-            "booking_reminder",
-            f"reminder:{booking}",
-            {
-                "action": "screening_reminder",
-                "screening": str(screening),
-                "booking": str(booking),
-                "label": label,
-            },
-        )
-        connection.execute(
-            """UPDATE frontdesk.workflow_jobs SET run_at=%s
-               WHERE tenant_id=%s AND dedupe_key=%s AND status='queued'""",
-            (reminder, tenant, f"phase2:reminder:{booking}"),
-        )
+        if reminder > now:
+            enqueue(
+                connection,
+                tenant,
+                "booking_reminder",
+                f"reminder:{booking}",
+                {
+                    "action": "screening_reminder",
+                    "screening": str(screening),
+                    "booking": str(booking),
+                    "label": label,
+                },
+            )
+            connection.execute(
+                """UPDATE frontdesk.workflow_jobs SET run_at=%s
+                   WHERE tenant_id=%s AND dedupe_key=%s AND status='queued'""",
+                (reminder, tenant, f"phase2:reminder:{booking}"),
+            )
     return {"starts_at": start, "status": "booked"}
 
 

@@ -15,6 +15,7 @@ FIELD_REQUESTS: dict[InformationField, str] = {
     "full_name": "Your full name",
     "phone": "Your Indian phone number with the +91 country code",
     "current_city": "Your current city",
+    "current_state": "Your current state or region",
     "notice_period": "Your notice period or earliest available start date",
     "expected_salary": "Your expected compensation, including currency and pay period",
     "relocation": "Whether you would be willing to relocate for this role",

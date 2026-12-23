@@ -13,12 +13,9 @@ from urllib.parse import quote
 import psycopg
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE = (
-    "postgres:16.15-bookworm@"
-    "sha256:5264710be20f409750ac6dc4e5706dcef929c87e241605463f0f9aefa932a8d9"
-)
+IMAGE = "pgvector/pgvector:0.8.7-pg16-bookworm"
 PROJECT = hashlib.sha256(str(ROOT).encode()).hexdigest()[:10]
-NAME = f"recruitment-phase1-test-{PROJECT}"
+NAME = f"frontdesk-phase2-test-{PROJECT}"
 STATE = ROOT / ".local" / "test-database.json"
 
 
@@ -37,13 +34,11 @@ def start() -> None:
         raise RuntimeError("The saved test container stopped. Run stop before starting another.")
     STATE.parent.mkdir(exist_ok=True)
     admin_password = secrets.token_urlsafe(36)
-    role_passwords = {
-        name: secrets.token_urlsafe(36) for name in ("api", "auth", "worker", "dispatcher")
-    }
+    auth_password, worker_password, voice_password = (secrets.token_urlsafe(36) for _ in range(3))
     env_file = STATE.parent / "postgres.env"
     env_file.write_text(
-        f"POSTGRES_USER=recruitment_migrator\nPOSTGRES_PASSWORD={admin_password}\n"
-        "POSTGRES_DB=recruitment_phase1_test\n",
+        f"POSTGRES_USER=frontdesk_owner\nPOSTGRES_PASSWORD={admin_password}\n"
+        "POSTGRES_DB=frontdesk_phase2_test\n",
         encoding="utf-8",
     )
     docker(
@@ -54,7 +49,7 @@ def start() -> None:
         "--label",
         f"recruitment.project={PROJECT}",
         "--label",
-        "recruitment.purpose=phase1-tests",
+        "recruitment.purpose=phase2-tests",
         "--env-file",
         str(env_file),
         "--publish",
@@ -64,8 +59,8 @@ def start() -> None:
         IMAGE,
     )
     port = docker("port", NAME, "5432/tcp").splitlines()[0].rsplit(":", 1)[1]
-    suffix = f"@127.0.0.1:{port}/recruitment_phase1_test"
-    admin_url = f"postgresql://recruitment_migrator:{quote(admin_password)}{suffix}"
+    suffix = f"@127.0.0.1:{port}/frontdesk_phase2_test"
+    admin_url = f"postgresql://frontdesk_owner:{quote(admin_password)}{suffix}"
     for attempt in range(60):
         try:
             with psycopg.connect(admin_url, connect_timeout=2):
@@ -75,19 +70,26 @@ def start() -> None:
                 raise RuntimeError("The dedicated test database did not become ready.") from None
             time.sleep(0.5)
     env = {
-        "RECRUITMENT_TEST_ADMIN_URL": admin_url,
+        "FRONTDESK_PHASE2_TEST_OWNER": admin_url,
+        "FRONTDESK_PHASE2_TEST_RUNTIME": f"postgresql://frontdesk_recruitment:{worker_password}{suffix}",
         "RECRUITMENT_MIGRATION_DATABASE_URL": admin_url.replace(
             "postgresql:", "postgresql+psycopg:"
         ),
         "RECRUITMENT_ENVIRONMENT": "test",
         "RECRUITMENT_PROVIDER_MODE": "fake",
+        "RECRUITMENT_DB_AUTH_PASSWORD": auth_password,
+        "FRONTDESK_PHASE2_PASSWORD": worker_password,
+        "FRONTDESK_VOICE_PASSWORD": voice_password,
+        "RECRUITMENT_AUTH_DATABASE_URL": f"postgresql+psycopg://recruitment_auth:{auth_password}{suffix}",
+        "RECRUITMENT_PHASE2_DATABASE_URL": f"postgresql://frontdesk_recruitment:{worker_password}{suffix}",
+        "RECRUITMENT_AUTH_SIGNING_KEY": secrets.token_urlsafe(36),
     }
-    for role, password in role_passwords.items():
-        env[f"RECRUITMENT_DB_{role.upper()}_PASSWORD"] = password
-        field = "DATABASE_URL" if role == "api" else f"{role.upper()}_DATABASE_URL"
-        env[f"RECRUITMENT_{field}"] = (
-            f"postgresql+psycopg://recruitment_{role}:{quote(password)}{suffix}"
-        )
+    subprocess.run(
+        [os.sys.executable, str(ROOT / "scripts/bootstrap_docker_database.py")],
+        env={**os.environ, **env},
+        check=True,
+        cwd=ROOT,
+    )
     STATE.write_text(
         json.dumps({"container": NAME, "environment": env}, indent=2), encoding="utf-8"
     )

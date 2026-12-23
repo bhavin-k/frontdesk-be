@@ -27,6 +27,11 @@ class OpeningFormInput(Contract):
     has_attachment: bool = False
 
 
+class OpeningStatusChange(Contract):
+    revision_id: UUID
+    status: Literal["open", "closed"]
+
+
 class JobNotes(Contract):
     required: list[str] = Field(max_length=20)
     preferred: list[str] = Field(max_length=20)

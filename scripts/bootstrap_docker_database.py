@@ -1,4 +1,4 @@
-"""Upgrade the existing local recruitment and shared Frontdesk schemas."""
+"""Install or upgrade the shared local Frontdesk database."""
 
 import os
 from pathlib import Path
@@ -6,7 +6,6 @@ from urllib.parse import quote
 
 import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
-from migrate import upgrade_database
 from psycopg import sql
 from psycopg.rows import dict_row
 
@@ -35,12 +34,12 @@ def main() -> None:
     os.environ["RECRUITMENT_MIGRATION_DATABASE_URL"] = migration
     owner_url = migration.replace("postgresql+psycopg://", "postgresql://", 1)
     roles = {
+        "recruitment_auth": ("RECRUITMENT_DB_AUTH_PASSWORD", "auth_sessions"),
         "frontdesk_recruitment": ("FRONTDESK_PHASE2_PASSWORD", "workflow_jobs"),
         "frontdesk_voice": ("FRONTDESK_VOICE_PASSWORD", "call_attempts"),
     }
     with psycopg.connect(owner_url, autocommit=True, connect_timeout=5) as connection:
         connection.execute("SELECT pg_advisory_lock(13068, 2)")
-        upgrade_database()
         namespace = connection.execute("SELECT to_regnamespace('frontdesk')").fetchone()
         if namespace == (None,):
             connection.execute(
@@ -58,6 +57,9 @@ def main() -> None:
             "006_voice_access.sql",
             "007_screening_information.sql",
             "008_ats_interview_readiness.sql",
+            "009_remove_better_auth.sql",
+            "010_shared_identity.sql",
+            "011_question_bank_revision.sql",
         ):
             connection.execute(
                 (SCHEMA_DIRECTORY / filename).read_text(encoding="utf-8-sig"), prepare=False

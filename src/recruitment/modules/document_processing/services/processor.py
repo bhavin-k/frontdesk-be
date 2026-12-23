@@ -8,7 +8,7 @@ from zipfile import ZipFile
 from recruitment.common.models.contracts import Extraction, Page
 from recruitment.common.models.providers import DocumentConverter, MalwareScanner
 from recruitment.common.services.observability import annotate, observe
-from recruitment.common.services.sarvam import SarvamDocuments, data_part, picture_part, text_part
+from recruitment.common.services.sarvam import SarvamDocuments, data_part
 from recruitment.core.errors import ProviderError
 from recruitment.modules.document_processing.adapters.documents import DOCX, PDF, validate_file
 from recruitment.modules.document_processing.adapters.pdf_safety import MAX_PAGES
@@ -18,7 +18,6 @@ from recruitment.modules.document_processing.schemas.documents import (
     DocumentFacts,
     DocumentKind,
     DocumentPage,
-    PageTranscript,
 )
 from recruitment.modules.document_processing.services.document_processing import prepare_pdf
 from recruitment.modules.document_processing.services.employment_dates import (
@@ -70,11 +69,7 @@ class SarvamPageExtractor:
         for page in pages:
             text = page.text
             if page.image:
-                answer = self.sarvam.generate(
-                    PageTranscript,
-                    prompt("document-transcript-v1.txt"),
-                    [text_part(f"Page {page.number}"), picture_part(page.image)],
-                )
+                answer = self.sarvam.transcribe(page, prompt("document-transcript-v1.txt"))
                 if not answer.readable or not any(c.isalnum() for c in answer.text):
                     raise ProviderError("UNREADABLE_DOCUMENT_PAGE")
                 text = answer.text
@@ -99,6 +94,19 @@ class DocumentProcessor:
         self.sarvam = sarvam
         self.scanner = scanner
         self.converter = converter
+
+    def read_email_profile(self, content: bytes) -> tuple[DocumentFacts, list[Page]]:
+        """Extract a previously classified email application from its original text."""
+        self.scanner.scan(content)
+        try:
+            source = content.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ProviderError("INVALID_DOCUMENT") from exc
+        if not source.strip():
+            raise ProviderError("EMPTY_DOCUMENT")
+        if len(source) > MAX_TEXT_CHARS:
+            raise ProviderError("EXTRACTED_TEXT_TOO_LARGE")
+        return self.extract([DocumentPage(number=1, text=source)], "cv", email_profile=True)
 
     def read(
         self, content: bytes, mime_type: str, kind: DocumentKind
@@ -139,14 +147,19 @@ class DocumentProcessor:
         return visible
 
     def extract(
-        self, visible: list[DocumentPage], kind: DocumentKind
+        self, visible: list[DocumentPage], kind: DocumentKind, *, email_profile: bool = False
     ) -> tuple[DocumentFacts, list[Page]]:
         with observe(
             "phase2.screen_document",
             as_type="guardrail",
             input_fields={"document_type": kind, "pages": len(visible)},
         ) as screening:
-            guard = self.sarvam.guard(visible, kind)
+            # Mail intake already classifies the purpose of the body, including sparse applications.
+            guard = (
+                self.sarvam.guard_window(visible, kind, classify=False)
+                if email_profile
+                else self.sarvam.guard(visible, kind)
+            )
             annotate(screening, output={"decision": guard or "pass"})
         if guard:
             raise ProviderError(guard)
@@ -154,7 +167,15 @@ class DocumentProcessor:
         facts = self.sarvam.generate(
             DocumentFacts,
             prompt("document-facts-v1.txt"),
-            [data_part({"kind": kind, "pages": [page.model_dump() for page in pages]})],
+            [
+                data_part(
+                    {
+                        "kind": kind,
+                        "pages": [page.model_dump() for page in pages],
+                        **({"source": "email_application"} if email_profile else {}),
+                    }
+                )
+            ],
             max_tokens=16_384,
         )
         source = {page.number: normalized(page.text) for page in pages}
@@ -165,6 +186,20 @@ class DocumentProcessor:
             if not quote or quote not in source.get(citation.page, ""):
                 raise ProviderError("UNSUPPORTED_EXTRACTION_EVIDENCE", retryable=True)
         if kind == "cv":
+            # Location must be present in the visible source; it is directory metadata.
+            facts = facts.model_copy(
+                update={
+                    field: value
+                    if value
+                    and normalized(value)
+                    and any(normalized(value) in page for page in source.values())
+                    else None
+                    for field, value in (
+                        ("current_city", facts.current_city),
+                        ("current_state", facts.current_state),
+                    )
+                }
+            )
             facts = recover_employment_dates(
                 facts, {page.number: page.text for page in pages if page.number is not None}
             )
