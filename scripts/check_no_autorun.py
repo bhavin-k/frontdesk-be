@@ -79,13 +79,18 @@ AUTO_RUN_SUFFIXES = {".json", ".jsonc", ".code-workspace"}
 
 def tracked_files(root: Path) -> list[Path]:
     """Tracked files when `root` is a git checkout, otherwise every file under it."""
+    # Git discovers parent repositories, even when root is a separate directory to scan.
     if (root / ".git").exists():
-        listing = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z"],
-            capture_output=True,
-            check=True,
-        ).stdout.decode("utf-8", "replace")
-        return [root / name for name in listing.split("\0") if name and (root / name).is_file()]
+        try:
+            listing = subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-z"],
+                capture_output=True,
+                check=True,
+            ).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.CalledProcessError):
+            listing = None
+        if listing is not None:
+            return [root / name for name in listing.split("\0") if name and (root / name).is_file()]
     return [
         path
         for path in root.rglob("*")
