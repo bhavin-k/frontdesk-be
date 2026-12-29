@@ -43,7 +43,7 @@ from recruitment.modules.document_processing.services.render_process import (
 )
 from recruitment.modules.document_processing.services.visibility import visible_pages
 from recruitment.modules.email.adapters.composio import ComposioMailbox
-from recruitment.modules.email.adapters.outlook import read_reply, send
+from recruitment.modules.email.adapters.outlook import read_reply
 from recruitment.modules.email.services.composio_events import authenticated
 from recruitment.modules.hr_review.services.evidence_review import evidence_review
 from recruitment.modules.screening.schemas.information import InformationAnswer, InformationAnswers
@@ -585,18 +585,20 @@ def test_outlook_sends_in_original_thread_and_confirms_sent_copy(monkeypatch, sh
     monkeypatch.setattr(adapter, "outlook", proxy)
     message = {
         "id": uuid4(),
-        "subject": "Screening",
+        "subject": "Re: Screening invitation for Upwork [a8637050]",
         "to_address": "candidate@example.com",
         "provider_thread_id": "conversation",
         "provider_parent_id": "parent/=",
     }
-    assert send(adapter, account, message, "Please confirm your number") == {
+    assert adapter.send(account, message, "Please confirm your number") == {
         "id": "sent",
         "threadId": "conversation",
         "internetMessageId": "<real@outlook>",
     }
     root = "/users/recruiting%40example.com" if shared else "/me"
     assert calls[0][:2] == ("POST", root + "/messages/parent%2F%3D/createReply")
+    assert calls[1][2]["subject"] == "Re: Screening invitation for Upwork"
+    assert "a8637050" not in calls[1][2]["body"]["content"]
     assert calls[1][2]["toRecipients"] == [{"emailAddress": {"address": "candidate@example.com"}}]
     assert calls[1][2]["singleValueExtendedProperties"][0]["value"] == str(message["id"])
     assert calls[2][:2] == ("POST", root + "/messages/draft/send")
@@ -672,3 +674,36 @@ def test_incoming_gmail_attachment_and_email_html(monkeypatch):
     )
     assert "&lt;script&gt;" in html and "&lt;candidate&gt;" in html
     assert "Choose your screening time" in html and "Frontdesk" in html
+
+
+def test_gmail_old_screening_reply_keeps_headers_without_visible_tag(monkeypatch):
+    from base64 import urlsafe_b64decode
+    from email import message_from_bytes, policy
+
+    from recruitment.modules.email.services.templates import candidate_subject
+
+    adapter = ComposioMailbox("fictional", fake=False)
+    captured = {}
+
+    def capture(_mailbox, _method, _path, *, body):
+        captured.update(body)
+        return {"id": "sent", "threadId": "original"}
+
+    monkeypatch.setattr(adapter, "gmail", capture)
+    adapter.send(
+        {"provider": "gmail", "mailbox_address": "team@example.com"},
+        {
+            "subject": "Re: Screening invitation for Upwork [a8637050]",
+            "to_address": "candidate@example.com",
+            "provider_thread_id": "original",
+            "internet_message_id": "<reply@example.com>",
+            "in_reply_to": "<original@example.com>",
+        },
+        "Please confirm your availability.",
+    )
+    mime = message_from_bytes(urlsafe_b64decode(captured["raw"]), policy=policy.default)
+    assert mime["Subject"] == "Re: Screening invitation for Upwork"
+    assert mime["In-Reply-To"] == "<original@example.com>"
+    assert captured["threadId"] == "original"
+    assert "a8637050" not in mime.get_body().get_content()
+    assert candidate_subject("Project [abcdef12]") == "Project [abcdef12]"

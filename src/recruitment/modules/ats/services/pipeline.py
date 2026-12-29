@@ -15,6 +15,7 @@ from recruitment.modules.bulk_intake.models.records import missing
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.cv_matching.schemas.assessment import REVIEW_THRESHOLD
 from recruitment.modules.email.services.outcomes import queue_outcome
+from recruitment.modules.email.services.templates import candidate_subject
 from recruitment.modules.screening.services.outreach import (
     candidate_thread,
     enqueue_message,
@@ -151,6 +152,10 @@ def application_details(database: SharedDatabase, tenant: UUID, application: UUI
                ORDER BY occurred_at DESC,id DESC LIMIT 1""",
             (tenant, application),
         ).fetchone()
+    for event in events:
+        data = event["after_data"]
+        if data and data.get("subject"):
+            data["subject"] = candidate_subject(data["subject"])
     combined = result.get("interview_score")
     return {
         **result,

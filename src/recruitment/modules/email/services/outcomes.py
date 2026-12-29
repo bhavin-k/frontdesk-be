@@ -7,6 +7,7 @@ from recruitment.common.models.database import Connection, Row
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.models.records import enqueue
+from recruitment.modules.email.services.templates import candidate_subject
 from recruitment.modules.screening.services.booking_tokens import IST
 from recruitment.modules.screening.services.information import authored_reply
 from recruitment.modules.screening.services.outreach import active_mailbox, simulated_mailbox
@@ -193,6 +194,7 @@ def queue_outcome(
             f"the process and wish you the very best.\n\nKind regards,\n{company} recruitment team"
         )
         kind = "screening_rejection"
+    subject = candidate_subject(subject)
     message = uuid4()
     in_reply_to = None
     if reply_to and previous:

@@ -10,6 +10,7 @@ import httpx
 from recruitment.common.models.database import Row
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
+from recruitment.modules.email.services.templates import candidate_subject
 
 COMPOSIO_API = "https://backend.composio.dev/api/v3.1"
 GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
@@ -180,6 +181,8 @@ class ComposioMailbox:
         self.request("DELETE", "/connected_accounts/" + quote(account_id, safe=""))
 
     def send(self, mailbox: Row, message: Row, body: str) -> Row:
+        # Jobs queued before the subject change can still carry the original thread title.
+        message = {**message, "subject": candidate_subject(message["subject"])}
         if self.fake:
             thread = message["provider_thread_id"].replace("pending:", "fake-thread:", 1)
             return {"id": f"fake:{message['id']}", "threadId": thread}

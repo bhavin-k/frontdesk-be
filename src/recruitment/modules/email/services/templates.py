@@ -1,5 +1,13 @@
+import re
 from html import escape
 from urllib.parse import urlsplit
+
+
+def candidate_subject(subject: str) -> str:
+    """Remove the old screening tag without changing unrelated bracketed job titles."""
+    if "screening invitation for " in subject.casefold():
+        return re.sub(r" +\[[0-9a-fA-F]{8}\] *\Z", "", subject)
+    return subject
 
 
 def frontdesk_email(subject: str, body: str) -> str:

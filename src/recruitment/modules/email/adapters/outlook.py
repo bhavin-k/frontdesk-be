@@ -96,7 +96,6 @@ def send(adapter: ComposioMailbox, mailbox: Row, message: Row, body: str) -> Row
         draft_id = draft.get("id")
         if not isinstance(draft_id, str):
             raise ProviderError("OUTLOOK_DRAFT_RESPONSE")
-        del payload["subject"]
         adapter.outlook(mailbox, "PATCH", f"{messages}/{quote(draft_id, safe='')}", body=payload)
     else:
         if not message["provider_thread_id"].startswith("pending:"):

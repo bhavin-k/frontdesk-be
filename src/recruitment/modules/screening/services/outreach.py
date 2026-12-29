@@ -11,6 +11,7 @@ from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.models.records import enqueue, missing
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.email.adapters.composio import TEST_MAILBOX_ADDRESS
+from recruitment.modules.email.services.templates import candidate_subject
 from recruitment.modules.screening.services.booking_tokens import (
     INVITE_LIFETIME,
     booking_token,
@@ -94,7 +95,7 @@ def enqueue_message(
             key,
             screening["mailbox_address"],
             screening["email"],
-            subject or screening["subject"],
+            candidate_subject(subject or screening["subject"]),
             body,
         ),
     ).fetchone()
