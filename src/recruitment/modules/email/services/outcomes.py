@@ -25,7 +25,8 @@ def record_outcome_reply(
               AND a.id::text=m.template_data->>'application_id' AND a.candidate_id=t.candidate_id
            WHERE t.tenant_id=%s AND t.mailbox_id=%s AND t.provider_thread_id=%s
               AND m.direction='outbound' AND m.delivery_status='sent'
-              AND m.kind IN ('human_interview','screening_rejection') AND lower(m.to_address)=%s
+              AND m.kind IN ('human_interview','screening_rejection','hr_message') AND
+                lower(m.to_address)=%s
            ORDER BY m.sent_at DESC LIMIT 1""",
         (tenant, mailbox["id"], message["threadId"], sender),
     ).fetchone()
@@ -73,6 +74,9 @@ def queue_outcome(
     action: str,
     note: str,
     interview_at: datetime | None,
+    *,
+    subject_line: str | None = None,
+    reply_to: UUID | None = None,
 ) -> None:
     candidate = connection.execute(
         """SELECT c.id,c.email,c.full_name,c.email_opt_out_at,o.title,t.name AS company
@@ -94,7 +98,28 @@ def queue_outcome(
             "CONTACT_NEEDED", "Check the candidate's email and contact preferences.", 409
         )
     previous = None
-    if action == "reschedule_interview":
+    mailbox: Row | None
+    if reply_to:
+        previous = connection.execute(
+            """SELECT b.*,t.id AS thread_id,t.subject,m.internet_message_id,m.provider_message_id
+               FROM frontdesk.email_messages m
+               JOIN frontdesk.email_threads t ON (t.tenant_id,t.id)=(m.tenant_id,m.thread_id)
+               JOIN frontdesk.mailbox_connections b ON (b.tenant_id,b.id)=(m.tenant_id,m.mailbox_id)
+               WHERE m.tenant_id=%s AND m.id=%s AND t.candidate_id=%s
+                 AND m.delivery_status IN ('received','sent') AND b.status='active'
+                 AND lower(CASE WHEN m.direction='inbound' THEN m.from_address ELSE
+                   m.to_address END)=%s
+                 AND (m.template_data->>'application_id'=%s::text OR EXISTS (
+                    SELECT 1 FROM frontdesk.screenings s WHERE s.tenant_id=m.tenant_id
+                    AND s.application_id=%s AND s.email_thread_id=m.thread_id))""",
+            (tenant, reply_to, candidate["id"], candidate["email"], application, application),
+        ).fetchone()
+        if not previous:
+            raise AppError(
+                "INVALID_REPLY", "Check the recipient and reconnect the original inbox.", 409
+            )
+        mailbox = previous
+    elif action == "reschedule_interview":
         previous = connection.execute(
             """SELECT b.*,t.id AS thread_id,t.subject,m.delivery_status,m.to_address,
                       m.internet_message_id
@@ -135,7 +160,13 @@ def queue_outcome(
     name = candidate["full_name"] or "there"
     title = " ".join(candidate["title"].split())[:140]
     company = candidate["company"]
-    if action in {"interview", "reschedule_interview"}:
+    if subject_line is not None:
+        if not subject_line.strip() or not note.strip():
+            raise AppError("EMPTY_MAIL", "Enter a subject and message.", 422)
+        subject = previous["subject"] if previous else subject_line.strip()
+        body = note.strip()
+        kind = "hr_message"
+    elif action in {"interview", "reschedule_interview"}:
         assert interview_at is not None
         when = interview_at.astimezone(IST).strftime("%A, %d %B %Y at %I:%M %p IST")
         subject = previous["subject"] if previous else f"Interview invitation — {title}"
@@ -164,7 +195,10 @@ def queue_outcome(
         kind = "screening_rejection"
     message = uuid4()
     in_reply_to = None
-    if previous:
+    if reply_to and previous:
+        thread = previous["thread_id"]
+        in_reply_to = previous["internet_message_id"]
+    elif previous:
         thread = previous["thread_id"]
         parent = connection.execute(
             """SELECT internet_message_id FROM frontdesk.email_messages
@@ -204,6 +238,7 @@ def queue_outcome(
                 {
                     "application_id": str(application),
                     "action": action,
+                    "actor": str(actor),
                     "interview_at": interview_at.isoformat() if interview_at else None,
                 }
             ),

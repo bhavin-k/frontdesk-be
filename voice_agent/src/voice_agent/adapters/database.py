@@ -91,6 +91,10 @@ async def initialize_database(settings: Settings, schema_path: Path) -> None:
             schema_path.with_name("009_remove_better_auth.sql").read_text(encoding="utf-8"),
             prepare=False,
         )
+        await connection.execute(
+            schema_path.with_name("013_screening_retries.sql").read_text(encoding="utf-8"),
+            prepare=False,
+        )
         count = await (
             await connection.execute("""
             SELECT count(*) FROM information_schema.tables

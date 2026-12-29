@@ -124,6 +124,8 @@ def process_incoming(
     tenant: UUID,
     mailbox_id: UUID,
     provider_id: str,
+    *,
+    review_job: str | None = None,
 ) -> None:
     with database.transaction() as connection:
         mailbox = connection.execute(
@@ -138,22 +140,27 @@ def process_incoming(
             (tenant, mailbox_id),
         ).fetchone()
     if not mailbox:
+        if review_job:
+            raise AppError("MAILBOX_UNAVAILABLE", "Reconnect the recruiting mailbox.", 409)
         return
     adapter = mailer(settings)
     message = incoming.read_message(adapter, mailbox, provider_id)
     if not message:
+        if review_job:
+            raise AppError("MAIL_MISSING", "The original email is unavailable.", 404)
         return
-    reply = record_screening_reply(
-        database, settings, tenant, mailbox_id, provider_id, remote=message
-    )
-    if reply:
-        handle_reply(database, sarvam, tenant, *reply)
-        return
+    if not review_job:
+        reply = record_screening_reply(
+            database, settings, tenant, mailbox_id, provider_id, remote=message
+        )
+        if reply:
+            handle_reply(database, sarvam, tenant, *reply)
+            return
     sender = normalize_email(message["sender"])
     if not sender or mailbox["role"] not in {"admin", "recruiter"}:
         return
     with database.transaction() as connection:
-        if record_outcome_reply(connection, tenant, mailbox, sender, message):
+        if not review_job and record_outcome_reply(connection, tenant, mailbox, sender, message):
             return
         existing = connection.execute(
             """SELECT t.id,c.email,t.intake_status,
@@ -178,11 +185,24 @@ def process_incoming(
         recorded = connection.execute(
             """SELECT template_data,body_text FROM frontdesk.email_messages
                WHERE tenant_id=%s AND mailbox_id=%s AND provider_message_id=%s
-                 AND kind='application_intake'""",
+                 AND kind IN ('application_intake','reply:flagged')""",
             (tenant, mailbox_id, message["id"]),
         ).fetchone()
     files = incoming.attachments(adapter, mailbox, message)[:MAX_BATCH_FILES]
-    if recorded:
+    if recorded and recorded["template_data"].get("cleared"):
+        return
+    if review_job:
+        if not recorded or recorded["template_data"].get("review_job") != review_job:
+            return
+        if recorded["template_data"]["intent"] == "suspicious":
+            checked = classify_email(sarvam, message, [str(item["name"])[:240] for item in files])
+            if checked not in {"application", "application_body"}:
+                raise AppError("FLAGGED", "Upload a clean copy of this CV.", 409)
+        intent = "application"
+        body_only = not files
+    elif recorded:
+        if recorded["template_data"].get("review_job"):
+            return
         intent = recorded["template_data"]["intent"]
         body_only = bool(recorded["template_data"].get("body_only"))
     else:
@@ -192,11 +212,17 @@ def process_incoming(
         )
         body_only = classification == "application_body"
         intent = "application" if body_only else classification
-    if intent == "unrelated":
+    if (
+        intent == "unrelated"
+        and not files
+        and (not existing or existing["email"] != sender or existing["original_sender"] != sender)
+    ):
         return
     batch = uuid5(mailbox_id, str(message["id"]))
     thread = existing["id"] if existing else uuid5(mailbox_id, str(message["threadId"]))
     message_id = uuid5(batch, "inbound")
+    if review_job:
+        batch = uuid5(UUID(review_job), "cv-import")
     authored = recorded["body_text"] if recorded else authored_reply(message["content"])
     body_content = authored.encode("utf-8") if body_only and authored.strip() else None
     body_only = body_content is not None
@@ -221,7 +247,7 @@ def process_incoming(
             """INSERT INTO frontdesk.email_messages
                (tenant_id,id,thread_id,mailbox_id,direction,kind,provider_message_id,internet_message_id,
                 from_address,to_address,subject,body_text,delivery_status,received_at,template_data)
-               VALUES (%s,%s,%s,%s,'inbound','application_intake',
+               VALUES (%s,%s,%s,%s,'inbound',%s,
                        %s,%s,%s,%s,%s,%s,'received',now(),%s)
                ON CONFLICT (tenant_id,mailbox_id,provider_message_id) DO NOTHING""",
             (
@@ -229,6 +255,7 @@ def process_incoming(
                 message_id,
                 thread,
                 mailbox_id,
+                "reply:flagged" if intent == "unrelated" else "application_intake",
                 message["id"],
                 message.get("internetMessageId") or "",
                 sender,
@@ -238,12 +265,15 @@ def process_incoming(
                 Jsonb(
                     {
                         "intent": intent,
+                        "files": [safe_filename(str(f["name"])) for f in files],
                         "batch": str(batch) if files and intent == "application" else None,
                         "body_only": body_only,
                     }
                 ),
             ),
         )
+    if review_job and not files:
+        raise AppError("MISSING_CV", "No CV or application text was found.", 422)
     if intent != "application" or not files:
         return
     identity = ActorIdentity(
@@ -272,6 +302,21 @@ def process_incoming(
     saved_batch = service.create(
         identity, CreateBatch(id=batch, kind="cv", files=descriptors), email_source=source
     )
+    if review_job:
+        with database.transaction() as connection:
+            connection.execute(
+                """UPDATE frontdesk.email_messages SET kind='application_intake',
+                   template_data=(template_data-'attachment_errors') || %s
+                   WHERE tenant_id=%s AND mailbox_id=%s AND provider_message_id=%s
+                     AND template_data->>'review_job'=%s""",
+                (
+                    Jsonb({"batch": str(batch), "intent": "application", "body_only": body_only}),
+                    tenant,
+                    mailbox_id,
+                    message["id"],
+                    review_job,
+                ),
+            )
     for index, file in enumerate(files):
         if saved_batch["files"][index]["status"] != "awaiting_upload":
             continue

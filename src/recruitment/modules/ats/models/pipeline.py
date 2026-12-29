@@ -1,7 +1,8 @@
 from recruitment.modules.hr_review.services.review import MATCHES
 
 PIPELINE = f"""
-    SELECT a.id,a.candidate_id,a.opening_id,a.resume_revision_id,a.job_revision_id,
+    SELECT a.id,a.stage,c.email,c.phone_e164,a.candidate_id,a.opening_id,
+      a.resume_revision_id,a.job_revision_id,
            coalesce(c.full_name,'Candidate details needed') AS name,o.title,
            m.score AS match_score,s.id AS screening_id,s.overall_score AS screening_score,
            a.updated_at, s.status AS screening_status, s.invite_status, a.automation_paused_at,
@@ -64,7 +65,8 @@ PIPELINE = f"""
     ) s ON true
     WHERE a.tenant_id=%s AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
     UNION ALL
-    SELECT m.id,m.candidate_id,m.opening_id,m.resume_revision_id,m.job_revision_id,
+    SELECT m.id,NULL::text,NULL::text,NULL::text,m.candidate_id,m.opening_id,
+      m.resume_revision_id,m.job_revision_id,
            coalesce(m.full_name,'Candidate details needed'),m.title,m.score,NULL,NULL,
            coalesce(m.scored_at,m.created_at),NULL,NULL,NULL,NULL,NULL,
            ARRAY[]::text[],'review',NULL,false

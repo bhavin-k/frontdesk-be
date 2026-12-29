@@ -104,17 +104,6 @@ class ScreeningSession:
     ) -> None:
         self.attempt, self.snapshot, self.store = attempt, snapshot, store
         self.resume_deadline = resume_deadline
-        self.resume_duration = (
-            max(
-                1,
-                min(
-                    snapshot.config.duration_seconds,
-                    int((resume_deadline - datetime.now(UTC)).total_seconds()),
-                ),
-            )
-            if resume_deadline
-            else None
-        )
         self.phase = Phase.IDENTITY
         self._saved_progress = {item.position: item for item in saved_progress or ()}
         self.resolved = snapshot.resolved_positions | self._saved_progress.keys()
@@ -407,6 +396,10 @@ class ScreeningSession:
     def greeting(self) -> str:
         """Disclose the AI and ask who answered before exposing application details."""
         name = self.snapshot.config.candidate_name.split()[0]
+        if self.attempt.attempt_kind == "reconnect":
+            if self.hindi:
+                return f"मैं फ़्रंटडेस्क की एआई सहायक हूँ। क्या मैं अभी भी {name} से बात कर रही हूँ?"
+            return f"It's Frontdesk’s AI assistant again. Is this still {name}?"
         if self.hindi:
             return f"नमस्ते, मैं फ़्रंटडेस्क की एआई सहायक हूँ। क्या आप {name} हैं?"
         return f"Hello, I'm Frontdesk's AI screening assistant. Am I speaking with {name}?"
@@ -444,31 +437,40 @@ class ScreeningSession:
     def consent_prompt(self) -> str:
         """Disclose what will be captured before asking to proceed."""
         config = self.snapshot.config
-        duration = self.resume_duration or config.duration_seconds
-        minutes, remainder = divmod(duration, SECONDS_PER_MINUTE)
-        if remainder:
-            amount, english_unit, hindi_unit = config.duration_seconds, "seconds", "सेकंड"
+        duration = config.duration_seconds
+        if self.resume_deadline:
+            left = (self.resume_deadline - datetime.now(UTC)).total_seconds()
+            duration = max(0, min(duration, int(left)))
+        minutes, seconds = divmod(duration, SECONDS_PER_MINUTE)
+        if self.resume_deadline:
+            if self.hindi:
+                notice = (
+                    f"स्क्रीनिंग के लिए करीब {minutes} मिनट बाकी हैं।"
+                    if minutes
+                    else "स्क्रीनिंग के लिए एक मिनट से कम समय बचा है।"
+                )
+            elif minutes:
+                unit = "minute" if minutes == 1 else "minutes"
+                notice = f"We have about {minutes} {unit} left."
+            else:
+                notice = "We have less than a minute left."
         else:
-            amount, english_unit, hindi_unit = (
-                minutes,
-                "minute" if minutes == 1 else "minutes",
-                "मिनट",
-            )
+            amount = duration if seconds else minutes
+            if self.hindi:
+                unit = "सेकंड" if seconds else "मिनट"
+                notice = f"स्क्रीनिंग में अधिकतम {amount} {unit} लगेंगे।"
+            else:
+                unit = "seconds" if seconds else "minute" if minutes == 1 else "minutes"
+                notice = f"This screening takes up to {amount} {unit}."
         if self.hindi:
             capture = "कॉल की रिकॉर्डिंग और लिखित विवरण" if config.record_audio else "लिखित विवरण"
-            return (
-                f"स्क्रीनिंग में अधिकतम {amount} {hindi_unit} लगेंगे। "
-                f"मूल्यांकन के लिए हम {capture} रखेंगे। क्या यह ठीक है?"
-            )
+            return f"{notice} मूल्यांकन के लिए हम {capture} रखेंगे। क्या यह ठीक है?"
         capture = (
             "record the audio and keep a transcript"
             if config.record_audio
             else "keep a written transcript"
         )
-        return (
-            f"This screening takes up to {amount} {english_unit}. "
-            f"We'll {capture} for evaluation. Does that work for you?"
-        )
+        return f"{notice} We'll {capture} for evaluation. Does that work for you?"
 
     def question_mix(self) -> dict[str, int]:
         """Count the categories in the frozen screening without exposing question text."""

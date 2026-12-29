@@ -5,6 +5,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from recruitment.core.errors import AppError
+from recruitment.modules.company.models.workspace_rules import ScreeningHours
 
 IST = ZoneInfo("Asia/Kolkata")
 SLOT_DURATION = timedelta(minutes=30)
@@ -46,16 +47,15 @@ def invalid_token() -> AppError:
     return AppError("BOOKING_LINK_INVALID", "This booking link is invalid or expired.", 404)
 
 
-def candidate_slots(now: datetime, expiry: datetime) -> list[datetime]:
+def candidate_slots(now: datetime, expiry: datetime, hours: ScreeningHours) -> list[datetime]:
     today = now.astimezone(IST).date()
     slots = []
     for offset in range(INVITE_LIFETIME.days):
         day = today + timedelta(days=offset)
         if day.weekday() >= 5:
             continue
-        for hour in range(10, 18):
-            for minute in (0, 30):
-                start = datetime(day.year, day.month, day.day, hour, minute, tzinfo=IST)
-                if now + timedelta(minutes=15) <= start < expiry:
-                    slots.append(start.astimezone(UTC))
+        for minutes in range(hours.start, hours.end, SLOT_DURATION // timedelta(minutes=1)):
+            start = datetime(day.year, day.month, day.day, tzinfo=IST) + timedelta(minutes=minutes)
+            if now + timedelta(minutes=15) <= start < expiry:
+                slots.append(start.astimezone(UTC))
     return slots

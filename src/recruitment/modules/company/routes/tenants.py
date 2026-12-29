@@ -13,7 +13,7 @@ from recruitment.common.api.schemas import (
 )
 from recruitment.common.api.services import Services
 from recruitment.modules.auth.routes.dependencies import Actor
-from recruitment.modules.company.models.workspace_rules import MemberRoleUpdate
+from recruitment.modules.company.models.workspace_rules import MemberRoleUpdate, ScreeningHours
 
 router = APIRouter(prefix="/api/v1/tenants", tags=["Businesses"])
 
@@ -51,6 +51,19 @@ def add_member(
 def remove_member(tenant_id: UUID, user_id: UUID, actor: Actor, services: Services) -> Response:
     services.tenants.remove_member(actor, tenant_id, user_id)
     return Response(status_code=204)
+
+
+@router.get("/{tenant_id}/screening-hours")
+def screening_hours(tenant_id: UUID, actor: Actor, services: Services) -> ScreeningHours:
+    return ScreeningHours.model_validate(services.tenants.screening_hours(actor, tenant_id))
+
+
+@router.patch("/{tenant_id}/screening-hours")
+def update_screening_hours(
+    tenant_id: UUID, payload: ScreeningHours, actor: Actor, services: Services
+) -> ScreeningHours:
+    services.tenants.screening_hours(actor, tenant_id, payload.model_dump())
+    return payload
 
 
 @router.get("/{tenant_id}/retention-settings", response_model=RetentionRead)

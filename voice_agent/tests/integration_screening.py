@@ -139,7 +139,7 @@ async def exercise_shared_ats_workspace() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("end_reason", ["off_topic_limit", "deadline"])
+@pytest.mark.parametrize("end_reason", ["off_topic_limit", "deadline", "limit"])
 def test_reconnect_preserves_progress_and_remaining_time(
     monkeypatch: pytest.MonkeyPatch, end_reason: str
 ) -> None:
@@ -250,6 +250,21 @@ async def exercise_reconnect(monkeypatch: pytest.MonkeyPatch, end_reason: str) -
                 "duration_seconds": 600,
             }
         )
+        if end_reason == "limit":
+            closure["screening_started_at"] = started.isoformat()
+            for _ in range(3):
+                await attempts.finish(retry, "disconnected", closure=closure)
+                async with owner.transaction() as conn:
+                    pending = await (
+                        await conn.execute(
+                            "SELECT id FROM call_attempts WHERE booking_id=%s AND status='queued'",
+                            (booking,),
+                        )
+                    ).fetchone()
+                assert pending
+                retry = await attempts.get(pending["id"])
+                assert retry and await attempts.reserve(retry)
+                assert await attempts.bind(retry, str(uuid4()), answered=True)
         await attempts.finish(retry, "disconnected", closure=closure)
         async with owner.transaction() as conn:
             result = await (
@@ -263,7 +278,17 @@ async def exercise_reconnect(monkeypatch: pytest.MonkeyPatch, end_reason: str) -
                     "SELECT count(*) AS total FROM call_attempts WHERE booking_id=%s", (booking,)
                 )
             ).fetchone()
-            assert more["total"] == 2
+            assert more["total"] == (5 if end_reason == "limit" else 2)
+            notices = await (
+                await conn.execute(
+                    """SELECT payload->>'kind' AS kind FROM workflow_jobs
+                   WHERE tenant_id=%s AND dedupe_key=%s""",
+                    (initial.tenant_id, f"phase2:call-missed:{booking}"),
+                )
+            ).fetchall()
+            assert notices == (
+                [] if end_reason == "off_topic_limit" else [{"kind": f"call_interrupted:{booking}"}]
+            )
     finally:
         async with owner.transaction() as conn:
             await conn.execute(

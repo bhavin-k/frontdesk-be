@@ -130,8 +130,8 @@ def record_screening_reply(
                      ON (a.tenant_id,a.id)=(s.tenant_id,s.application_id)
                    WHERE s.tenant_id=%s AND t.mailbox_id=%s AND lower(c.email)=%s
                      AND s.status IN
-                         ('invited','booked','awaiting_rebooking','in_progress','needs_recruiter')
-                     AND a.stage IN ('shortlisted','screening')
+                         ('invited','booked','awaiting_rebooking','in_progress','needs_recruiter','completed')
+                     AND a.stage IN ('shortlisted','screening','screened')
                      AND NOT EXISTS (SELECT 1 FROM frontdesk.email_threads existing
                          WHERE existing.tenant_id=s.tenant_id AND existing.mailbox_id=t.mailbox_id
                            AND existing.provider_thread_id=%s) LIMIT 2""",
@@ -208,10 +208,24 @@ def handle_reply(
     screening: UUID,
     message: UUID,
 ) -> None:
+    def review_context(thread: Row) -> bool:
+        return bool(
+            (
+                thread["status"] == "completed"
+                or thread["status"] == "needs_recruiter"
+                and thread["disconnected"]
+            )
+            and thread["application_stage"] in {"screening", "screened", "shortlisted"}
+            and not thread["email_opt_out_at"]
+            and not thread["automation_paused_at"]
+            and thread["opening_status"] == "open"
+            and thread["mailbox_status"] == "active"
+        )
+
     def guarded_reply() -> Row | None:
         with database.transaction() as connection:
             thread = candidate_thread(connection, tenant, screening)
-            if not thread or not reply_allowed(thread):
+            if not thread or not (reply_allowed(thread) or review_context(thread)):
                 return None
             return connection.execute(
                 """SELECT m.body_text,j.description_text,m.thread_id,m.mailbox_id,m.created_at,
@@ -265,13 +279,13 @@ def handle_reply(
             [
                 data_part(
                     {
-                        "reply": authored_reply(reply["body_text"]),
                         "conversation_summary": memory["summary"] if memory else "",
                         "thread": message_context(list(reversed(history))),
                         "published_job": (reply["description_text"] or "")[:MAX_JOB_CONTEXT],
                         "requested_fields": reply["information_pending"],
                         "collected_fields": reply["information_answers"],
                         "booking_status": reply["screening_status"],
+                        "reply": authored_reply(reply["body_text"]),
                     }
                 )
             ],
@@ -281,7 +295,8 @@ def handle_reply(
             "intent": output.intent,
             "job_quote": output.job_quote,
             "return_on": output.return_on.isoformat() if output.return_on else None,
-            "awaiting_details": bool(reply["information_pending"]),
+            "awaiting_details": bool(reply["information_pending"])
+            and reply["screening_status"] not in {"completed", "needs_recruiter"},
         }
 
     def apply_reply(state: ReplyState, answers: dict[InformationField, str]) -> ReplyState:
@@ -290,7 +305,7 @@ def handle_reply(
         with database.transaction() as connection:
             lock(connection, f"phase2-tenant:{tenant}")
             thread = candidate_thread(connection, tenant, screening)
-            if not thread or not reply_allowed(thread):
+            if not thread or not (reply_allowed(thread) or review_context(thread)):
                 return {}
             if intent == "question":
                 job = connection.execute(
@@ -316,6 +331,50 @@ def handle_reply(
                 ),
             ).fetchone()
             if not receipt:
+                return {}
+            if intent in {"irrelevant", "manipulation"}:
+                connection.execute(
+                    """INSERT INTO frontdesk.hr_alerts(tenant_id,label,application_id)
+                    VALUES (%s,'Flagged email · automation skipped',%s)""",
+                    (tenant, thread["application_id"]),
+                )
+                if review_context(thread):
+                    return {}
+            if review_context(thread) and intent in {"not_interested", "opt_out"}:
+                connection.execute(
+                    """INSERT INTO
+                  frontdesk.hr_alerts(tenant_id,label,application_id)
+                    VALUES (%s,'Candidate declined contact',%s)""",
+                    (tenant, thread["application_id"]),
+                )
+                if intent == "opt_out":
+                    connection.execute(
+                        """UPDATE frontdesk.candidates SET email_opt_out_at=now()
+                      WHERE tenant_id=%s AND id=%s""",
+                        (tenant, thread["candidate_id"]),
+                    )
+                return {}
+            if review_context(thread):
+                if intent in {"reschedule", "booking", "human", "question"}:
+                    connection.execute(
+                        """UPDATE frontdesk.email_messages SET kind='reply:review'
+                        WHERE tenant_id=%s AND id=%s""",
+                        (tenant, message),
+                    )
+                    connection.execute(
+                        """INSERT INTO frontdesk.hr_alerts(tenant_id,label,application_id)
+                        VALUES (%s,'Screening request needs HR review',%s)""",
+                        (tenant, thread["application_id"]),
+                    )
+                    enqueue_message(
+                        connection,
+                        tenant,
+                        thread,
+                        f"review_ack:{screening}",
+                        "Thanks for getting in touch. Our hiring team is reviewing your request. "
+                        "We will email you when we have an update.",
+                        parent=receipt["internet_message_id"],
+                    )
                 return {}
             if intent in {"irrelevant", "manipulation"}:
                 count = connection.execute(
@@ -508,7 +567,7 @@ def reply_allowed(thread: Row) -> bool:
         and thread["opening_status"] == "open"
         and not thread["automation_paused_at"]
         and thread["handoff_status"] != "open"
-        and thread["status"] in {"invited", "booked", "awaiting_rebooking", "needs_recruiter"}
+        and thread["status"] in {"invited", "booked", "awaiting_rebooking"}
     )
 
 

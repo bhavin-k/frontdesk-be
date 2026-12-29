@@ -378,9 +378,9 @@ class Conversation:
             return await self._repeat_opening(args)
         if self.session.attempt.attempt_kind == "reconnect":
             continuation = (
-                "हमारी पिछली कॉल बीच में कट गई थी। आइए वहीं से जारी रखते हैं।"
+                "हमारी पिछली कॉल बीच में कट गई थी।"
                 if self.session.hindi
-                else "Our previous call was interrupted. Let's continue where we left off."
+                else "Our previous call was interrupted."
             )
             return self._say_at(Node.CONSENT, f"{continuation} {self.session.consent_prompt()}")
         acknowledgement = _complete_line(action.acknowledgement) or (

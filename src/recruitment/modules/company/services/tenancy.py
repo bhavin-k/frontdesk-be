@@ -203,6 +203,31 @@ class TenancyService:
     def remove_member(self, principal: Principal, tenant_id: UUID, user_id: UUID) -> None:
         self.change_member(principal, tenant_id, user_id, None)
 
+    def screening_hours(
+        self, principal: Principal, tenant_id: UUID, hours: dict[str, int] | None = None
+    ) -> dict[str, int]:
+        with self.scope(principal, tenant_id) as session:
+            if hours is not None:
+                actor = self.admin(session, principal, tenant_id)
+                session.execute(
+                    text("""UPDATE frontdesk.tenants SET settings=jsonb_set(settings,
+                        '{screening_hours}',CAST(:hours AS jsonb)),
+                        settings_version=settings_version+1,
+                        updated_at=now() WHERE id=:tenant"""),
+                    {"hours": json.dumps(hours), "tenant": tenant_id},
+                )
+                self.audit(session, actor, "screening.hours_changed", tenant_id, hours)
+                return hours
+            return (
+                session.scalar(
+                    text(
+                        "SELECT settings->'screening_hours' FROM frontdesk.tenants WHERE id=:tenant"
+                    ),
+                    {"tenant": tenant_id},
+                )
+                or {}
+            )
+
     def retention(
         self, principal: Principal, tenant_id: UUID, changes: dict[str, int] | None = None
     ) -> dict[str, int]:

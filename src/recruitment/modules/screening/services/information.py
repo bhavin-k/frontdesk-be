@@ -89,6 +89,32 @@ def request_body(fields: list[InformationField]) -> str:
     return f"Before we can share your screening booking link, please reply with:\n\n{requests}"
 
 
+def require_review(connection: Connection, tenant: UUID, candidate: UUID, phone: str) -> bool:
+    decision = connection.execute(
+        """SELECT status FROM frontdesk.phone_reviews WHERE tenant_id=%s AND candidate_id=%s
+          AND phone=%s""",
+        (tenant, candidate, phone),
+    ).fetchone()
+    if decision and decision["status"] in {"allowed", "rejected"}:
+        return bool(decision["status"] == "rejected")
+    if not phone_is_shared(connection, tenant, candidate, phone):
+        return False
+    created = connection.execute(
+        """INSERT INTO frontdesk.phone_reviews(tenant_id,candidate_id,phone,status)
+           VALUES (%s,%s,%s,'pending') ON CONFLICT DO NOTHING RETURNING candidate_id""",
+        (tenant, candidate, phone),
+    ).fetchone()
+    if created:
+        connection.execute(
+            """INSERT INTO frontdesk.hr_alerts(tenant_id,label,application_id)
+               VALUES (%s,'Shared phone number needs review',
+                 (SELECT id FROM frontdesk.applications WHERE tenant_id=%s AND candidate_id=%s
+                  ORDER BY updated_at DESC LIMIT 1))""",
+            (tenant, tenant, candidate),
+        )
+    return True
+
+
 def phone_is_shared(connection: Connection, tenant: UUID, candidate: UUID, phone: str) -> bool:
     return bool(
         connection.execute(
@@ -114,7 +140,16 @@ def save_answers(
         field: value for field, value in answers.items() if field in thread["information_pending"]
     }
     phone = answers.get("phone")
-    if phone and phone_is_shared(connection, tenant, thread["candidate_id"], phone):
+    if (
+        phone
+        and connection.execute(
+            """SELECT 1 FROM frontdesk.candidates WHERE tenant_id=%s AND id=%s AND
+              pending_phone IS NOT NULL""",
+            (tenant, thread["candidate_id"]),
+        ).fetchone()
+    ):
+        return False
+    if phone and require_review(connection, tenant, thread["candidate_id"], phone):
         return False
     if phone or answers.get("full_name"):
         connection.execute(

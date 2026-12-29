@@ -14,8 +14,7 @@ from voice_agent.core.config import FIXTURE_TENANT_SLUG
 from voice_agent.modules.screening.contracts import Attempt, CloseReason, Outcome, PartialAnswer
 
 TERMINAL_STATUSES = frozenset({"ended", "failed", "cancelled"})
-NO_ANSWER_RETRY_COUNT = 4
-RECONNECT_RETRY_COUNT = 3
+MAX_BOOKING_ATTEMPTS = 5
 RECONNECT_DELAY = timedelta(seconds=15)
 NO_ANSWER_SPACING = timedelta(minutes=5)
 RECONNECT_MINIMUM_TIME = timedelta(seconds=30)
@@ -364,7 +363,22 @@ class Attempts:
                 and await self.retry_ats_call(conn, attempt, outcome)
             ):
                 return
-            if self.ats_enabled and outcome == "disconnected" and not handoff:
+            interrupted = False
+            if (
+                self.ats_enabled
+                and not handoff
+                and outcome in {"disconnected", "failed", "no_answer", "busy", "voicemail"}
+            ):
+                interrupted = bool(
+                    await (
+                        await conn.execute(
+                            """SELECT 1 FROM call_attempts WHERE tenant_id=%s AND booking_id=%s
+                       AND outcome='disconnected' AND answered_at IS NOT NULL LIMIT 1""",
+                            (attempt.tenant_id, attempt.booking_id),
+                        )
+                    ).fetchone()
+                )
+            if interrupted or (self.ats_enabled and outcome == "disconnected" and not handoff):
                 handoff, screening_status = "other", "needs_recruiter"
             if partial:
                 await conn.execute(
@@ -444,7 +458,10 @@ class Attempts:
                     f"grade:{attempt.screening_id}",
                     {"screening_id": str(attempt.screening_id)},
                 )
-            if self.ats_enabled and not handoff and outcome in {"no_answer", "busy", "voicemail"}:
+            if interrupted or (
+                self.ats_enabled and not handoff and outcome in {"no_answer", "busy", "voicemail"}
+            ):
+                event = "call_interrupted" if interrupted else "call_missed"
                 await conn.execute(
                     """INSERT INTO workflow_jobs (tenant_id,job_type,dedupe_key,payload)
                        SELECT t.id,'screening_follow_up',%s,%s FROM tenants t
@@ -456,7 +473,7 @@ class Attempts:
                             {
                                 "action": "screening_timer",
                                 "screening": str(attempt.screening_id),
-                                "kind": f"call_missed:{attempt.booking_id}",
+                                "kind": f"{event}:{attempt.booking_id}",
                             }
                         ),
                         attempt.tenant_id,
@@ -473,7 +490,9 @@ class Attempts:
         kind = "reconnect" if reconnect else "no_answer_retry"
         row = await (
             await conn.execute(
-                """SELECT b.starts_at,b.ends_at,coalesce((SELECT max(attempt_number)
+                """SELECT b.starts_at,b.ends_at,(SELECT count(*) FROM call_attempts
+                       WHERE tenant_id=b.tenant_id AND booking_id=b.id) AS attempts,
+                       coalesce((SELECT max(attempt_number)
                        FROM call_attempts WHERE tenant_id=b.tenant_id AND booking_id=b.id
                          AND attempt_kind=%s),0)+1 AS position
                FROM screening_bookings b JOIN tenants t ON t.id=b.tenant_id
@@ -488,8 +507,7 @@ class Attempts:
                 (kind, attempt.tenant_id, attempt.booking_id),
             )
         ).fetchone()
-        retry_limit = RECONNECT_RETRY_COUNT if reconnect else NO_ANSWER_RETRY_COUNT
-        if not row or row["position"] > retry_limit:
+        if not row or row["attempts"] >= MAX_BOOKING_ATTEMPTS:
             return False
         now = datetime.now(UTC)
         scheduled = (

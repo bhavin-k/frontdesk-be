@@ -37,24 +37,6 @@ def recent(filters: Annotated[PageQuery, Query()], hr: HR, feature: Feature) -> 
     return feature.batches.recent_page(hr.tenant_id, filters)
 
 
-def incoming_emails(hr: HR, feature: Feature) -> Row:
-    with feature.database.transaction() as connection:
-        items = connection.execute(
-            """SELECT m.id,m.from_address,m.subject,m.received_at,t.intake_status,
-                      m.template_data->>'intent' AS intent,
-                      CASE WHEN EXISTS (SELECT 1 FROM frontdesk.audit_events a
-                          WHERE a.tenant_id=m.tenant_id
-                            AND a.id::text=m.template_data->>'batch')
-                           THEN m.template_data->>'batch' END AS batch_id
-               FROM frontdesk.email_messages m
-               JOIN frontdesk.email_threads t ON (t.tenant_id,t.id)=(m.tenant_id,m.thread_id)
-               WHERE m.tenant_id=%s AND m.kind='application_intake'
-               ORDER BY m.received_at DESC,m.id DESC LIMIT 20""",
-            (hr.tenant_id,),
-        ).fetchall()
-    return {"items": items}
-
-
 def cv_catalog(filters: Annotated[CVCatalogQuery, Query()], hr: HR, feature: Feature) -> Row:
     with feature.database.transaction() as connection:
         return list_cvs(connection, hr.tenant_id, filters)

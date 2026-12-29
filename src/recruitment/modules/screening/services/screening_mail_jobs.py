@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from recruitment.common.models.database import Row
-from recruitment.common.services.database import SharedDatabase, lock
+from recruitment.common.services.database import Connection, SharedDatabase, lock
 from recruitment.common.services.sarvam import SarvamDocuments
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
@@ -31,14 +31,43 @@ from recruitment.modules.screening.services.outreach import (
 DAILY_INVITES = 20
 DAILY_SCREENING_EMAILS = 40
 MAIL_MODE_RETRY_SECONDS = 300
-BOOKING_EMAILS = {"invite", "rebook", "followup1", "followup2"}
+FOLLOW_UPS = {"followup1", "followup2"}
+BOOKING_EMAILS = {"invite", "rebook", *FOLLOW_UPS}
 BOOKING_EMAIL_PREFIXES = (
+    "followup1:",
+    "followup2:",
     "reply_booking:",
     "reply_reschedule:",
+    "phone_change:",
     "away_resume:",
     "details_complete:",
     "rebook:",
 )
+
+
+def follow_up_allowed(connection: Connection, tenant: UUID, thread: Row, kind: str) -> bool:
+    if thread["status"] != "invited" or thread["handoff_status"] == "open":
+        return False
+    latest = connection.execute(
+        """SELECT kind FROM frontdesk.email_messages
+           WHERE tenant_id=%s AND thread_id=%s AND direction='inbound'
+           ORDER BY created_at DESC,id DESC LIMIT 1""",
+        (tenant, thread["email_thread_id"]),
+    ).fetchone()
+    if thread["information_pending"]:
+        return not latest and kind in FOLLOW_UPS
+    if latest and latest["kind"] in {"reply:out_of_office", "reply:human", "candidate_reply"}:
+        return False
+    # The initial request for details and the later booking link have separate clocks.
+    link = connection.execute(
+        """SELECT id FROM frontdesk.email_messages WHERE tenant_id=%s AND thread_id=%s
+           AND kind LIKE 'details_complete:%%' AND delivery_status='sent'
+           ORDER BY sent_at DESC,id DESC LIMIT 1""",
+        (tenant, thread["email_thread_id"]),
+    ).fetchone()
+    return kind.partition(":")[2] == (str(link["id"]) if link else "") and (
+        thread["booking_token_expires_at"] > datetime.now(UTC)
+    )
 
 
 class MailDeferred(Exception):
@@ -136,10 +165,22 @@ class ScreeningMailJobs:
                 self.settings.composio_mode == "fake" and not simulated
             ):
                 raise MailDeferred(MAIL_MODE_RETRY_SECONDS)
+            if (
+                record["kind"] == "hr_message"
+                and record["provider"] == "outlook"
+                and record["in_reply_to"]
+            ):
+                parent = connection.execute(
+                    """SELECT provider_message_id FROM frontdesk.email_messages
+                    WHERE tenant_id=%s AND thread_id=%s AND mailbox_id=%s AND internet_message_id=%s
+                    AND provider_message_id IS NOT NULL LIMIT 1""",
+                    (tenant, record["thread_id"], record["mailbox_id"], record["in_reply_to"]),
+                ).fetchone()
+                record["provider_parent_id"] = parent and parent["provider_message_id"]
             expected_stage = "interview" if record["kind"] == "human_interview" else "rejected"
             reconcile = record["delivery_status"] in {"sending", "unknown"}
             if not reconcile and (
-                record["stage"] != expected_stage
+                (record["kind"] != "hr_message" and record["stage"] != expected_stage)
                 or record["email"] != record["to_address"]
                 or record["email_opt_out_at"]
                 or (self.settings.composio_mode == "live" and simulated)
@@ -242,7 +283,64 @@ class ScreeningMailJobs:
                 return
             kind = record["kind"]
             flagged = kind.startswith("flagged:")
-            if not can_send(thread, flagged=flagged) or thread["email"] != record["to_address"]:
+            eligible = can_send(thread, flagged=flagged)
+            if kind.startswith("call_interrupted:"):
+                eligible = (
+                    can_send(thread, flagged=True)
+                    and thread["status"] == "needs_recruiter"
+                    and thread["handoff_reason"] == "other"
+                    and not connection.execute(
+                        """SELECT 1 FROM frontdesk.screenings
+                           WHERE tenant_id=%s AND application_id=%s AND created_at>%s""",
+                        (tenant, thread["application_id"], thread["created_at"]),
+                    ).fetchone()
+                )
+            if kind.startswith("review_ack:"):
+                eligible = (
+                    thread["status"] in {"completed", "needs_recruiter"}
+                    and not connection.execute(
+                        """SELECT 1 FROM frontdesk.screenings
+                        WHERE tenant_id=%s AND application_id=%s AND created_at>%s""",
+                        (tenant, thread["application_id"], thread["created_at"]),
+                    ).fetchone()
+                    and not thread["email_opt_out_at"]
+                    and thread["application_stage"] in {"screened", "shortlisted", "screening"}
+                    and not thread["automation_paused_at"]
+                    and thread["mailbox_status"] == "active"
+                    and thread["opening_status"] == "open"
+                )
+            if (
+                kind.startswith("review_ack:")
+                and connection.execute(
+                    """SELECT 1 FROM frontdesk.call_attempts
+                   WHERE tenant_id=%s AND screening_id=%s
+                   AND status IN ('queued','dial_unknown','ringing','active')""",
+                    (tenant, screening),
+                ).fetchone()
+            ):
+                raise MailDeferred(60)
+            if (
+                kind.startswith("review_ack:")
+                and connection.execute(
+                    """SELECT 1 FROM frontdesk.email_messages WHERE tenant_id=%s AND thread_id=%s
+                  AND kind='hr_message' AND created_at>%s AND delivery_status<>'failed'""",
+                    (tenant, thread["email_thread_id"], record["created_at"]),
+                ).fetchone()
+            ):
+                eligible = False
+            if (
+                kind.startswith("phone_change:")
+                and not connection.execute(
+                    """SELECT 1 FROM frontdesk.candidates WHERE tenant_id=%s AND id=%s
+                   AND pending_phone IS NOT NULL""",
+                    (tenant, thread["candidate_id"]),
+                ).fetchone()
+            ):
+                eligible = False
+            reconcile = record["delivery_status"] in {"sending", "unknown"}
+            if not reconcile and kind.partition(":")[0] in FOLLOW_UPS:
+                eligible = eligible and follow_up_allowed(connection, tenant, thread, kind)
+            if not eligible or thread["email"] != record["to_address"]:
                 connection.execute(
                     """UPDATE frontdesk.email_messages SET delivery_status='failed',
                               provider_error_code='SCREENING_NOT_ELIGIBLE'
@@ -250,7 +348,6 @@ class ScreeningMailJobs:
                     (tenant, message),
                 )
                 return
-            reconcile = record["delivery_status"] in {"sending", "unknown"}
             booking_email = kind in BOOKING_EMAILS or kind.startswith(BOOKING_EMAIL_PREFIXES)
             if not reconcile and kind.startswith(("reminder:", "confirmation:")):
                 active_booking = connection.execute(
@@ -276,11 +373,20 @@ class ScreeningMailJobs:
                 or (booking_email and not ask_for_details and not thread["question_set_id"])
             ):
                 raise MailDeferred(MAIL_MODE_RETRY_SECONDS)
-            if not reconcile and not flagged and not thread["information_prepared"]:
+            if (
+                not reconcile
+                and not flagged
+                and not thread["information_prepared"]
+                and not kind.startswith("review_ack:")
+            ):
                 raise MailDeferred(MAIL_MODE_RETRY_SECONDS)
             if not reconcile and (
                 (detail_reply and not ask_for_details)
-                or (ask_for_details and thread["follow_up_count"] >= MAX_INFORMATION_FOLLOW_UPS)
+                or (
+                    ask_for_details
+                    and not kind.startswith("phone_change:")
+                    and thread["follow_up_count"] >= MAX_INFORMATION_FOLLOW_UPS
+                )
             ):
                 if ask_for_details:
                     open_information_handoff(connection, tenant, screening)
@@ -325,7 +431,9 @@ class ScreeningMailJobs:
                     raise MailDeferred(60)
             if not reconcile and (
                 kind == "invite"
-                or kind.startswith(("details_complete:", "rebook:", "reply_reschedule:"))
+                or kind.startswith(
+                    ("details_complete:", "rebook:", "reply_reschedule:", "phone_change:")
+                )
             ):
                 expiry = datetime.now(UTC) + INVITE_LIFETIME
                 connection.execute(
@@ -359,9 +467,12 @@ class ScreeningMailJobs:
                 ).fetchone()
                 record["provider_parent_id"] = parent and parent["provider_message_id"]
             body = record["body_text"]
-            if ask_for_details and not reconcile:
+            if ask_for_details and not reconcile and not kind.startswith("phone_change:"):
                 if kind == "invite":
-                    body = "You have been shortlisted for this opening."
+                    body = (
+                        "Hello,\n\nThank you for your application. We’d like to invite you "
+                        "to a phone screening with our AI interviewer."
+                    )
                 elif not detail_reply:
                     body = ""
                 body = "\n\n".join(
@@ -383,7 +494,7 @@ class ScreeningMailJobs:
                 self.settle(tenant, message, "unknown", "DELIVERY_UNCONFIRMED")
                 raise ProviderError("DELIVERY_UNCONFIRMED", retryable=True)
         else:
-            if booking_email and not ask_for_details:
+            if booking_email and (not ask_for_details or kind.startswith("phone_change:")):
                 body += "\n\n" + booking_url(self.settings, thread)
             try:
                 result = adapter.send(
@@ -435,7 +546,7 @@ class ScreeningMailJobs:
             if not ask_for_details:
                 timers += (("invite_expiry", 168),)
             if kind.startswith("details_complete:"):
-                timers = ((f"invite_expiry:{message}", 168),)
+                timers = tuple((f"{name}:{message}", hours) for name, hours in timers)
             if kind == "invite" or kind.startswith("details_complete:"):
                 for timer_kind, hours in timers:
                     enqueue(
@@ -461,6 +572,41 @@ class ScreeningMailJobs:
             thread = candidate_thread(connection, tenant, screening)
             if thread and thread["automation_paused_at"]:
                 raise MailDeferred(MAIL_MODE_RETRY_SECONDS)
+            if (
+                kind.startswith("call_interrupted:")
+                and thread
+                and thread["status"] == "needs_recruiter"
+                and thread["handoff_reason"] == "other"
+                and can_send(thread, flagged=True)
+            ):
+                attempts = connection.execute(
+                    """SELECT count(*) AS total FROM frontdesk.call_attempts
+                       WHERE tenant_id=%s AND screening_id=%s AND booking_id=%s
+                         AND status='ended'
+                         AND (provider_request_id IS NOT NULL OR answered_at IS NOT NULL)
+                       HAVING bool_or(outcome='disconnected' AND answered_at IS NOT NULL)""",
+                    (tenant, screening, UUID(kind.split(":", 1)[1])),
+                ).fetchone()
+                if not attempts or not attempts["total"]:
+                    return
+                count = attempts["total"]
+                calls = "one call attempt" if count == 1 else f"{count} call attempts"
+                role = thread["settings_snapshot"]["role_title"]
+                enqueue_message(
+                    connection,
+                    tenant,
+                    thread,
+                    kind,
+                    f"Hello,\n\nWe’re sorry your phone screening for {role} was interrupted. "
+                    f"We couldn’t complete the screening after {calls}. "
+                    "No further calls are scheduled.\n\n"
+                    "If you’d like to reschedule, please reply to this email with your "
+                    "preferred dates, times and time zone. Our recruiting team will review "
+                    "your request and get back to you.\n\n"
+                    f"Best regards,\n{thread['settings_snapshot']['company']} recruiting team",
+                    subject=f"Your interrupted screening for {role} — next steps",
+                )
+                return
             if (
                 (kind == "call_missed" or kind.startswith("call_missed:"))
                 and thread
@@ -536,13 +682,19 @@ class ScreeningMailJobs:
                     "If you are still interested, choose a time for your screening.",
                     parent=reply["internet_message_id"],
                 )
-            elif not reply and kind in {"followup1", "followup2"}:
+            elif kind.partition(":")[0] in FOLLOW_UPS and follow_up_allowed(
+                connection, tenant, thread, kind
+            ):
                 enqueue_message(
                     connection,
                     tenant,
                     thread,
                     kind,
-                    "A reminder to book your Frontdesk screening if you are interested.",
+                    (
+                        "Hello,\n\nWe’re following up on your screening invitation. "
+                        "Please use the link below to choose a time for your phone call. "
+                        "If you need help booking, reply to this email."
+                    ),
                 )
 
     def reminder(self, tenant: UUID, screening: UUID, booking: UUID, label: str) -> None:
@@ -558,10 +710,21 @@ class ScreeningMailJobs:
                 (tenant, screening, booking),
             ).fetchone()
             if slot:
+                config = thread["settings_snapshot"]
+                role = config["role_title"]
+                company = config["company"]
                 enqueue_message(
                     connection,
                     tenant,
                     thread,
                     f"reminder:{booking}",
-                    f"Your screening is scheduled for {label}.",
+                    f"Hello {config['candidate_name']},\n\n"
+                    f"Your AI phone screening for {role} at {company} starts soon.\n\n"
+                    f"Confirmed time: {label}\n\n"
+                    "We’ll call the number you confirmed when booking. Please keep your phone "
+                    "nearby and find a quiet place with good reception.\n\n"
+                    "You don’t need to confirm again. If you need to change the time, "
+                    "please reply to this email.\n\n"
+                    f"Best regards,\n{company} recruiting team",
+                    subject=f"Screening reminder: {role} at {company} · {label}",
                 )

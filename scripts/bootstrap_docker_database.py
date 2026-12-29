@@ -60,6 +60,8 @@ def main() -> None:
             "009_remove_better_auth.sql",
             "010_shared_identity.sql",
             "011_question_bank_revision.sql",
+            "012_hr_review.sql",
+            "013_screening_retries.sql",
         ):
             connection.execute(
                 (SCHEMA_DIRECTORY / filename).read_text(encoding="utf-8-sig"), prepare=False

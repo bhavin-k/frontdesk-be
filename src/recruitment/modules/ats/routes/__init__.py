@@ -12,3 +12,7 @@ router.add_api_route(
 router.add_api_route(
     "/applications/{application}/actions", pipeline.application_action, methods=["POST"]
 )
+
+router.add_api_route("/inbox", pipeline.hr_inbox, methods=["GET"])
+router.add_api_route("/phones/{candidate}", pipeline.phone_decision, methods=["POST"])
+router.add_api_route("/applications/{application}/mail", pipeline.send_message, methods=["POST"])

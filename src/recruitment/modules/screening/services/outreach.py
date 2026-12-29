@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -72,6 +73,7 @@ def enqueue_message(
     body: str,
     *,
     parent: str | None = None,
+    subject: str | None = None,
 ) -> None:
     key = f"screening:{screening['id']}:{kind}"
     message = uuid4()
@@ -92,7 +94,7 @@ def enqueue_message(
             key,
             screening["mailbox_address"],
             screening["email"],
-            screening["subject"],
+            subject or screening["subject"],
             body,
         ),
     ).fetchone()
@@ -117,13 +119,16 @@ def release_invite(
     application: UUID,
     *,
     replace_test: bool = False,
+    connection_override: Connection | None = None,
 ) -> Row:
     if replace_test and settings.composio_mode != "live":
         raise AppError("EMAIL_TEST_MODE", "Enable live email delivery to send this invite.", 409)
     key = secret(settings)
     tenant, screening = hr.tenant_id, uuid4()
     now = datetime.now(UTC)
-    with database.transaction() as connection:
+    with (
+        nullcontext(connection_override) if connection_override else database.transaction()
+    ) as connection:
         actor = ensure_member(connection, hr)
         lock(connection, f"ats-application:{tenant}:{application}")
         lock(connection, f"phase2-tenant:{tenant}")
@@ -192,7 +197,7 @@ def release_invite(
                 (tenant, current["id"]),
             )
         title = " ".join(app["title"].split())[:140]
-        subject = f"Screening invitation for {title} [{screening.hex[:8]}]"
+        subject = f"Screening invitation: {title}"
         thread = uuid4()
         connection.execute(
             """INSERT INTO frontdesk.email_threads (
@@ -236,7 +241,10 @@ def release_invite(
                 "subject": subject,
             },
             "invite",
-            "You have been shortlisted. Please choose a time for your AI screening.",
+            f"Hello,\n\nThank you for applying for the {title} position. "
+            "We’d like to invite you to a phone screening with our AI interviewer.\n\n"
+            "Please use the link below to choose a convenient time and confirm your phone "
+            "number. We’ll call you at the time you select.",
         )
     return {"id": screening, "status": "queued"}
 
@@ -244,6 +252,9 @@ def release_invite(
 def candidate_thread(connection: Connection, tenant: UUID, screening: UUID) -> Row | None:
     return connection.execute(
         """SELECT s.*,t.mailbox_id,t.subject,t.provider_thread_id,c.email,c.email_opt_out_at,
+                  EXISTS (SELECT 1 FROM frontdesk.call_attempts ca WHERE ca.tenant_id=s.tenant_id
+                            AND ca.screening_id=s.id AND ca.outcome='disconnected')
+                        AS disconnected,
                   box.mailbox_address,box.provider,box.status AS mailbox_status,
                   box.composio_user_id,box.provider_sync_cursor,
                   box.composio_connected_account_id,a.stage AS application_stage,

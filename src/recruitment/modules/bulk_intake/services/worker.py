@@ -317,6 +317,7 @@ class JobWorker:
                 tenant,
                 UUID(payload["mailbox"]),
                 payload["provider_message"],
+                review_job=payload.get("review_job"),
             )
         elif action == "purge_document":
             with self.owned(lease) as connection:

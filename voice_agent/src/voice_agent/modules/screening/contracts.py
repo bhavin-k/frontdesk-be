@@ -13,6 +13,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     StringConstraints,
+    field_validator,
 )
 
 from voice_agent.core.config import DEFAULT_TTS_PACE, ProviderName, ReasoningEffort
@@ -48,8 +49,9 @@ type Outcome = Literal[
 type ShortText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)
 ]
+SUMMARY_LIMIT = 4000
 type LongText = Annotated[
-    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=SUMMARY_LIMIT)
 ]
 
 
@@ -129,6 +131,12 @@ class FrozenConfig(Contract):
     models: dict[str, str]
     acknowledgement_version: str | None = None
     record_audio: bool = False
+
+    @field_validator("jd_summary", "resume_summary", mode="before")
+    @classmethod
+    def limit_legacy_summary(cls, value: object) -> object:
+        """Older ATS bookings stored up to 8,000 characters per summary."""
+        return value[:SUMMARY_LIMIT] if isinstance(value, str) else value
 
 
 class Attempt(Contract):

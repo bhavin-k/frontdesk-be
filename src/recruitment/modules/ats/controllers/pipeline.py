@@ -6,8 +6,15 @@ from fastapi import Query
 from recruitment.common.api.dependencies import HR, Feature
 from recruitment.common.models.database import Row
 from recruitment.core.errors import AppError, ProviderError
-from recruitment.modules.ats.schemas.pipeline import ApplicationAction, PipelineQuery
+from recruitment.modules.ats.schemas.pipeline import (
+    ApplicationAction,
+    ContactDecision,
+    PipelineQuery,
+    RecruiterMail,
+)
+from recruitment.modules.ats.services.desk import inbox, review_phone
 from recruitment.modules.ats.services.insights import briefing, snapshot
+from recruitment.modules.ats.services.mail import compose
 from recruitment.modules.ats.services.pipeline import application_details, pipeline, record_action
 
 
@@ -42,3 +49,17 @@ def hiring_briefing(hr: HR, feature: Feature) -> Row:
             error.code, "The AI briefing is temporarily unavailable. Try again.", 503
         ) from error
     return {**result.model_dump(mode="json"), "as_of": metrics["as_of"]}
+
+
+def hr_inbox(hr: HR, feature: Feature) -> Row:
+    return inbox(feature.database, hr.tenant_id)
+
+
+def phone_decision(candidate: UUID, payload: ContactDecision, hr: HR, feature: Feature) -> Row:
+    return review_phone(feature.database, hr, candidate, payload)
+
+
+def send_message(application: UUID, payload: RecruiterMail, hr: HR, feature: Feature) -> Row:
+    if not feature.settings:
+        raise AppError("EMAIL_DISABLED", "Configure an inbox first.", 409)
+    return compose(feature.database, hr, feature.settings, application, payload)

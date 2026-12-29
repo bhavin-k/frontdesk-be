@@ -10,6 +10,7 @@ from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.models.records import enqueue
+from recruitment.modules.company.models.workspace_rules import ScreeningHours
 from recruitment.modules.screening.schemas.outreach import BookScreening
 from recruitment.modules.screening.services.booking_tokens import (
     CONSENT_NOTICE,
@@ -21,13 +22,14 @@ from recruitment.modules.screening.services.booking_tokens import (
     token_hash,
     validate_token,
 )
-from recruitment.modules.screening.services.information import indian_phone, phone_is_shared
+from recruitment.modules.screening.services.information import indian_phone, require_review
 from recruitment.modules.screening.services.outreach import (
     candidate_thread,
     enqueue_message,
     secret,
 )
 
+VOICE_SUMMARY_LIMIT = 4000
 VOICE_PROMPTS = {
     "voice_guardrails": "voice_guardrails.md",
     "outbound_screening_flows": "live.md",
@@ -44,7 +46,7 @@ def resolve(connection: Connection, settings: Settings, token: str) -> Row:
     screening = validate_token(secret(settings), token)
     row = connection.execute(
         """SELECT s.tenant_id,s.id,s.application_id,s.status,s.booking_token_expires_at,
-                  s.reschedule_count,o.title
+                  s.reschedule_count,o.title,c.phone_e164,s.candidate_id,c.pending_phone
            FROM frontdesk.screenings s
            JOIN frontdesk.job_openings o ON (o.tenant_id,o.id)=(s.tenant_id,s.opening_id)
            JOIN frontdesk.applications a ON (a.tenant_id,a.id)=(s.tenant_id,s.application_id)
@@ -89,26 +91,42 @@ def test_slot(settings: Settings, row: Row, now: datetime) -> datetime | None:
     return None
 
 
+def conflicts(start: datetime, item: Row) -> bool:
+    gap = timedelta(minutes=5) if item["same_contact"] else timedelta()
+    return bool(start < item["ends_at"] + gap and start + SLOT_DURATION + gap > item["starts_at"])
+
+
 def open_slots(
     connection: Connection, row: Row, now: datetime, extra: datetime | None = None
 ) -> list[datetime]:
     expiry = row["booking_token_expires_at"]
+    gap = timedelta(minutes=5)
     taken = connection.execute(
-        """SELECT starts_at,ends_at FROM frontdesk.screening_bookings
-           WHERE tenant_id=%s AND status='booked' AND screening_id<>%s
-             AND ends_at>%s AND starts_at<%s""",
-        (row["tenant_id"], row["id"], now, expiry),
+        """SELECT b.starts_at,b.ends_at,(s.candidate_id=%s OR c.phone_e164=%s) AS same_contact
+           FROM frontdesk.screening_bookings b JOIN frontdesk.screenings s
+             ON (s.tenant_id,s.id)=(b.tenant_id,b.screening_id)
+           JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)
+           WHERE b.tenant_id=%s AND b.status IN ('booked','completed') AND b.screening_id<>%s
+             AND b.ends_at>%s AND b.starts_at<%s""",
+        (
+            row["candidate_id"],
+            row.get("pending_phone") or row["phone_e164"],
+            row["tenant_id"],
+            row["id"],
+            now - gap,
+            expiry + gap,
+        ),
     ).fetchall()
-    slots = candidate_slots(now, expiry)
+    tenant = connection.execute(
+        "SELECT settings->'screening_hours' AS hours FROM frontdesk.tenants WHERE id=%s",
+        (row["tenant_id"],),
+    ).fetchone()
+    if not tenant:
+        raise invalid_token()
+    slots = candidate_slots(now, expiry, ScreeningHours.model_validate(tenant["hours"] or {}))
     if extra is not None and extra not in slots:
         slots.insert(0, extra)
-    return [
-        start
-        for start in slots
-        if not any(
-            start < item["ends_at"] and start + SLOT_DURATION > item["starts_at"] for item in taken
-        )
-    ]
+    return [start for start in slots if not any(conflicts(start, item) for item in taken)]
 
 
 def preview(database: SharedDatabase, settings: Settings, token: str) -> Row:
@@ -119,10 +137,14 @@ def preview(database: SharedDatabase, settings: Settings, token: str) -> Row:
         slots = open_slots(connection, row, now, test_slot(settings, row, now))
     return {
         "title": row["title"],
+        "confirm_phone": bool(row["pending_phone"]),
+        "held_slot": booking["starts_at"]
+        if booking and booking["starts_at"] > now and row["pending_phone"]
+        else None,
         "slots": slots,
         "starts_at": booking and booking["starts_at"],
         "consent_notice": CONSENT_NOTICE,
-        "can_reschedule": row["reschedule_count"] < 3,
+        "can_reschedule": bool(row["pending_phone"]) or row["reschedule_count"] < 3,
     }
 
 
@@ -155,8 +177,10 @@ def frozen_voice(connection: Connection, tenant: UUID, screening: UUID) -> Row:
         "company": row["company"],
         "candidate_name": row["candidate_name"],
         "role_title": row["role_title"],
-        "jd_summary": (row["jd_summary"] or row["description_text"])[:8000],
-        "resume_summary": row["resume_summary"] or "Use the approved screening questions.",
+        "jd_summary": (row["jd_summary"] or row["description_text"])[:VOICE_SUMMARY_LIMIT],
+        "resume_summary": (row["resume_summary"] or "Use the approved screening questions.")[
+            :VOICE_SUMMARY_LIMIT
+        ],
         "company_facts": [],
         "recruiter_instructions": "",
         "voice": "shubh_enhi_ads",
@@ -203,6 +227,32 @@ def queue_dial(
         )
 
 
+def confirm_change(connection: Connection, tenant: UUID, item: Row, phone: str) -> None:
+    candidate = item["candidate_id"]
+    connection.execute(
+        """UPDATE frontdesk.candidates SET pending_phone=NULL,phone_e164=%s,
+        phone_confirmed_at=now() WHERE tenant_id=%s AND id=%s""",
+        (phone, tenant, candidate),
+    )
+    connection.execute(
+        """UPDATE frontdesk.call_attempts ca SET to_phone_e164=%s,status='queued',phone_hold=false
+        FROM frontdesk.screening_bookings b,frontdesk.screenings s
+        WHERE ca.tenant_id=%s AND (b.tenant_id,b.id)=(ca.tenant_id,ca.booking_id)
+        AND (s.tenant_id,s.id)=(b.tenant_id,b.screening_id) AND s.candidate_id=%s
+        AND b.starts_at>now() AND b.status='booked' AND ca.status='cancelled'
+        AND ca.phone_hold AND s.status='booked' AND b.consent_withdrawn_at IS NULL
+        AND EXISTS (SELECT 1 FROM frontdesk.applications a
+          WHERE (a.tenant_id,a.id)=(s.tenant_id,s.application_id)
+          AND a.stage='screening' AND a.automation_paused_at IS NULL)""",
+        (phone, tenant, candidate),
+    )
+    connection.execute(
+        """UPDATE frontdesk.screenings SET information_answers=
+        information_answers || %s WHERE tenant_id=%s AND candidate_id=%s AND status='booked'""",
+        (Jsonb({"phone": phone}), tenant, candidate),
+    )
+
+
 def book(database: SharedDatabase, settings: Settings, token: str, payload: BookScreening) -> Row:
     phone = indian_phone(payload.phone)
     start = payload.starts_at
@@ -217,7 +267,57 @@ def book(database: SharedDatabase, settings: Settings, token: str, payload: Book
         item = resolve(connection, settings, token)
         existing = booking_status(connection, tenant, screening)
         now = datetime.now(UTC)
+        original_phone = item["phone_e164"]
+        item["phone_e164"] = phone
+        if item["pending_phone"] and item["pending_phone"] != phone:
+            raise AppError("PHONE_PENDING", "Enter the corrected number from your recruiter.", 409)
+        if (
+            original_phone
+            and phone != original_phone
+            and not item["pending_phone"]
+            and connection.execute(
+                """SELECT 1 FROM frontdesk.screenings s JOIN frontdesk.screening_bookings b
+               ON (b.tenant_id,b.screening_id)=(s.tenant_id,s.id)
+               WHERE s.tenant_id=%s AND s.candidate_id=%s AND b.status='booked' LIMIT 1""",
+                (tenant, item["candidate_id"]),
+            ).fetchone()
+        ):
+            raise AppError("CORRECT_NUMBER", "Ask HR for a phone correction link first.", 409)
+        if (
+            item["pending_phone"]
+            and connection.execute(
+                """SELECT 1 FROM frontdesk.screenings s JOIN frontdesk.screening_bookings b
+                ON (b.tenant_id,b.screening_id)=(s.tenant_id,s.id)
+                JOIN frontdesk.screenings other ON other.tenant_id=s.tenant_id
+                JOIN frontdesk.candidates c ON
+                  (c.tenant_id,c.id)=(other.tenant_id,other.candidate_id)
+                JOIN frontdesk.screening_bookings second
+                   ON (second.tenant_id,second.screening_id)=(other.tenant_id,other.id)
+                WHERE s.tenant_id=%s AND s.candidate_id=%s AND b.status='booked'
+                  AND other.candidate_id<>s.candidate_id AND c.phone_e164=%s AND
+                    second.status='booked'
+                  AND s.id<>%s AND b.starts_at<second.ends_at+interval '5 minutes'
+                  AND second.starts_at<b.ends_at+interval '5 minutes' LIMIT 1""",
+                (tenant, item["candidate_id"], phone, screening),
+            ).fetchone()
+        ):
+            raise AppError("PHONE_BUSY", "Another screening uses this number. Contact HR.", 409)
+        if require_review(connection, tenant, item["candidate_id"], phone):
+            return {"status": "phone_review", "starts_at": None}
+        if (
+            existing
+            and existing["starts_at"] == start
+            and not item["pending_phone"]
+            and original_phone != phone
+        ):
+            raise AppError("CONFIRM_NUMBER", "Contact HR to change your booked number.", 409)
         if existing and existing["starts_at"] == start:
+            if item["pending_phone"] and start > now:
+                if start not in open_slots(connection, item, now, start):
+                    raise AppError("SLOT_UNAVAILABLE", "Choose another time for this number.", 409)
+                confirm_change(connection, tenant, item, phone)
+            elif item["pending_phone"]:
+                raise AppError("SLOT_EXPIRED", "Choose a new time.", 409)
             return {"starts_at": start, "status": "booked"}
         extra = test_slot(settings, item, now)
         if start == extra and phone not in {
@@ -228,15 +328,17 @@ def book(database: SharedDatabase, settings: Settings, token: str, payload: Book
             raise AppError(
                 "SLOT_UNAVAILABLE", "That slot is unavailable. Choose another time.", 409
             )
-        if existing and (existing["starts_at"] <= now or item["reschedule_count"] >= 3):
+        if (
+            existing
+            and not item["pending_phone"]
+            and (existing["starts_at"] <= now or item["reschedule_count"] >= 3)
+        ):
             raise AppError(
                 "RESCHEDULE_UNAVAILABLE", "Contact the recruiter to change this call.", 409
             )
         thread = candidate_thread(connection, tenant, screening)
         if not thread:
             raise invalid_token()
-        if phone_is_shared(connection, tenant, thread["candidate_id"], phone):
-            raise AppError("PHONE_CONFLICT", "Ask the recruiter to verify this phone number.", 409)
         if existing:
             connection.execute(
                 """UPDATE frontdesk.screening_bookings SET status='superseded',cancelled_at=now()
@@ -248,6 +350,8 @@ def book(database: SharedDatabase, settings: Settings, token: str, payload: Book
                    WHERE tenant_id=%s AND booking_id=%s AND status='queued'""",
                 (tenant, existing["id"]),
             )
+        if item["pending_phone"]:
+            confirm_change(connection, tenant, item, phone)
         if not thread["frozen_at"]:
             snapshot = frozen_voice(connection, tenant, screening)
             connection.execute(
@@ -301,6 +405,15 @@ def book(database: SharedDatabase, settings: Settings, token: str, payload: Book
                WHERE tenant_id=%s AND id=%s""",
             (tenant, thread["application_id"]),
         )
+        connection.execute(
+            """INSERT INTO frontdesk.hr_alerts(tenant_id,label,application_id)
+               VALUES (%s,%s,%s)""",
+            (
+                tenant,
+                "Screening rescheduled" if existing else "Screening booked",
+                thread["application_id"],
+            ),
+        )
         if settings.ats_dial_enabled:
             queue_dial(connection, tenant, screening, booking, phone, start)
         reminder = start - SCREENING_REMINDER_LEAD
@@ -351,8 +464,12 @@ def withdraw(database: SharedDatabase, settings: Settings, token: str) -> Row:
             (tenant, screening),
         )
         connection.execute(
-            """UPDATE frontdesk.screenings SET status='cancelled',updated_at=now()
-               WHERE tenant_id=%s AND id=%s""",
+            """WITH cancelled AS (
+                UPDATE frontdesk.screenings SET status='cancelled',updated_at=now()
+                WHERE tenant_id=%s AND id=%s AND status<>'cancelled'
+                RETURNING tenant_id,application_id)
+               INSERT INTO frontdesk.hr_alerts(tenant_id,label,application_id)
+               SELECT tenant_id,'Candidate cancelled screening',application_id FROM cancelled""",
             (tenant, screening),
         )
     return {"status": "cancelled"}

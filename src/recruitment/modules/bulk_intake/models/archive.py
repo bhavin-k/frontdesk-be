@@ -171,7 +171,9 @@ def archive_document(connection: Connection, tenant: UUID, item: ArchiveDocument
         )
     connection.execute(
         """UPDATE frontdesk.assets SET metadata=metadata ||
-                  jsonb_build_object('status','archived','retryable',false)
+                  jsonb_build_object('status','archived','retryable',false,
+                    'retry_before_archive',metadata->'retryable',
+                    'before_archive',metadata->'status','opening_before_archive',%s::text)
            WHERE tenant_id=%s AND id=ANY(%s) AND deleted_at IS NULL
              AND bucket='phase2' AND metadata ? 'phase2_batch'
              AND (%s OR (
@@ -182,7 +184,7 @@ def archive_document(connection: Connection, tenant: UUID, item: ArchiveDocument
                                WHERE (r.tenant_id,r.source_asset_id)=(assets.tenant_id,assets.id)
                                  AND NOT (r.id=ANY(%s)))
              ))""",
-        (tenant, item.files, item.kind == "cv", jd, cv),
+        (item.status, tenant, item.files, item.kind == "cv", jd, cv),
     )
     stopped = connection.execute(
         """UPDATE frontdesk.cv_matches SET status='failed',reason='Archived before grading.'

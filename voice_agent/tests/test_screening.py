@@ -1,6 +1,6 @@
 """Verify the code-owned screening gates and transcript evidence."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal, cast
 from unittest.mock import AsyncMock
@@ -113,6 +113,24 @@ def interview() -> ScreeningSession:
         FrozenScreening(config=config, language="en-IN", questions=[question]),
         MemoryAnswers(),
     )
+
+
+def test_reconnect_announces_current_budget(interview: ScreeningSession) -> None:
+    interview.resume_deadline = datetime.now(UTC) + timedelta(minutes=6, seconds=42)
+    assert "about 6 minutes left" in interview.consent_prompt()
+    assert "seconds" not in interview.consent_prompt()
+    interview.resume_deadline -= timedelta(minutes=2)
+    assert "about 4 minutes left" in interview.consent_prompt()
+    interview.resume_deadline = datetime.now(UTC) + timedelta(seconds=40)
+    assert "less than a minute left" in interview.consent_prompt()
+
+
+def test_existing_booking_with_long_summaries(interview: ScreeningSession) -> None:
+    data = interview.snapshot.model_dump()
+    for field in ("jd_summary", "resume_summary"):
+        data["config"][field] = "x" * 4650
+    config = FrozenScreening.model_validate(data).config
+    assert config.jd_summary == config.resume_summary == "x" * 4000
 
 
 @pytest.mark.parametrize(("duration", "remind_at", "minutes"), [(300, 120, 2), (600, 300, 5)])
