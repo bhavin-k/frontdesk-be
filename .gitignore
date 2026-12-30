@@ -63,3 +63,9 @@ docs/*
 !docs/company-workspace.md
 config.bat
 node_modules
+
+.vscode/
+.env
+.env.*
+!.env.example
+!.env.docker.example

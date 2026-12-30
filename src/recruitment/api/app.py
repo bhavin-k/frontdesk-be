@@ -54,8 +54,6 @@ from recruitment.services.screening_dashboard import ScreeningDashboard
 from recruitment.services.tenancy import TenancyService
 
 
-import utils.transport
-import utils.session
 class RequestLimit:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
