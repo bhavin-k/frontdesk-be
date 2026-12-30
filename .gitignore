@@ -67,3 +67,9 @@ data
 /output/
 config.bat
 node_modules
+
+.vscode/
+.env
+.env.*
+!.env.example
+!.env.docker.example
