@@ -1067,9 +1067,11 @@ def test_ats_moves_from_upload_through_invite_and_booking(
 
     monkeypatch.setattr(ComposioMailbox, "send", observe_send)
     owner, other = tenant(), tenant()
+    # Live sends are paced per sender address across tenants, so each run uses its own.
+    sender = f"recruiting-{uuid4().hex}@example.com"
     settings = Settings.model_construct(
         composio_mode="fake",
-        composio_test_sender="recruiting@example.com",
+        composio_test_sender=sender,
         screening_link_secret=SecretStr("fictional-screening-test-key" * 2),
         ats_dial_enabled=True,
     )
@@ -1268,9 +1270,8 @@ def test_ats_moves_from_upload_through_invite_and_booking(
             assert release_invite(database, live, owner, app_id)["id"] == invite["id"]
             with pytest.raises(AppError, match="Connect the recruiting inbox"):
                 release_invite(database, live, owner, app_id, replace_test=True)
-            save_mailbox(
-                database, owner, "recruiting@example.com", "ca_replacement_test", user_id(owner)
-            )
+            replacement = f"ca_{uuid4().hex}"
+            save_mailbox(database, owner, sender, replacement, user_id(owner))
             released = release_invite(database, live, owner, app_id, replace_test=True)
             assert released["id"] != invite["id"]
             assert (
@@ -1297,7 +1298,7 @@ def test_ats_moves_from_upload_through_invite_and_booking(
                     (owner.tenant_id, released["id"]),
                 ).fetchone()
                 assert record["status"] == "invited"
-                assert record["composio_connected_account_id"] == "ca_replacement_test"
+                assert record["composio_connected_account_id"] == replacement
                 previous = connection.execute(
                     "SELECT status FROM frontdesk.screenings WHERE tenant_id=%s AND id=%s",
                     (owner.tenant_id, invite["id"]),
@@ -1885,12 +1886,13 @@ def test_connected_gmail_keeps_the_simulated_mailbox_separate(database):
         member = ensure_member(connection, owner)
         simulated = simulated_mailbox(connection, owner.tenant_id, member, sender)
         assert simulated["mailbox_address"] == sender
-    save_mailbox(database, owner, sender, "ca_fictional_provider", user_id(owner))
+    account = f"ca_{uuid4().hex}"
+    save_mailbox(database, owner, sender, account, user_id(owner))
     with database.transaction() as connection:
         current = active_mailbox(connection, owner.tenant_id)
         still_simulated = simulated_mailbox(connection, owner.tenant_id, member, sender)
         assert current["mailbox_address"] == sender
-        assert current["composio_connected_account_id"] == "ca_fictional_provider"
+        assert current["composio_connected_account_id"] == account
         assert still_simulated["id"] == simulated["id"]
         assert current["id"] != still_simulated["id"]
         assert active_mailbox(connection, other.tenant_id) is None
@@ -1900,7 +1902,8 @@ def test_gmail_catchup_deduplicates_webhook_and_paginates(database, monkeypatch)
     from recruitment.modules.email.services import gmail_polling
 
     owner = tenant()
-    save_mailbox(database, owner, "recruiting@example.com", "ca_poll_fixture", user_id(owner))
+    account = f"ca_{uuid4().hex}"
+    save_mailbox(database, owner, "recruiting@example.com", account, user_id(owner))
     with database.transaction() as connection:
         mailbox = active_mailbox(connection, owner.tenant_id)
         actor = ensure_member(connection, owner)
@@ -1920,7 +1923,7 @@ def test_gmail_catchup_deduplicates_webhook_and_paginates(database, monkeypatch)
             "type": "composio.trigger.message",
             "metadata": {
                 "trigger_slug": "GMAIL_NEW_GMAIL_MESSAGE",
-                "connected_account_id": "ca_poll_fixture",
+                "connected_account_id": account,
             },
             "data": {"message_id": "abc"},
         },
@@ -1965,7 +1968,7 @@ def test_email_intake_uses_sender_and_deduplicates_before_outreach(database, tmp
     storage = LocalAssets(tmp_path)
     intake = BulkIntake(database, storage)
     settings = Settings.model_construct(composio_mode="fake", composio_test_sender="hr@example.com")
-    save_mailbox(database, owner, "hr@example.com", "ca_email_intake", user_id(owner))
+    save_mailbox(database, owner, "hr@example.com", f"ca_{uuid4().hex}", user_id(owner))
     with database.transaction() as connection:
         mailbox = active_mailbox(connection, owner.tenant_id)
 
@@ -2217,7 +2220,8 @@ def test_email_body_profile_joins_the_bulk_pipeline(database, tmp_path, monkeypa
     storage = LocalAssets(tmp_path)
     intake = BulkIntake(database, storage)
     settings = Settings.model_construct(composio_mode="fake")
-    save_mailbox(database, owner, "hr@example.com", "ca_body_fixture", user_id(owner))
+    account = f"ca_{uuid4().hex}"
+    save_mailbox(database, owner, "hr@example.com", account, user_id(owner))
     body = (
         "Candidate Person\nPython Backend Engineer\nBuilt REST APIs\n"
         "My phone is +91 98765 43210. My current city is Pune. "
@@ -2296,7 +2300,7 @@ def test_email_body_profile_joins_the_bulk_pipeline(database, tmp_path, monkeypa
             "type": "composio.trigger.message",
             "metadata": {
                 "trigger_slug": "GMAIL_NEW_GMAIL_MESSAGE",
-                "connected_account_id": "ca_body_fixture",
+                "connected_account_id": account,
             },
             "data": {"message_id": identifier},
         }
@@ -2358,8 +2362,9 @@ def test_email_body_profile_joins_the_bulk_pipeline(database, tmp_path, monkeypa
 
 def test_connected_mailboxes_coexist_and_sender_can_change(database, monkeypatch):
     owner, other = tenant(), tenant()
-    save_mailbox(database, owner, "gmail@example.com", "ca_gmail", user_id(owner))
-    save_mailbox(database, owner, "outlook@example.com", "ca_outlook", user_id(owner), "outlook")
+    gmail, outlook = f"ca_{uuid4().hex}", f"ca_{uuid4().hex}"
+    save_mailbox(database, owner, "gmail@example.com", gmail, user_id(owner))
+    save_mailbox(database, owner, "outlook@example.com", outlook, user_id(owner), "outlook")
     with database.transaction() as connection:
         rows = connection.execute(
             "SELECT * FROM frontdesk.mailbox_connections WHERE tenant_id=%s ORDER BY provider",
@@ -2371,9 +2376,9 @@ def test_connected_mailboxes_coexist_and_sender_can_change(database, monkeypatch
         select_primary(database, other, rows[1]["id"])
     select_primary(database, owner, rows[1]["id"])
     for slug, account in (
-        ("GMAIL_NEW_GMAIL_MESSAGE", "ca_gmail"),
-        ("OUTLOOK_MESSAGE_TRIGGER", "ca_outlook"),
-        ("OUTLOOK_MESSAGE_TRIGGER", "ca_gmail"),
+        ("GMAIL_NEW_GMAIL_MESSAGE", gmail),
+        ("OUTLOOK_MESSAGE_TRIGGER", outlook),
+        ("OUTLOOK_MESSAGE_TRIGGER", gmail),
     ):
         queue(
             database,
@@ -2412,7 +2417,7 @@ def test_connected_mailboxes_coexist_and_sender_can_change(database, monkeypatch
         database, Settings.model_construct(), owner, rows[1]["id"]
     )
     assert outcome["provider_disconnected"]
-    assert disconnected == ["ca_outlook"]
+    assert disconnected == [outlook]
     with database.transaction() as connection:
         assert active_mailbox(connection, owner.tenant_id)["id"] == rows[0]["id"]
 
