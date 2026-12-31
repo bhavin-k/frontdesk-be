@@ -59,11 +59,15 @@ def drain(database, worker, owner):
             pass
 
 
-def failed_grade(database, tmp_path, owner, model):
+def failed_grade(database, tmp_path, owner, model, documents=None):
     storage = LocalAssets(tmp_path)
     intake = BulkIntake(database, storage)
     worker = JobWorker(
-        database, storage, Documents(), Embeddings(), Matcher(database, model, Embeddings())
+        database,
+        storage,
+        documents or Documents(),
+        Embeddings(),
+        Matcher(database, model, Embeddings()),
     )
 
     def upload(kind):
