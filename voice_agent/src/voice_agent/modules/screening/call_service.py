@@ -40,6 +40,7 @@ SETUP_INCOMPLETE = "Call not placed · voice setup is incomplete"
 CARRIER_REJECTED = "Call not placed · the carrier rejected the request"
 CARRIER_UNAVAILABLE = "Call not placed · the carrier is unavailable"
 STATUS_UNKNOWN = "Call status unknown · check the call with the candidate"
+CALL_NOT_STARTED = "Call not placed · the call could not be started"
 
 
 class LinesBusy(Exception):
@@ -156,6 +157,22 @@ class CallService(ABC):
                 annotate(observation, output={"submitted": True})
         await self.attempts.schedule_reconciliation(attempt)
         return True
+
+    async def abandon(self, job: Job, attempt_id: UUID) -> None:
+        """Hand an attempt whose job ran out of retries to a recruiter instead of leaving it."""
+        attempt = await self.attempts.get(attempt_id)
+        if (
+            attempt is None
+            or attempt.tenant_id != job.tenant_id
+            or attempt.status in TERMINAL_STATUSES
+            or attempt.id in self.active
+        ):
+            return
+        logger.warning("screening_dial_abandoned", extra={"attempt_id": str(attempt.id)})
+        if attempt.status == "queued":
+            await self.attempts.finish(attempt, "failed", alert=CALL_NOT_STARTED)
+        else:
+            await self.attempts.finish(attempt, "failed", unknown=True, alert=STATUS_UNKNOWN)
 
     async def block(self, attempt: Attempt, reason: str, alert: str) -> None:
         """Hand a call that cannot be placed to a recruiter instead of cancelling it."""

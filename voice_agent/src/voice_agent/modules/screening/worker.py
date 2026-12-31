@@ -145,8 +145,11 @@ class Worker:
                 },
             )
             retry = target_id is not None and job.attempt_count < job.max_attempts
-            if job.job_type == "grade_screening" and not retry and target_id is not None:
-                await self.screenings.grading_failed(job, target_id)
+            if not retry and target_id is not None:
+                if job.job_type == "grade_screening":
+                    await self.screenings.grading_failed(job, target_id)
+                else:
+                    await self.calls.abandon(job, target_id)
             owned = await self.jobs.finish(job, error=True, retry=retry)
             outcome = ("retry_scheduled" if retry else "failed") if owned else "lease_lost"
             annotate(
