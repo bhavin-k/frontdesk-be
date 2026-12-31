@@ -98,7 +98,8 @@ def documented_months(
         if start > end or end > current or end - start > 960:
             uncertain = True
             continue
-        months.update(range(start, end))
+        # Both the start and end months count as worked: Jan-Dec is twelve months.
+        months.update(range(start, end + 1))
     return len(months), uncertain
 
 

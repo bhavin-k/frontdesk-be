@@ -253,8 +253,8 @@ def employment(start, end):
 @pytest.mark.parametrize(
     ("end", "result"),
     [
-        ("2026-07", "pass"),
-        ("2026-06", "below"),
+        ("2026-06", "pass"),
+        ("2026-05", "below"),
         (None, "uncertain"),
     ],
 )
@@ -322,7 +322,7 @@ def test_canonical_documented_experience_counts_overlaps_once_and_flags_unclear_
             employment("2024-07", None),
         ]
     )
-    assert documented_experience(cv.model_dump()) == {"months": 5, "dates_incomplete": True}
+    assert documented_experience(cv.model_dump()) == {"months": 6, "dates_incomplete": True}
     assert documented_experience(facts().model_dump()) is None
 
 
@@ -376,7 +376,7 @@ def test_existing_cv_uses_visible_dates_when_extraction_missed_them():
     status, evidence = eligible_experience(
         resolved, facts(minimum_months=12), role, date(2026, 12, 14)
     )
-    assert status == "pass" and evidence["total_months"] == 11
+    assert status == "pass" and evidence["total_months"] == 12
     ambiguous_header = "\nSoftware Engineer            Jan 2024 - Apr 2024"
     row["extracted_data"]["pages"][0]["text"] += ambiguous_header
     assert facts_for(row).employment[0].start_month is None
