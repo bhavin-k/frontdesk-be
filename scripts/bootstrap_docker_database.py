@@ -66,6 +66,7 @@ def main() -> None:
             "015_auth_tokens.sql",
             "016_dial_outcomes.sql",
             "017_voice_privacy.sql",
+            "018_privacy.sql",
         ):
             connection.execute(
                 (SCHEMA_DIRECTORY / filename).read_text(encoding="utf-8-sig"), prepare=False
