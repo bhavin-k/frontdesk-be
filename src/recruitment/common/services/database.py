@@ -1,5 +1,6 @@
 """Access the shared Frontdesk schema for recruitment and screening."""
 
+import logging
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -16,7 +17,9 @@ from pydantic import SecretStr
 from recruitment.common.models.database import Connection
 from recruitment.core.config import is_local_postgres_host
 from recruitment.core.errors import AppError
+from recruitment.core.logging import database_error
 
+logger = logging.getLogger(__name__)
 RECRUITMENT_ROLE = "frontdesk_recruitment"
 CONNECT_TIMEOUT_SECONDS = 5
 # Ends a stuck query so its job fails and retries instead of holding a worker forever.
@@ -59,9 +62,12 @@ class SharedDatabase:
                 raise AppError("PHASE2_DATABASE_CONFIG", "Check the local database settings.", 503)
             with self.connect(dsn) as connection:
                 yield connection
-        except psycopg.IntegrityError:
+        except psycopg.IntegrityError as error:
+            # No traceback: the constraint detail quotes the conflicting values.
+            logger.warning("phase2.database_conflict %s", database_error(error))
             raise AppError("PHASE2_CONFLICT", "The shared records conflict.", 409) from None
-        except psycopg.OperationalError:
+        except psycopg.OperationalError as error:
+            logger.error("phase2.database_unavailable %s", database_error(error), exc_info=True)
             raise AppError(
                 "PHASE2_DATABASE_UNAVAILABLE", "The local database is unavailable.", 503
             ) from None

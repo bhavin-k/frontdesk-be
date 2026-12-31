@@ -23,3 +23,14 @@ def configure_provider_logging() -> None:
         access.addFilter(PrivateLinkFilter())
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def database_error(error: BaseException) -> str:
+    """Name a database error without its message, which can quote row values."""
+    original = getattr(error, "orig", None) or error
+    diag = getattr(original, "diag", None)
+    return (
+        f"error={type(original).__name__} sqlstate={getattr(original, 'sqlstate', None)} "
+        f"constraint={getattr(diag, 'constraint_name', None)} "
+        f"table={getattr(diag, 'table_name', None)}"
+    )

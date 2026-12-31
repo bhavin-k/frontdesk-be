@@ -7,9 +7,11 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import uuid4
 
+import psycopg
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
+from recruitment.common.services.database import SharedDatabase
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.services.worker import JobWorker, Lease
@@ -155,3 +157,49 @@ def test_worker_bounds_must_be_ordered():
             workers_intake_min=5,
             workers_intake_max=2,
         )
+
+
+def test_unexpected_job_failure_logs_its_traceback(monkeypatch, caplog):
+    worker = JobWorker(None, None, None, None, None)
+    failures = []
+
+    @contextmanager
+    def no_heartbeat(lease):
+        yield
+
+    def broken(lease):
+        raise RuntimeError("fixture failure")
+
+    monkeypatch.setattr(worker, "heartbeat", no_heartbeat)
+    monkeypatch.setattr(worker, "process", broken)
+    monkeypatch.setattr(worker, "failed", lambda lease, error, observation: failures.append(error))
+    with caplog.at_level(logging.ERROR):
+        worker.execute(Lease(uuid4(), uuid4(), uuid4(), {}, 1, 3), None)
+    (record,) = [item for item in caplog.records if "unexpected_job_failure" in item.message]
+    assert record.exc_info and record.exc_info[0] is RuntimeError
+    assert failures[0].code == "PHASE2_PROCESSING_FAILED"
+
+
+def test_database_conflicts_are_logged_without_row_values(monkeypatch, caplog):
+    class Conflict(psycopg.errors.UniqueViolation):
+        sqlstate = "23505"
+
+    database = SharedDatabase(
+        SecretStr("postgresql://frontdesk_recruitment:fixture@127.0.0.1/frontdesk_phase2_test")
+    )
+
+    @contextmanager
+    def connect(dsn):
+        raise Conflict("Key (email)=(private@example.com) already exists.")
+        yield
+
+    monkeypatch.setattr(database, "connect", connect)
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(AppError, match="conflict"),
+        database.transaction(),
+    ):
+        pass
+    (record,) = caplog.records
+    assert "sqlstate=23505" in record.message
+    assert "private@example.com" not in record.message and not record.exc_info

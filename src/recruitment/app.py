@@ -22,7 +22,7 @@ from recruitment.common.services.providers import Providers
 from recruitment.common.services.sqlalchemy_database import Database
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
-from recruitment.core.logging import configure_provider_logging
+from recruitment.core.logging import configure_provider_logging, database_error
 from recruitment.modules.ats.routes import router as ats_router
 from recruitment.modules.auth.routes import auth
 from recruitment.modules.auth.services.accounts import AccountService
@@ -35,6 +35,8 @@ from recruitment.modules.hr_review.routes import router as phase2_review_router
 from recruitment.modules.jd_indexing.routes import router as jd_index_router
 from recruitment.modules.phase2 import Phase2
 from recruitment.modules.screening.routes import screening
+
+logger = logging.getLogger(__name__)
 
 
 class RequestLimit:
@@ -83,6 +85,11 @@ def error_response(
             }
         },
     )
+
+
+def route(request: Request) -> str:
+    # The route template, not the path: public booking paths carry the candidate's token.
+    return str(getattr(request.scope.get("route"), "path", "unmatched"))
 
 
 def create_app(settings: Settings | None = None, providers: Providers | None = None) -> FastAPI:
@@ -147,6 +154,15 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
 
     @app.exception_handler(AppError)
     async def application_error(request: Request, exc: AppError) -> JSONResponse:
+        if exc.status >= 500:
+            logger.error(
+                "api.app_error code=%s status=%s route=%s request_id=%s",
+                exc.code,
+                exc.status,
+                route(request),
+                getattr(request.state, "request_id", None),
+                exc_info=exc,
+            )
         return error_response(request, exc.status, exc.code, exc.message)
 
     @app.exception_handler(RequestValidationError)
@@ -160,16 +176,39 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
 
     @app.exception_handler(IntegrityError)
     async def integrity_error(request: Request, exc: IntegrityError) -> JSONResponse:
+        # No traceback: the constraint detail quotes the conflicting values.
+        logger.warning(
+            "api.state_conflict %s route=%s request_id=%s",
+            database_error(exc),
+            route(request),
+            getattr(request.state, "request_id", None),
+        )
         return error_response(
             request, 409, "STATE_CONFLICT", "The request conflicts with current data."
         )
 
     @app.exception_handler(SQLAlchemyError)
-    async def database_error(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+    async def unavailable_database(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+        # The engine hides bound parameters, so the traceback carries no row values.
+        logger.error(
+            "api.database_unavailable %s route=%s request_id=%s",
+            database_error(exc),
+            route(request),
+            getattr(request.state, "request_id", None),
+            exc_info=exc,
+        )
         return error_response(request, 503, "DATABASE_UNAVAILABLE", "The service is unavailable.")
 
     @app.exception_handler(ProviderError)
     async def provider_error(request: Request, exc: ProviderError) -> JSONResponse:
+        logger.warning(
+            "api.provider_error code=%s retryable=%s route=%s request_id=%s",
+            exc.code,
+            exc.retryable,
+            route(request),
+            getattr(request.state, "request_id", None),
+            exc_info=exc,
+        )
         return error_response(request, 503, exc.code, "The provider is unavailable.")
 
     @app.exception_handler(HTTPException)

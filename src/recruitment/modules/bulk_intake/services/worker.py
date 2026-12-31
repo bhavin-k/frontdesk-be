@@ -284,7 +284,7 @@ class JobWorker:
         except (ProviderError, AppError, BadZipFile, OSError) as error:
             self.failed(lease, error, observation)
         except Exception:
-            logger.error("phase2.unexpected_job_failure job_id=%s", lease.id)
+            logger.exception("phase2.unexpected_job_failure job_id=%s", lease.id)
             self.failed(
                 lease, ProviderError("PHASE2_PROCESSING_FAILED", retryable=True), observation
             )
