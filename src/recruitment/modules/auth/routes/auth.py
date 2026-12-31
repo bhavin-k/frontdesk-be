@@ -85,6 +85,13 @@ def refresh(payload: RefreshInput, services: Services) -> SessionRead:
     return session_response(services.auth.refresh(payload.token))
 
 
+# No rotation and the same 204 for unknown tokens, so this cannot test whether a token is live.
+@router.post("/auth/sessions/revoke", status_code=204)
+def revoke(payload: RefreshInput, client: ClientAddress, services: Services) -> Response:
+    services.auth.revoke(payload.token, client)
+    return Response(status_code=204)
+
+
 @router.get("/auth/sessions/current")
 def profile(actor: Actor, services: Services) -> dict[str, object]:
     with services.auth.db.transaction(services.auth.db.auth) as session:

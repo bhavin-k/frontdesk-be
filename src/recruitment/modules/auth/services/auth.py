@@ -36,6 +36,9 @@ EMAIL_LOGIN_LIMIT = 100
 SIGNUP_WINDOW = timedelta(hours=1)
 SIGNUP_LIMIT = 5
 REFRESH_GRACE = timedelta(seconds=30)
+# Sign-outs from one address; generous because an office can share one address.
+REVOKE_WINDOW = timedelta(minutes=15)
+REVOKE_LIMIT = 60
 
 
 def digest(value: str) -> str:
@@ -252,6 +255,30 @@ class AuthService:
         if not record:
             raise AppError("UNAUTHENTICATED", "Sign in to continue.", 401)
         return Principal(record.user_id, record.id)
+
+    def revoke(self, token: str, client: str | None = None) -> None:
+        """Revoke the session holding this refresh token, answering alike for unknown tokens."""
+        presented, origin = digest(token), client_digest(client)
+        now = utcnow()
+        with self.db.transaction(self.db.auth) as session:
+            advisory_lock(session, f"revoke:{origin}")
+            if attempts(session, "revoke", origin, REVOKE_WINDOW) >= REVOKE_LIMIT:
+                raise AppError("RATE_LIMITED", "Try signing out again later.", 429)
+            session.add(LoginAttempt(kind="revoke", identity_hash=origin, client_hash=origin))
+            session.execute(
+                update(AuthSession)
+                .where(
+                    or_(
+                        AuthSession.token_hash == presented,
+                        and_(
+                            AuthSession.previous_token_hash == presented,
+                            AuthSession.rotated_at > now - REFRESH_GRACE,
+                        ),
+                    ),
+                    AuthSession.revoked_at.is_(None),
+                )
+                .values(revoked_at=now)
+            )
 
     def logout(self, principal: Principal) -> None:
         with self.db.transaction(self.db.auth) as session:

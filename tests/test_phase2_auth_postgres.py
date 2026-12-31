@@ -302,3 +302,48 @@ def test_parallel_refreshes_share_one_rotation(client, app, owner):
 def test_auth_role_can_read_tenant_mailbox_account_ids(app):
     # The platform mailbox lookup excludes these; the auth role reads only this column.
     assert isinstance(app.state.container.accounts.mail.tenant_account_ids(), set)
+
+
+def test_revoke_signs_out_only_the_presented_session(client, app):
+    email, first = verified_user(client, app)
+    second = login(client, email, PASSWORD, address()).json()
+    ip = address()
+
+    def revoke(token: str):
+        return client.post(
+            "/api/v1/auth/sessions/revoke", json={"token": token}, headers=headers(ip)
+        )
+
+    assert revoke(str(first["refresh_token"])).status_code == 204
+    assert revoke(str(first["refresh_token"])).status_code == 204
+    assert revoke("u" * 64).status_code == 204
+    revoked = {"authorization": "Bearer " + str(first["access_token"])}
+    assert client.get("/api/v1/auth/sessions/current", headers=revoked).status_code == 401
+    assert (
+        client.post(
+            "/api/v1/auth/sessions/refresh", json={"token": first["refresh_token"]}
+        ).status_code
+        == 401
+    )
+    kept = {"authorization": "Bearer " + str(second["access_token"])}
+    assert client.get("/api/v1/auth/sessions/current", headers=kept).status_code == 200
+    # Revoking does not rotate: the other session's refresh token still works once.
+    assert (
+        client.post(
+            "/api/v1/auth/sessions/refresh", json={"token": second["refresh_token"]}
+        ).status_code
+        == 200
+    )
+
+
+def test_revoke_is_limited_per_address(client, owner):
+    ip = address()
+    owner.execute(
+        """INSERT INTO frontdesk.login_attempts (id,created_at,identity_hash,kind,client_hash)
+           SELECT gen_random_uuid(),now(),%s,'revoke',%s FROM generate_series(1,60)""",
+        (client_digest(ip), client_digest(ip)),
+    )
+    limited = client.post(
+        "/api/v1/auth/sessions/revoke", json={"token": "u" * 64}, headers=headers(ip)
+    )
+    assert limited.status_code == 429
