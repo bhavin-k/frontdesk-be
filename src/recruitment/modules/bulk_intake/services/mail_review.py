@@ -58,9 +58,7 @@ def reprocess(message_id: UUID, hr: ActorIdentity, database: SharedDatabase) -> 
     with database.transaction() as db:
         actor = ensure_member(db, hr)
         row = db.execute(
-            "SELECT m.mailbox_id,m.provider_message_id "
-            + QUEUE
-            + " AND m.id=%s FOR UPDATE OF m",
+            "SELECT m.mailbox_id,m.provider_message_id " + QUEUE + " AND m.id=%s FOR UPDATE OF m",
             (hr.tenant_id, message_id),
         ).fetchone()
         if not row:
