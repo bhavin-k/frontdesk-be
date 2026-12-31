@@ -1,6 +1,7 @@
 """Elastic consumer pools and lease renewal, without Redis or PostgreSQL."""
 
 import logging
+import os
 from contextlib import contextmanager
 from threading import Lock
 from time import monotonic, sleep
@@ -123,6 +124,8 @@ def test_lease_renewal_survives_a_transient_database_error(monkeypatch):
 
 
 def test_model_lease_and_output_settings_reach_the_providers(monkeypatch):
+    for key in [key for key in os.environ if key.startswith("RECRUITMENT_")]:
+        monkeypatch.delenv(key)
     configured = Settings(
         _env_file=None,
         auth_database_url="postgresql+psycopg://fixture@127.0.0.1/frontdesk_voice_test",
