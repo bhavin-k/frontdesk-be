@@ -22,12 +22,15 @@ class ActorIdentity:
     role: str
 
 
-def recruiter_identity(tenancy: TenancyService, actor: Principal, tenant_id: UUID) -> ActorIdentity:
+def recruiter_identity(
+    tenancy: TenancyService, actor: Principal, tenant_id: UUID, *, read_only: bool = False
+) -> ActorIdentity:
+    """Viewers may read; every change needs a recruiter or admin."""
     with tenancy.scope(actor, tenant_id) as session:
         tenant = session.get(Tenant, tenant_id)
         member = tenancy.membership(session, actor, tenant_id)
         user = session.get(User, actor.user_id)
-        if not user or not tenant or member.role == "viewer":
+        if not user or not tenant or (member.role == "viewer" and not read_only):
             raise AppError("FORBIDDEN", "Recruitment access is required.", 403)
         return ActorIdentity(
             tenant_id,
@@ -37,7 +40,7 @@ def recruiter_identity(tenancy: TenancyService, actor: Principal, tenant_id: UUI
             user.name,
             user.email,
             member.id,
-            "admin" if member.role == "admin" else "recruiter",
+            member.role if member.role in {"admin", "viewer"} else "recruiter",
         )
 
 
