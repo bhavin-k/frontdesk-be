@@ -236,6 +236,7 @@ def database():
         connection.execute((ROOT / "database/frontdesk/015_auth_tokens.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/016_dial_outcomes.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/018_privacy.sql").read_text())
+        connection.execute((ROOT / "database/frontdesk/019_least_privilege.sql").read_text())
         connection.execute("CREATE SCHEMA IF NOT EXISTS ats_checkpoints")
         connection.execute("GRANT USAGE ON SCHEMA ats_checkpoints TO frontdesk_recruitment")
         with psycopg.connect(
@@ -269,16 +270,57 @@ def test_shared_schema_has_no_legacy_recruitment_tables(database):
     }
 
 
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT password_hash FROM frontdesk.users LIMIT 0",
+        "SELECT slug FROM frontdesk.tenants LIMIT 0",
+        "INSERT INTO frontdesk.tenants (name,slug) VALUES ('Fictional','fictional')",
+        "UPDATE frontdesk.tenant_members SET role='admin' WHERE false",
+    ],
+)
+def test_recruitment_role_reads_only_the_identity_columns_it_uses(database, statement):
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), database.transaction() as connection:
+        connection.execute(statement)
+
+
+def signed_up(identity):
+    """Create the workspace, user and membership that sign-up stores for a real identity."""
+    with psycopg.connect(os.environ["FRONTDESK_PHASE2_TEST_OWNER"], autocommit=True) as owner:
+        owner.execute(
+            """INSERT INTO frontdesk.tenants (id,name,slug,timezone) VALUES (%s,%s,%s,%s)
+               ON CONFLICT (id) DO NOTHING""",
+            (
+                identity.tenant_id,
+                identity.tenant_name,
+                f"recruitment-{identity.tenant_id}",
+                identity.timezone,
+            ),
+        )
+        owner.execute(
+            "INSERT INTO frontdesk.users (id,email,name) VALUES (%s,%s,%s)",
+            (identity.user_id, identity.email, identity.user_name),
+        )
+        owner.execute(
+            """INSERT INTO frontdesk.tenant_members (tenant_id,id,user_id,role)
+               VALUES (%s,%s,%s,%s)""",
+            (identity.tenant_id, identity.member_id, identity.user_id, identity.role),
+        )
+    return identity
+
+
 def tenant():
-    return ActorIdentity(
-        uuid4(),
-        "Fictional company",
-        "Asia/Kolkata",
-        uuid4(),
-        "Recruiter",
-        f"{uuid4()}@example.com",
-        uuid4(),
-        "admin",
+    return signed_up(
+        ActorIdentity(
+            uuid4(),
+            "Fictional company",
+            "Asia/Kolkata",
+            uuid4(),
+            "Recruiter",
+            f"{uuid4()}@example.com",
+            uuid4(),
+            "admin",
+        )
     )
 
 
@@ -2836,7 +2878,9 @@ def test_removed_mailbox_connector_keeps_intake_running_and_alerts_hr(
 
 def remove_connector(database, owner):
     """Remove the member who connected the mailbox, leaving a second admin in the workspace."""
-    admin = replace(owner, user_id=uuid4(), email=f"{uuid4()}@example.com", member_id=uuid4())
+    admin = signed_up(
+        replace(owner, user_id=uuid4(), email=f"{uuid4()}@example.com", member_id=uuid4())
+    )
     with database.transaction() as connection:
         admin_member = ensure_member(connection, admin)
     auth = Database(

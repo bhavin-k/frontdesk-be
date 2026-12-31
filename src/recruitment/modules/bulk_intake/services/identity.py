@@ -45,38 +45,16 @@ def recruiter_identity(
 
 
 def ensure_member(connection: Connection, identity: ActorIdentity) -> UUID:
+    """Lock the workspace and return the actor's active membership that may make changes.
+
+    The sign-in tables already hold the workspace, user and membership the identity came from.
+    """
     lock(connection, f"phase2-tenant:{identity.tenant_id}")
     tenant = connection.execute(
         "SELECT status FROM frontdesk.tenants WHERE id = %s", (identity.tenant_id,)
     ).fetchone()
-    if tenant and tenant["status"] != "active":
+    if not tenant or tenant["status"] != "active":
         raise AppError("FORBIDDEN", "The workspace is inactive.", 403)
-    if not tenant:
-        connection.execute(
-            """INSERT INTO frontdesk.tenants (id, name, slug, timezone)
-               VALUES (%s, %s, %s, %s) ON CONFLICT (id) DO NOTHING""",
-            (
-                identity.tenant_id,
-                identity.tenant_name,
-                f"recruitment-{identity.tenant_id}",
-                identity.timezone,
-            ),
-        )
-    connection.execute(
-        """INSERT INTO frontdesk.users (id, email, name) VALUES (%s, %s, %s)
-           ON CONFLICT (id) DO NOTHING""",
-        (identity.user_id, identity.email, identity.user_name),
-    )
-    user = connection.execute(
-        "SELECT email FROM frontdesk.users WHERE id = %s", (identity.user_id,)
-    ).fetchone()
-    if not user or user["email"].casefold() != identity.email.casefold():
-        raise AppError("PHASE2_IDENTITY_COLLISION", "Review the shared user mapping.", 409)
-    connection.execute(
-        """INSERT INTO frontdesk.tenant_members (tenant_id, id, user_id, role)
-           VALUES (%s, %s, %s, %s) ON CONFLICT (tenant_id, user_id) DO NOTHING""",
-        (identity.tenant_id, identity.member_id, identity.user_id, identity.role),
-    )
     member = connection.execute(
         """SELECT id FROM frontdesk.tenant_members
            WHERE tenant_id = %s AND user_id = %s AND active AND role <> 'viewer'""",
