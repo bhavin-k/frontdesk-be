@@ -15,7 +15,7 @@ MAIL_ATTEMPTS = {"process_email": 6, "send_email": 6}
 
 
 def missing() -> AppError:
-    return AppError("PHASE2_NOT_FOUND", "The Phase 2 record was not found.", 404)
+    return AppError("PHASE2_NOT_FOUND", "This record was not found.", 404)
 
 
 def read_batch(connection: Connection, tenant: UUID, batch: UUID) -> Row:
