@@ -428,9 +428,10 @@ class Screenings:
                     """,
                     (Jsonb(trace), job.tenant_id, screening_id),
                 )
+            # Answers the grader could not assess hold the screening for HR review.
             await conn.execute(
                 """
-                UPDATE screenings SET grading_status = 'ready',
+                UPDATE screenings SET grading_status = %s,
                     grading_revision = grading_revision + 1,
                     grading_model = %s, grading_prompt_version = %s,
                     overall_score = %s, technical_score = %s, general_score = %s,
@@ -438,6 +439,9 @@ class Screenings:
                 WHERE (tenant_id, id) = (%s, %s)
             """,
                 (
+                    "needs_review"
+                    if any(grade.status == "needs_review" for grade in grades)
+                    else "ready",
                     model,
                     prompt_version,
                     *aggregates,
@@ -453,7 +457,8 @@ class Screenings:
             await conn.execute(
                 """
                 UPDATE screenings s SET grading_status = 'failed', updated_at = now()
-                WHERE (s.tenant_id, s.id) = (%s, %s) AND s.grading_status <> 'ready'
+                WHERE (s.tenant_id, s.id) = (%s, %s)
+                    AND s.grading_status NOT IN ('ready', 'needs_review')
                     AND EXISTS (
                         SELECT 1 FROM workflow_jobs j WHERE (j.tenant_id, j.id, j.lease_token)
                             = (%s, %s, %s) AND j.status = 'leased'
@@ -554,8 +559,11 @@ class Screenings:
         total = summary["question_count"]
         # Older results stored the mean of answered questions in the aggregate score fields.
         scores = (
-            calculate_scores((row["category"], row["score"]) for row in answers)
-            if summary["grading_status"] == "ready"
+            calculate_scores(
+                (row["category"], row["score"], row["post_call_status"] == "needs_review")
+                for row in answers
+            )
+            if summary["grading_status"] in {"ready", "needs_review"}
             else None
         )
         if scores is not None:

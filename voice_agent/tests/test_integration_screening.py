@@ -451,7 +451,7 @@ async def exercise(tmp_path: Path) -> None:
         assert result["attempts"][0]["trace"]["grading"]["usage"]["prompt_tokens"] == 100
         retry = result["attempts"][0]["trace"]["grading"]["missing_questions_retry"]
         assert retry["positions"] == [2]
-        assert retry["usage"]["prompt_tokens"] == 100
+        assert retry["questions"]["2"][0]["usage"]["prompt_tokens"] == 100
         assert all(row["answer_status"] == "confirmed" for row in result["answers"])
         assert all(row["answer_value"] is not None for row in result["answers"])
         assert all(row["grade_awards"] for row in result["answers"])

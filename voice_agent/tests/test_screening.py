@@ -19,6 +19,7 @@ from pipecat.transcriptions.language import Language
 
 from voice_agent.adapters.pipecat_services import build_rp, build_stt, build_tts
 from voice_agent.adapters.sarvam_live import SarvamScreeningLLMService
+from voice_agent.adapters.screenings import QuestionGrade, Screenings
 from voice_agent.core.config import OPENING_ALLOWANCE_SECONDS, RP_MODEL
 from voice_agent.modules.screening import session as screening_session
 from voice_agent.modules.screening import timing
@@ -31,6 +32,7 @@ from voice_agent.modules.screening.contracts import (
     FrozenConfig,
     FrozenScreening,
     GradeProposal,
+    Job,
     OpeningConfirmation,
     ProposedGrades,
     Question,
@@ -39,11 +41,17 @@ from voice_agent.modules.screening.contracts import (
     RubricCriterion,
     TranscriptTurn,
 )
-from voice_agent.modules.screening.grading import validate_grades
+from voice_agent.modules.screening.grading import (
+    INVALID_OUTPUT_FEEDBACK,
+    REPAIR_INSTRUCTIONS,
+    grade,
+    validate_grades,
+)
 from voice_agent.modules.screening.scoring import ScreeningScores, calculate_scores
 from voice_agent.modules.screening.session import Phase, SaveFailure, ScreeningSession
 from voice_agent.modules.screening.timing import ScreeningClock
 from voice_agent.modules.screening_flows.frames import has_speech
+from voice_agent.prompts.loader import versions
 
 
 class MemoryAnswers:
@@ -509,33 +517,171 @@ def test_grading_validates_score_and_exact_turn(interview: ScreeningSession) -> 
     scored = validate_grades([answer], turns, ProposedGrades(grades=[proposal]))
     assert scored[0].score == 85
     proposal.evidence_turns = [1]
-    with pytest.raises(ValueError, match="Grader cited"):
-        validate_grades([answer], turns, ProposedGrades(grades=[proposal]))
+    [cited] = validate_grades([answer], turns, ProposedGrades(grades=[proposal]))
+    assert cited.validation_failed and "Grader cited" in cited.reason
+    # A regraded answer keeps its earlier value while it waits for review.
+    assert cited.status == "needs_review" and cited.answer_value is True
     proposal.evidence_turns, proposal.awards = [3], [101]
-    with pytest.raises(ValueError, match="out-of-range"):
-        validate_grades([answer], turns, ProposedGrades(grades=[proposal]))
+    [ranged] = validate_grades([answer], turns, ProposedGrades(grades=[proposal]))
+    assert ranged.validation_failed and "out-of-range" in ranged.reason
 
 
 def test_screening_score_counts_unanswered_questions() -> None:
-    items = [("technical", Decimal(90)), *[("technical", None)] * 4]
+    items = [("technical", Decimal(90), False), *[("technical", None, False)] * 4]
     assert calculate_scores(items) == ScreeningScores(
         overall=Decimal("18.00"),
         technical=Decimal("18.00"),
         general=None,
         scored_answer_average=Decimal("90.00"),
     )
-    assert calculate_scores([*items, ("general", Decimal(60))]) == ScreeningScores(
+    assert calculate_scores([*items, ("general", Decimal(60), False)]) == ScreeningScores(
         overall=Decimal("25.00"),
         technical=Decimal("18.00"),
         general=Decimal("60.00"),
         scored_answer_average=Decimal("75.00"),
     )
-    assert calculate_scores([("technical", None)]) == ScreeningScores(
+    assert calculate_scores([("technical", None, False)]) == ScreeningScores(
         overall=Decimal("0.00"),
         technical=Decimal("0.00"),
         general=None,
         scored_answer_average=None,
     )
+
+
+def test_answers_awaiting_review_are_left_out_of_the_score() -> None:
+    items = [
+        ("technical", Decimal(80), False),
+        ("technical", None, True),
+        ("general", Decimal(60), False),
+        ("general", None, False),
+    ]
+    assert calculate_scores(items) == ScreeningScores(
+        overall=Decimal("46.67"),
+        technical=Decimal("80.00"),
+        general=Decimal("30.00"),
+        scored_answer_average=Decimal("70.00"),
+    )
+    # Too few assessed answers leave no overall score rather than a misleading one.
+    mostly_unassessed = [("technical", Decimal(90), False), *[("technical", None, True)] * 2]
+    assert calculate_scores(mostly_unassessed) == ScreeningScores(
+        overall=None, technical=None, general=None, scored_answer_average=Decimal("90.00")
+    )
+
+
+class GradingStore:
+    """Serve one screening's evidence to `grade` and keep what it publishes."""
+
+    def __init__(self, snapshot: FrozenScreening, answers: list[ConfirmedAnswer], turns: dict):
+        self.frozen, self.answers, self.turns = snapshot, answers, turns
+        self.published: dict[str, object] = {}
+
+    async def snapshot(self, *_ids: object) -> FrozenScreening:
+        return self.frozen
+
+    async def evidence(self, *_ids: object) -> tuple[object, ...]:
+        return list(self.answers), self.turns, [], {}
+
+    async def publish_grades(self, *args: object) -> None:
+        self.published = {"grades": args[2], "aggregates": args[3], "trace": args[6]}
+
+
+async def test_grader_failures_are_repaired_then_held_for_review(
+    interview: ScreeningSession,
+) -> None:
+    general = interview.snapshot.questions[0]
+    technical = general.model_copy(
+        update={"position": 2, "category": "technical", "answer_type": "text"}
+    )
+    snapshot = interview.snapshot.model_copy(
+        update={
+            "questions": [general, technical],
+            "config": interview.snapshot.config.model_copy(
+                update={"prompt_versions": versions(), "models": {"grader": "test-grader"}}
+            ),
+        }
+    )
+    attempt_id = interview.attempt.id
+    spoken = datetime.now(UTC)
+    turns = {
+        attempt_id: [
+            TranscriptTurn(sequence_no=2, speaker="candidate", spoken_at=spoken, turn_text="Yes."),
+            TranscriptTurn(
+                sequence_no=4, speaker="candidate", spoken_at=spoken, turn_text="I add an index."
+            ),
+        ]
+    }
+    answers = [
+        ConfirmedAnswer(
+            question=question,
+            value=None,
+            attempt_id=attempt_id,
+            evidence_turn=turn,
+            evidence_turns=[turn],
+        )
+        for question, turn in ((general, 2), (technical, 4))
+    ]
+    calls: list[tuple[int | None, str, object]] = []
+
+    class Grader:
+        async def propose(self, _model: str, prompt: str, data: dict, **_: object) -> tuple:
+            batch = data["answers"]
+            position = batch[0]["question"]["position"] if len(batch) == 1 else None
+            calls.append((position, prompt, data.get("validation_feedback")))
+            if position is None or (position == 2 and len(calls) < 4):
+                # The whole batch, then the first repair of question 2, is unusable JSON.
+                ProposedGrades.model_validate_json("not json")
+            if position == 2:
+                return ProposedGrades(grades=[]), {}
+            return ProposedGrades(
+                grades=[
+                    GradeProposal(
+                        position=1,
+                        status="answered",
+                        awards=[80],
+                        reason="Clear yes.",
+                        evidence_turns=[2],
+                        answer_value=True,
+                        answer_date=None,
+                    )
+                ]
+            ), {}
+
+    store = GradingStore(snapshot, answers, turns)
+    job = Job(
+        id=uuid4(),
+        lease_token=uuid4(),
+        tenant_id=interview.attempt.tenant_id,
+        job_type="grade_screening",
+        payload={},
+        attempt_count=1,
+        max_attempts=3,
+    )
+
+    async def select(_provider: str) -> Grader:
+        return Grader()
+
+    await grade(cast(Screenings, store), job, interview.attempt.screening_id, select)
+
+    assert sorted(position or 0 for position, _, _ in calls) == [0, 1, 2, 2]
+    assert all(prompt.endswith(REPAIR_INSTRUCTIONS) for position, prompt, _ in calls if position)
+    assert [feedback for position, _, feedback in calls if position == 2] == [
+        "Grader did not return one result for this question.",
+        INVALID_OUTPUT_FEEDBACK,
+    ]
+    grades = cast(list[QuestionGrade], store.published["grades"])
+    assert [(item.position, item.score, item.status) for item in grades] == [
+        (1, Decimal("80.00"), "answered"),
+        (2, None, "needs_review"),
+    ]
+    # The unassessed answer is not counted as zero; with half assessed the score stands.
+    assert store.published["aggregates"] == (Decimal("80.00"), None, Decimal("80.00"))
+    trace = cast(dict, store.published["trace"])
+    assert trace["error_type"] == "ValidationError"
+    assert trace["missing_questions_retry"]["positions"] == [1, 2]
+    assert trace["missing_questions_retry"]["questions"]["2"] == [
+        {"error_type": "ValidationError"},
+        {},
+    ]
 
 
 def test_grading_credits_followups_and_interrupted_continuation(

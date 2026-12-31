@@ -29,6 +29,15 @@ from voice_agent.prompts.loader import frozen_prompt
 type Evidence = dict[UUID, list[TranscriptTurn]]
 MAX_ANSWER_VALUE_CHARS = 4000
 MAX_CONCURRENT_GRADE_RETRIES = 4
+MAX_GRADE_REPAIR_ATTEMPTS = 2
+INVALID_OUTPUT_FEEDBACK = "The previous reply was not valid JSON for the required schema."
+REPAIR_INSTRUCTIONS = (
+    "\nThis is a repair request for one question whose previous result was rejected for the "
+    "reason in validation_feedback. Return valid JSON matching the schema with exactly one "
+    "entry in grades, for this question's position. Explain the points with concrete candidate "
+    "evidence, never placeholders. Copy the exact sequence numbers from allowed_evidence_turns. "
+    "Do not use list indices or agent turns."
+)
 
 
 class GradeProvider(Protocol):
@@ -102,8 +111,6 @@ def unscored_answer(
     status: AnswerStatus | None = None,
 ) -> QuestionGrade:
     """Keep verified evidence available when a transcript answer needs manual review."""
-    if status is None and answer.value is not None:
-        raise GradeOutputError(reason)
     return QuestionGrade(
         answer.question.position,
         answer.question.category,
@@ -113,6 +120,7 @@ def unscored_answer(
         [],
         source_attempt_id=answer.attempt_id,
         status=status or "needs_review",
+        answer_value=answer.value,
         answered_at=turns[-1].spoken_at if turns else None,
         validation_failed=status is None,
     )
@@ -382,53 +390,63 @@ async def grade(
     trace = None
     if answers and provider:
         windows = answer_evidence(answers, turns)
-        proposals, trace = await propose_grades(
-            provider,
-            model,
-            prompt,
-            grading_input(answers, turns, windows, config.joining_policy, call_times_ist),
-            provider_name=provider_name,
-            reasoning=reasoning,
-        )
+        try:
+            proposals, trace = await propose_grades(
+                provider,
+                model,
+                prompt,
+                grading_input(answers, turns, windows, config.joining_policy, call_times_ist),
+                provider_name=provider_name,
+                reasoning=reasoning,
+            )
+        except ValidationError:
+            # Unusable output for the whole batch is repaired one question at a time below.
+            trace = {"provider": provider_name, "model": model, "error_type": "ValidationError"}
         initial = validate_grades(answers, turns, proposals)
         invalid = {item.position: item.reason for item in initial if item.validation_failed}
         if invalid:
             retry_answers = [answer for answer in answers if answer.question.position in invalid]
-            positions = set(invalid)
             semaphore = Semaphore(MAX_CONCURRENT_GRADE_RETRIES)
-            retry_prompt = prompt + (
-                "\nFor this single-question validation retry, explain the points with concrete "
-                "candidate evidence, never placeholders. Copy the exact sequence numbers from "
-                "allowed_evidence_turns. Do not use list indices or agent turns."
-            )
 
-            async def retry_answer(
+            async def repair(
                 answer: ConfirmedAnswer,
-            ) -> tuple[ProposedGrades, dict[str, object]]:
-                data = grading_input(
-                    [answer], turns, windows, config.joining_policy, call_times_ist
-                )
-                data["validation_feedback"] = invalid[answer.question.position]
-                async with semaphore:
+            ) -> tuple[ProposedGrades, list[dict[str, object]]]:
+                feedback = invalid[answer.question.position]
+                attempts: list[dict[str, object]] = []
+                for _ in range(MAX_GRADE_REPAIR_ATTEMPTS):
+                    data = grading_input(
+                        [answer], turns, windows, config.joining_policy, call_times_ist
+                    )
+                    data["validation_feedback"] = feedback
                     try:
-                        return await propose_grades(
-                            provider,
-                            model,
-                            retry_prompt,
-                            data,
-                            provider_name=provider_name,
-                            reasoning=reasoning,
-                            retry=True,
-                        )
-                    except (HTTPError, ValidationError) as exc:
-                        return ProposedGrades(grades=[]), {"error_type": type(exc).__name__}
+                        async with semaphore:
+                            extra, retry_trace = await propose_grades(
+                                provider,
+                                model,
+                                prompt + REPAIR_INSTRUCTIONS,
+                                data,
+                                provider_name=provider_name,
+                                reasoning=reasoning,
+                                retry=True,
+                            )
+                    except ValidationError:
+                        attempts.append({"error_type": "ValidationError"})
+                        feedback = INVALID_OUTPUT_FEEDBACK
+                        continue
+                    except HTTPError as exc:
+                        attempts.append({"error_type": type(exc).__name__})
+                        break
+                    attempts.append(retry_trace)
+                    checked = validate_grades([answer], turns, extra)[0]
+                    if not checked.validation_failed:
+                        return extra, attempts
+                    feedback = checked.reason
+                return ProposedGrades(grades=[]), attempts
 
-            retries = await gather(*(retry_answer(answer) for answer in retry_answers))
-            retry_traces = {}
-            for answer, (extra, retry_trace) in zip(retry_answers, retries, strict=True):
+            repairs = await gather(*(repair(answer) for answer in retry_answers))
+            for answer, (extra, _) in zip(retry_answers, repairs, strict=True):
                 position = answer.question.position
-                retry_traces[str(position)] = retry_trace
-                if not validate_grades([answer], turns, extra)[0].validation_failed:
+                if extra.grades:
                     proposals.grades = [
                         item for item in proposals.grades if item.position != position
                     ] + [item for item in extra.grades if item.position == position]
@@ -438,8 +456,11 @@ async def grade(
                 else "invalid_questions_retry"
             )
             trace[trace_key] = {
-                "positions": sorted(positions),
-                **(retries[0][1] if len(retries) == 1 else {"questions": retry_traces}),
+                "positions": sorted(invalid),
+                "questions": {
+                    str(answer.question.position): attempts
+                    for answer, (_, attempts) in zip(retry_answers, repairs, strict=True)
+                },
             }
     elif answers:
         proposals = ProposedGrades(
@@ -476,8 +497,10 @@ async def grade(
             },
         }
     points = {item.position: item.score for item in grades}
+    review = {item.position for item in grades if item.status == "needs_review"}
     scores = calculate_scores(
-        (question.category, points.get(question.position)) for question in snapshot.questions
+        (question.category, points.get(question.position), question.position in review)
+        for question in snapshot.questions
     )
     await store.publish_grades(
         job,

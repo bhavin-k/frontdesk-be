@@ -166,5 +166,9 @@ async def initialize_database(settings: Settings, schema_path: Path) -> None:
                 schema_path.with_name("016_dial_outcomes.sql").read_text(encoding="utf-8"),
                 prepare=False,
             )
+            await connection.execute(
+                schema_path.with_name("017_voice_privacy.sql").read_text(encoding="utf-8"),
+                prepare=False,
+            )
     if not await Database(settings.secret_database_url()).ready():
         raise RuntimeError("The voice runtime could not read the initialized schema.")
