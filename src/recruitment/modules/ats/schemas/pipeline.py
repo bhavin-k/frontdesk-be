@@ -25,6 +25,10 @@ class ContactDecision(Contract):
     phone: str = Field(min_length=10, max_length=24)
 
 
+class AlertDecision(Contract):
+    decision: Literal["confirm", "dismiss"]
+
+
 class ApplicationAction(Contract):
     request_id: UUID
     action: Literal[

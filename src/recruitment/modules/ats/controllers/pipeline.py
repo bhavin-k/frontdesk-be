@@ -7,12 +7,13 @@ from recruitment.common.api.dependencies import HR, Feature
 from recruitment.common.models.database import Row
 from recruitment.core.errors import AppError, ProviderError
 from recruitment.modules.ats.schemas.pipeline import (
+    AlertDecision,
     ApplicationAction,
     ContactDecision,
     PipelineQuery,
     RecruiterMail,
 )
-from recruitment.modules.ats.services.desk import inbox, review_phone
+from recruitment.modules.ats.services.desk import inbox, resolve_alert, review_phone
 from recruitment.modules.ats.services.insights import briefing, snapshot
 from recruitment.modules.ats.services.mail import compose
 from recruitment.modules.ats.services.pipeline import application_details, pipeline, record_action
@@ -53,6 +54,10 @@ def hiring_briefing(hr: HR, feature: Feature) -> Row:
 
 def hr_inbox(hr: HR, feature: Feature) -> Row:
     return inbox(feature.database, hr.tenant_id)
+
+
+def alert_decision(alert: UUID, payload: AlertDecision, hr: HR, feature: Feature) -> Row:
+    return resolve_alert(feature.database, hr, alert, payload)
 
 
 def phone_decision(candidate: UUID, payload: ContactDecision, hr: HR, feature: Feature) -> Row:

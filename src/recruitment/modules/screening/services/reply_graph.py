@@ -320,7 +320,8 @@ def handle_reply(
                    WHERE tenant_id=%s AND id=%s AND thread_id=%s AND mailbox_id=%s
                      AND lower(from_address)=%s AND kind='candidate_reply'
                    RETURNING CASE WHEN template_data->>'direct'='true' THEN NULL
-                                  ELSE internet_message_id END AS internet_message_id""",
+                                  ELSE internet_message_id END AS internet_message_id,
+                             template_data->>'direct'='true' AS direct""",
                 (
                     f"reply:{intent}",
                     tenant,
@@ -331,6 +332,20 @@ def handle_reply(
                 ),
             ).fetchone()
             if not receipt:
+                return {}
+            if receipt["direct"] and intent in {"not_interested", "opt_out"}:
+                # Matched by From address alone, which anyone can forge, so HR confirms it.
+                connection.execute(
+                    """INSERT INTO frontdesk.hr_alerts(tenant_id,label,application_id,action,
+                                                     screening_id)
+                       VALUES (%s,'Candidate may have withdrawn · confirm',%s,%s,%s)""",
+                    (
+                        tenant,
+                        thread["application_id"],
+                        "confirm_opt_out" if intent == "opt_out" else "confirm_withdrawal",
+                        screening,
+                    ),
+                )
                 return {}
             if intent in {"irrelevant", "manipulation"}:
                 connection.execute(
@@ -420,28 +435,8 @@ def handle_reply(
                        WHERE tenant_id=%s AND id=%s AND email_verified_at IS NULL""",
                     (tenant, thread["candidate_id"]),
                 )
-            if intent == "opt_out":
-                connection.execute(
-                    """UPDATE frontdesk.candidates SET email_opt_out_at=now()
-                       WHERE tenant_id=%s AND id=%s""",
-                    (tenant, thread["candidate_id"]),
-                )
             if intent in {"not_interested", "opt_out"}:
-                connection.execute(
-                    """UPDATE frontdesk.screening_bookings SET status='cancelled',cancelled_at=now()
-                       WHERE tenant_id=%s AND screening_id=%s AND status='booked'""",
-                    (tenant, screening),
-                )
-                connection.execute(
-                    """UPDATE frontdesk.screenings SET status='declined',updated_at=now()
-                       WHERE tenant_id=%s AND id=%s AND status<>'in_progress'""",
-                    (tenant, screening),
-                )
-                connection.execute(
-                    """UPDATE frontdesk.applications SET stage='withdrawn',updated_at=now()
-                       WHERE tenant_id=%s AND id=%s AND stage IN ('shortlisted','screening')""",
-                    (tenant, thread["application_id"]),
-                )
+                withdraw_application(connection, tenant, thread, opt_out=intent == "opt_out")
             elif thread["information_pending"] and intent in {
                 "booking",
                 "reschedule",
@@ -556,6 +551,33 @@ def handle_reply(
             {"allowed": False, "job_quote": None, "return_on": None},
             {"configurable": {"thread_id": f"{tenant}:{screening}"}},
         )
+
+
+def withdraw_application(
+    connection: Connection, tenant: UUID, thread: Row, *, opt_out: bool
+) -> None:
+    """Withdraw the candidate from a screening that has not yet run, as they asked."""
+    if opt_out:
+        connection.execute(
+            """UPDATE frontdesk.candidates SET email_opt_out_at=now()
+               WHERE tenant_id=%s AND id=%s""",
+            (tenant, thread["candidate_id"]),
+        )
+    connection.execute(
+        """UPDATE frontdesk.screening_bookings SET status='cancelled',cancelled_at=now()
+           WHERE tenant_id=%s AND screening_id=%s AND status='booked'""",
+        (tenant, thread["id"]),
+    )
+    connection.execute(
+        """UPDATE frontdesk.screenings SET status='declined',updated_at=now()
+           WHERE tenant_id=%s AND id=%s AND status IN ('invited','booked','awaiting_rebooking')""",
+        (tenant, thread["id"]),
+    )
+    connection.execute(
+        """UPDATE frontdesk.applications SET stage='withdrawn',updated_at=now()
+           WHERE tenant_id=%s AND id=%s AND stage IN ('shortlisted','screening')""",
+        (tenant, thread["application_id"]),
+    )
 
 
 def reply_allowed(thread: Row) -> bool:

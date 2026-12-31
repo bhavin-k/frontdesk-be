@@ -3,7 +3,8 @@ from uuid import UUID, uuid4
 from recruitment.common.models.database import Connection, Row
 from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.core.errors import AppError
-from recruitment.modules.ats.schemas.pipeline import ContactDecision
+from recruitment.modules.ats.schemas.pipeline import AlertDecision, ContactDecision
+from recruitment.modules.audit.models.events import AuditEvent, append
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.screening.services.information import (
     MAX_INFORMATION_FOLLOW_UPS,
@@ -12,16 +13,19 @@ from recruitment.modules.screening.services.information import (
     save_answers,
 )
 from recruitment.modules.screening.services.outreach import candidate_thread, enqueue_message
+from recruitment.modules.screening.services.reply_graph import withdraw_application
 
 
 def inbox(database: SharedDatabase, tenant: UUID) -> Row:
     with database.transaction() as db:
         alerts = db.execute(
-            """SELECT id,label,application_id,created_at,NULL::uuid AS revision_id
+            """SELECT id,label,application_id,created_at,NULL::uuid AS revision_id,
+                      action,screening_id,resolution,resolved_at
                FROM frontdesk.hr_alerts WHERE tenant_id=%s
                UNION ALL
                SELECT r.id,CASE WHEN r.revision=1 THEN 'New candidate' ELSE 'New CV' END
-                    || ' · ' || coalesce(c.full_name,'Candidate'),NULL,r.created_at,r.id
+                    || ' · ' || coalesce(c.full_name,'Candidate'),NULL,r.created_at,r.id,
+                    NULL,NULL,NULL,NULL
                FROM frontdesk.resume_revisions r JOIN frontdesk.candidates c
                  ON (r.tenant_id,r.candidate_id)=(c.tenant_id,c.id)
                JOIN frontdesk.assets a ON (a.tenant_id,a.id)=(r.tenant_id,r.source_asset_id)
@@ -70,6 +74,48 @@ def inbox(database: SharedDatabase, tenant: UUID) -> Row:
             (tenant, tenant, tenant, tenant),
         ).fetchall()
     return {"alerts": alerts, "reviews": reviews}
+
+
+def resolve_alert(
+    database: SharedDatabase, identity: ActorIdentity, alert: UUID, payload: AlertDecision
+) -> Row:
+    """Apply or dismiss a withdrawal that only the sender address tied to the candidate."""
+    tenant = identity.tenant_id
+    with database.transaction() as db:
+        member = ensure_member(db, identity)
+        row = db.execute(
+            """SELECT action,screening_id,application_id,resolution FROM frontdesk.hr_alerts
+               WHERE tenant_id=%s AND id=%s AND action IS NOT NULL""",
+            (tenant, alert),
+        ).fetchone()
+        if not row:
+            raise AppError("MISSING", "Alert unavailable.", 404)
+        if row["resolution"]:
+            return {"status": row["resolution"]}
+        resolution = "confirmed" if payload.decision == "confirm" else "dismissed"
+        if resolution == "confirmed" and (
+            thread := candidate_thread(db, tenant, row["screening_id"])
+        ):
+            withdraw_application(db, tenant, thread, opt_out=row["action"] == "confirm_opt_out")
+        db.execute(
+            """UPDATE frontdesk.hr_alerts SET resolution=%s,resolved_by_member_id=%s,
+                      resolved_at=now()
+               WHERE tenant_id=%s AND id=%s""",
+            (resolution, member, tenant, alert),
+        )
+        append(
+            db,
+            AuditEvent(
+                uuid4(),
+                tenant,
+                member,
+                f"ats.withdrawal.{resolution}",
+                "screening",
+                row["screening_id"],
+                {"alert_id": str(alert), "action": row["action"]},
+            ),
+        )
+    return {"status": resolution}
 
 
 def review_phone(
