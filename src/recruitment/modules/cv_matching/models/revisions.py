@@ -1,7 +1,7 @@
 from uuid import UUID
 
 from recruitment.common.models.database import Connection, Row
-from recruitment.modules.bulk_intake.models.records import missing
+from recruitment.modules.bulk_intake.models.records import enqueue, missing, requeue
 from recruitment.modules.cv_matching.adapters.embeddings import EMBEDDING_VERSION
 from recruitment.modules.cv_matching.schemas.assessment import ROLE_CANDIDATES
 
@@ -12,6 +12,11 @@ JOB_CATALOG = """
       AND j.extracted_data ? 'facts'
       AND (o.deadline_at IS NULL OR o.deadline_at > now())
 """
+ARCHIVED_BEFORE_GRADING = "Archived before grading."
+REVISION_SUPERSEDED = "Revision superseded."
+# Grades that failed for these reasons can never succeed, so a retry leaves them alone.
+FINAL_GRADE_FAILURES = [ARCHIVED_BEFORE_GRADING, REVISION_SUPERSEDED]
+GRADES_PREFIX = "grades:"
 CV_CATALOG = """
     SELECT r.*, c.full_name AS title FROM frontdesk.resume_revisions r
     JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(r.tenant_id,r.candidate_id)
@@ -84,16 +89,41 @@ def mark_grading_complete(connection: Connection, tenant: UUID, cv: UUID) -> Non
                 AND m.resume_revision_id=r.id AND m.status='queued') AS pending,
               EXISTS (SELECT 1 FROM frontdesk.cv_matches m WHERE m.tenant_id=r.tenant_id
                 AND m.resume_revision_id=r.id AND m.status='failed'
-                AND m.reason IS DISTINCT FROM 'Archived before grading.') AS partial_failure
+                AND coalesce(m.reason,'') <> ALL(%s)) AS partial_failure
            FROM frontdesk.resume_revisions r
            WHERE r.tenant_id=%s AND r.id=%s""",
-        (tenant, cv),
+        (FINAL_GRADE_FAILURES, tenant, cv),
     ).fetchone()
     if row and row["source_asset_id"] and not row["pending"]:
+        failure = row["partial_failure"]
         connection.execute(
             """UPDATE frontdesk.assets SET metadata=metadata || jsonb_build_object(
-               'status','ready','code', CASE WHEN %s THEN 'PARTIAL_GRADING_FAILURE'
-                                             ELSE metadata->>'code' END)
+               'status','ready','retryable',%s,
+               'code', CASE WHEN %s THEN 'PARTIAL_GRADING_FAILURE' ELSE metadata->>'code' END)
+               || CASE WHEN %s THEN jsonb_build_object('failed_job',%s::text)
+                       ELSE '{}'::jsonb END
                WHERE tenant_id=%s AND id=%s AND metadata->>'status'='matching'""",
-            (row["partial_failure"], tenant, row["source_asset_id"]),
+            (failure, failure, failure, f"{GRADES_PREFIX}{cv}", tenant, row["source_asset_id"]),
         )
+
+
+def retry_failed_grades(connection: Connection, tenant: UUID, cv: UUID) -> int:
+    """Queue every failed grade of a CV that could still succeed and return the count."""
+    rows = connection.execute(
+        """UPDATE frontdesk.cv_matches SET status='queued',reason=NULL
+           WHERE tenant_id=%s AND resume_revision_id=%s AND status='failed'
+             AND coalesce(reason,'') <> ALL(%s)
+           RETURNING job_revision_id""",
+        (tenant, cv, FINAL_GRADE_FAILURES),
+    ).fetchall()
+    for row in rows:
+        key = f"grade:{cv}:{row['job_revision_id']}"
+        if not requeue(connection, tenant, key):
+            enqueue(
+                connection,
+                tenant,
+                "match_cv",
+                key,
+                {"action": "grade", "cv": str(cv), "jd": str(row["job_revision_id"])},
+            )
+    return len(rows)

@@ -12,17 +12,18 @@ from recruitment.core.errors import AppError
 from recruitment.modules.audit.models.events import AuditEvent, append
 from recruitment.modules.bulk_intake.models.records import (
     BATCH_EVENT,
-    JOB_PREFIX,
     enqueue,
     manifest_id,
     missing,
     read_asset,
     read_batch,
+    requeue,
     update_asset,
 )
 from recruitment.modules.bulk_intake.schemas.batch import CreateBatch
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.candidates.models.profiles import normalize_phone
+from recruitment.modules.cv_matching.models.revisions import GRADES_PREFIX, retry_failed_grades
 from recruitment.modules.cv_matching.schemas.assessment import documented_experience
 from recruitment.modules.document_processing.adapters.documents import DOCX, MAX_BYTES, PDF
 
@@ -267,24 +268,27 @@ class BulkIntake:
             asset = read_asset(connection, tenant, file, for_update=True)
             if asset["metadata"].get("retryable") is True:
                 failed_job = asset["metadata"].get("failed_job") or f"parse:{file}"
-                job = connection.execute(
-                    """UPDATE frontdesk.workflow_jobs
-                       SET status='queued', run_at=now(), attempt_count=0,
-                           completed_at=NULL, last_error_code=NULL, updated_at=now()
-                       WHERE tenant_id=%s AND dedupe_key=%s AND status='failed'
-                       RETURNING id""",
-                    (tenant, f"{JOB_PREFIX}{failed_job}"),
-                ).fetchone()
-                if job is not None:
+                if failed_job.startswith(GRADES_PREFIX):
+                    queued = retry_failed_grades(
+                        connection, tenant, UUID(failed_job.removeprefix(GRADES_PREFIX))
+                    )
+                else:
+                    queued = requeue(connection, tenant, failed_job)
+                if queued:
                     if failed_job.startswith("publish:"):
                         status = "publishing"
-                    elif failed_job.startswith(("index-cv:", "retrieve-cv:", "rematch-cv:")):
+                    elif failed_job.startswith(
+                        ("index-cv:", "retrieve-cv:", "rematch-cv:", GRADES_PREFIX)
+                    ):
                         status = "matching"
                     else:
                         status = "queued"
                     update_asset(
                         connection, tenant, file, status=status, code=None, retryable=False
                     )
+                elif failed_job.startswith(GRADES_PREFIX):
+                    # A rematch already regraded them, so nothing is left to retry.
+                    update_asset(connection, tenant, file, code=None, retryable=False)
         return self.details(tenant, file)
 
 

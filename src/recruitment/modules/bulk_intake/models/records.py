@@ -68,5 +68,20 @@ def enqueue(connection: Connection, tenant: UUID, job: str, key: str, payload: R
     )
 
 
+def requeue(
+    connection: Connection, tenant: UUID, key: str, statuses: tuple[str, ...] = ("failed",)
+) -> bool:
+    """Run a finished job again with a fresh set of attempts."""
+    return bool(
+        connection.execute(
+            """UPDATE frontdesk.workflow_jobs
+               SET status='queued', run_at=now(), attempt_count=0,
+                   completed_at=NULL, last_error_code=NULL, updated_at=now()
+               WHERE tenant_id=%s AND dedupe_key=%s AND status=ANY(%s)""",
+            (tenant, f"{JOB_PREFIX}{key}", list(statuses)),
+        ).rowcount
+    )
+
+
 def manifest_id(batch: UUID, index: int) -> UUID:
     return uuid5(batch, str(index))

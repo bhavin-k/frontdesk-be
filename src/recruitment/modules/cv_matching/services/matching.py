@@ -10,9 +10,14 @@ from recruitment.common.services.database import SharedDatabase
 from recruitment.common.services.observability import Observation, TraceValue, annotate, observe
 from recruitment.common.services.sarvam import SarvamDocuments, data_part
 from recruitment.core.errors import ProviderError
-from recruitment.modules.bulk_intake.models.records import enqueue, update_asset
+from recruitment.modules.bulk_intake.models.records import enqueue, requeue, update_asset
 from recruitment.modules.cv_matching.adapters.embeddings import EMBEDDING_VERSION, SarvamEmbeddings
-from recruitment.modules.cv_matching.models.revisions import retrieve, revision_row
+from recruitment.modules.cv_matching.models.revisions import (
+    ARCHIVED_BEFORE_GRADING,
+    REVISION_SUPERSEDED,
+    retrieve,
+    revision_row,
+)
 from recruitment.modules.cv_matching.schemas.assessment import (
     FINAL_CANDIDATES,
     MIN_CLEAR_ROLE_OVERLAP,
@@ -256,8 +261,14 @@ class Matcher:
                             """SELECT job_revision_id FROM frontdesk.cv_matches
                                WHERE tenant_id=%s AND resume_revision_id=%s
                                  AND NOT (status='needs_review' AND score IS NULL)
+                                 AND NOT (status='failed' AND coalesce(reason,'') <> %s)
                                  AND job_revision_id=ANY(%s)""",
-                            (tenant, revision, [row["id"] for row in rows]),
+                            (
+                                tenant,
+                                revision,
+                                ARCHIVED_BEFORE_GRADING,
+                                [row["id"] for row in rows],
+                            ),
                         ).fetchall()
                     }
             if search is not None:
@@ -552,20 +563,33 @@ def save_pairs(
                    VALUES (%s,%s,%s,%s,%s,%s)
                    ON CONFLICT (tenant_id,resume_revision_id,job_revision_id) DO UPDATE
                    SET status=EXCLUDED.status,retrieval_rank=EXCLUDED.retrieval_rank,
-                       evidence=EXCLUDED.evidence
-                   WHERE %s AND cv_matches.status='needs_review' AND EXCLUDED.status='queued'
-                     AND cv_matches.score IS NULL
+                       evidence=EXCLUDED.evidence,reason=NULL
+                   WHERE %s AND cv_matches.score IS NULL AND (
+                     (cv_matches.status='needs_review' AND EXCLUDED.status='queued')
+                     OR (cv_matches.status='failed' AND coalesce(cv_matches.reason,'') <> %s))
                    RETURNING status""",
-                (tenant, cv, jd, status, context["rank"], Jsonb([context]), rematch),
+                (
+                    tenant,
+                    cv,
+                    jd,
+                    status,
+                    context["rank"],
+                    Jsonb([context]),
+                    rematch,
+                    ARCHIVED_BEFORE_GRADING,
+                ),
             ).fetchone()
             if saved and status == "queued":
+                key = f"grade:{cv}:{jd}"
                 enqueue(
                     connection,
                     tenant,
                     "match_cv",
-                    f"grade:{cv}:{jd}",
+                    key,
                     {"action": "grade", "cv": str(cv), "jd": str(jd)},
                 )
+                # A rematch regrades a pair whose earlier grade job already finished.
+                requeue(connection, tenant, key, ("failed", "succeeded"))
             if status == "queued" and (saved or not rematch):
                 targets.append(cv if reverse else jd)
     return targets
@@ -576,10 +600,10 @@ def save_grade(
 ) -> str:
     if grade is None or not pair_is_current(connection, tenant, cv, jd):
         connection.execute(
-            """UPDATE frontdesk.cv_matches SET status='failed',reason='Revision superseded.'
+            """UPDATE frontdesk.cv_matches SET status='failed',reason=%s
                WHERE tenant_id=%s AND resume_revision_id=%s AND job_revision_id=%s
                  AND status='queued'""",
-            (tenant, cv, jd),
+            (REVISION_SUPERSEDED, tenant, cv, jd),
         )
         return "superseded"
     evidence = [item.model_dump(mode="json") for item in grade.evidence]
