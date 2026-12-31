@@ -10,6 +10,7 @@ from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.models.records import enqueue, missing
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
+from recruitment.modules.candidates.models.profiles import extend_retention
 from recruitment.modules.email.adapters.composio import TEST_MAILBOX_ADDRESS
 from recruitment.modules.email.services.templates import candidate_subject
 from recruitment.modules.screening.services.booking_tokens import (
@@ -230,6 +231,7 @@ def release_invite(
                 not app["screening_information_fields"],
             ),
         )
+        extend_retention(connection, tenant, app["candidate_id"])
         enqueue_message(
             connection,
             tenant,

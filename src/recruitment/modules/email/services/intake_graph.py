@@ -1,3 +1,4 @@
+import logging
 from typing import Literal, TypedDict
 from uuid import UUID, uuid5
 
@@ -22,6 +23,8 @@ from recruitment.modules.email.adapters.composio import mailer
 from recruitment.modules.email.services.outcomes import record_outcome_reply
 from recruitment.modules.screening.services.information import authored_reply
 from recruitment.modules.screening.services.reply_graph import handle_reply, record_screening_reply
+
+logger = logging.getLogger(__name__)
 
 
 class ApplicationIntent(Contract):
@@ -127,28 +130,37 @@ def process_incoming(
     *,
     review_job: str | None = None,
 ) -> None:
+    def skip(reason: str) -> None:
+        logger.info("email.intake.skipped reason=%s message=%s", reason, provider_id)
+
     with database.transaction() as connection:
+        # shortcut: intake acts as the connector, or the longest-standing active admin once the
+        # connector is removed; a dedicated system actor needs nullable audit actors.
         mailbox = connection.execute(
             """SELECT m.*,t.name AS tenant_name,t.timezone,u.id AS user_id,u.name AS user_name,
-                      u.email AS user_email,tm.role
+                      u.email AS user_email,tm.role,tm.id AS member_id
                FROM frontdesk.mailbox_connections m
                JOIN frontdesk.tenants t ON t.id=m.tenant_id
-               JOIN frontdesk.tenant_members tm
-                 ON (tm.tenant_id,tm.id)=(m.tenant_id,m.connected_by_member_id)
+               JOIN LATERAL (
+                   SELECT id,user_id,role FROM frontdesk.tenant_members
+                   WHERE tenant_id=m.tenant_id AND active
+                   ORDER BY id=m.connected_by_member_id DESC,role='admin' DESC,created_at,id
+                   LIMIT 1
+               ) tm ON true
                JOIN frontdesk.users u ON u.id=tm.user_id
-               WHERE m.tenant_id=%s AND m.id=%s AND m.status='active' AND tm.active""",
+               WHERE m.tenant_id=%s AND m.id=%s AND m.status='active'""",
             (tenant, mailbox_id),
         ).fetchone()
     if not mailbox:
         if review_job:
             raise AppError("MAILBOX_UNAVAILABLE", "Reconnect the recruiting mailbox.", 409)
-        return
+        return skip("mailbox_unavailable")
     adapter = mailer(settings)
     message = incoming.read_message(adapter, mailbox, provider_id)
     if not message:
         if review_job:
             raise AppError("MAIL_MISSING", "The original email is unavailable.", 404)
-        return
+        return skip("message_missing")
     if not review_job:
         reply = record_screening_reply(
             database, settings, tenant, mailbox_id, provider_id, remote=message
@@ -157,8 +169,8 @@ def process_incoming(
             handle_reply(database, sarvam, tenant, *reply)
             return
     sender = normalize_email(message["sender"])
-    if not sender or mailbox["role"] not in {"admin", "recruiter"}:
-        return
+    if not sender:
+        return skip("invalid_sender")
     with database.transaction() as connection:
         if not review_job and record_outcome_reply(connection, tenant, mailbox, sender, message):
             return
@@ -181,16 +193,22 @@ def process_incoming(
             or existing["email"] not in {None, sender}
             or existing["original_sender"] not in {None, sender}
         ):
-            return
+            return skip("thread_not_intake")
         recorded = connection.execute(
-            """SELECT template_data,body_text FROM frontdesk.email_messages
+            """SELECT kind,template_data,body_text FROM frontdesk.email_messages
                WHERE tenant_id=%s AND mailbox_id=%s AND provider_message_id=%s
-                 AND kind IN ('application_intake','reply:flagged')""",
+                 AND kind IN ('application_intake','reply:flagged','intake_pending',
+                              'intake_ignored')""",
             (tenant, mailbox_id, message["id"]),
         ).fetchone()
     files = incoming.attachments(adapter, mailbox, message)[:MAX_BATCH_FILES]
     if recorded and recorded["template_data"].get("cleared"):
-        return
+        return skip("cleared")
+    if recorded and recorded["kind"] == "intake_ignored" and not review_job:
+        return skip("unrelated")
+    batch = uuid5(mailbox_id, str(message["id"]))
+    thread = existing["id"] if existing else uuid5(mailbox_id, str(message["threadId"]))
+    message_id = uuid5(batch, "inbound")
     if review_job:
         if not recorded or recorded["template_data"].get("review_job") != review_job:
             return
@@ -200,12 +218,26 @@ def process_incoming(
                 raise AppError("FLAGGED", "Upload a clean copy of this CV.", 409)
         intent = "application"
         body_only = not files
-    elif recorded:
+    elif recorded and recorded["kind"] != "intake_pending":
         if recorded["template_data"].get("review_job"):
-            return
+            return skip("under_review")
         intent = recorded["template_data"]["intent"]
         body_only = bool(recorded["template_data"].get("body_only"))
     else:
+        if not recorded:
+            # Save the email before the model call so a failing classifier cannot lose it.
+            record_message(
+                database,
+                tenant,
+                mailbox,
+                message,
+                sender,
+                thread,
+                message_id,
+                "intake_pending",
+                authored_reply(message["content"]),
+                {"intent": "pending"},
+            )
         message["continuing_application"] = bool(existing and existing["original_sender"] == sender)
         classification = classify_email(
             sarvam, message, [str(file["name"])[:240] for file in files]
@@ -217,10 +249,13 @@ def process_incoming(
         and not files
         and (not existing or existing["email"] != sender or existing["original_sender"] != sender)
     ):
-        return
-    batch = uuid5(mailbox_id, str(message["id"]))
-    thread = existing["id"] if existing else uuid5(mailbox_id, str(message["threadId"]))
-    message_id = uuid5(batch, "inbound")
+        with database.transaction() as connection:
+            connection.execute(
+                """UPDATE frontdesk.email_messages SET kind='intake_ignored'
+                   WHERE tenant_id=%s AND id=%s AND kind='intake_pending'""",
+                (tenant, message_id),
+            )
+        return skip("unrelated")
     if review_job:
         batch = uuid5(UUID(review_job), "cv-import")
     authored = recorded["body_text"] if recorded else authored_reply(message["content"])
@@ -234,44 +269,24 @@ def process_incoming(
         if intent == "application" and files
         else ("waiting_for_details" if intent == "application" else "identity_review")
     )
-    with database.transaction() as connection:
-        lock(connection, f"phase2-tenant:{tenant}")
-        connection.execute(
-            """INSERT INTO frontdesk.email_threads
-               (tenant_id,id,mailbox_id,provider_thread_id,subject,intake_status,last_message_at)
-               VALUES (%s,%s,%s,%s,%s,%s,now())
-               ON CONFLICT (tenant_id,mailbox_id,provider_thread_id) DO NOTHING""",
-            (tenant, thread, mailbox_id, message["threadId"], message["subject"][:250], status),
-        )
-        connection.execute(
-            """INSERT INTO frontdesk.email_messages
-               (tenant_id,id,thread_id,mailbox_id,direction,kind,provider_message_id,internet_message_id,
-                from_address,to_address,subject,body_text,delivery_status,received_at,template_data)
-               VALUES (%s,%s,%s,%s,'inbound',%s,
-                       %s,%s,%s,%s,%s,%s,'received',now(),%s)
-               ON CONFLICT (tenant_id,mailbox_id,provider_message_id) DO NOTHING""",
-            (
-                tenant,
-                message_id,
-                thread,
-                mailbox_id,
-                "reply:flagged" if intent == "unrelated" else "application_intake",
-                message["id"],
-                message.get("internetMessageId") or "",
-                sender,
-                mailbox["mailbox_address"],
-                message["subject"][:250],
-                authored,
-                Jsonb(
-                    {
-                        "intent": intent,
-                        "files": [safe_filename(str(f["name"])) for f in files],
-                        "batch": str(batch) if files and intent == "application" else None,
-                        "body_only": body_only,
-                    }
-                ),
-            ),
-        )
+    record_message(
+        database,
+        tenant,
+        mailbox,
+        message,
+        sender,
+        thread,
+        message_id,
+        "reply:flagged" if intent == "unrelated" else "application_intake",
+        authored,
+        {
+            "intent": intent,
+            "files": [safe_filename(str(f["name"])) for f in files],
+            "batch": str(batch) if files and intent == "application" else None,
+            "body_only": body_only,
+        },
+        status,
+    )
     if review_job and not files:
         raise AppError("MISSING_CV", "No CV or application text was found.", 422)
     if intent != "application" or not files:
@@ -283,7 +298,7 @@ def process_incoming(
         mailbox["user_id"],
         mailbox["user_name"],
         mailbox["user_email"],
-        mailbox["connected_by_member_id"],
+        mailbox["member_id"],
         mailbox["role"],
     )
     descriptors = [
@@ -344,6 +359,57 @@ def process_incoming(
                        WHERE tenant_id=%s AND id=%s""",
                     (Jsonb({str(asset_id): error.code}), tenant, message_id),
                 )
+
+
+def record_message(
+    database: SharedDatabase,
+    tenant: UUID,
+    mailbox: Row,
+    message: Row,
+    sender: str,
+    thread: UUID,
+    message_id: UUID,
+    kind: str,
+    body: str,
+    data: Row,
+    status: str = "new",
+) -> None:
+    """Insert the inbound email once, completing an earlier pending row."""
+    with database.transaction() as connection:
+        lock(connection, f"phase2-tenant:{tenant}")
+        connection.execute(
+            """INSERT INTO frontdesk.email_threads
+               (tenant_id,id,mailbox_id,provider_thread_id,subject,intake_status,last_message_at)
+               VALUES (%s,%s,%s,%s,%s,%s,now())
+               ON CONFLICT (tenant_id,mailbox_id,provider_thread_id) DO UPDATE
+               SET intake_status=EXCLUDED.intake_status
+               WHERE email_threads.intake_status='new' AND email_threads.candidate_id IS NULL""",
+            (tenant, thread, mailbox["id"], message["threadId"], message["subject"][:250], status),
+        )
+        connection.execute(
+            """INSERT INTO frontdesk.email_messages
+               (tenant_id,id,thread_id,mailbox_id,direction,kind,provider_message_id,internet_message_id,
+                from_address,to_address,subject,body_text,delivery_status,received_at,template_data)
+               VALUES (%s,%s,%s,%s,'inbound',%s,
+                       %s,%s,%s,%s,%s,%s,'received',now(),%s)
+               ON CONFLICT (tenant_id,mailbox_id,provider_message_id) DO UPDATE
+               SET kind=EXCLUDED.kind,template_data=EXCLUDED.template_data
+               WHERE email_messages.kind='intake_pending'""",
+            (
+                tenant,
+                message_id,
+                thread,
+                mailbox["id"],
+                kind,
+                message["id"],
+                message.get("internetMessageId") or "",
+                sender,
+                mailbox["mailbox_address"],
+                message["subject"][:250],
+                body,
+                Jsonb(data),
+            ),
+        )
 
 
 def safe_filename(value: str) -> str:

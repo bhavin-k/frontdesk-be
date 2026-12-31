@@ -10,6 +10,7 @@ from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.models.records import enqueue
+from recruitment.modules.candidates.models.profiles import extend_retention
 from recruitment.modules.company.models.workspace_rules import ScreeningHours
 from recruitment.modules.screening.schemas.outreach import BookScreening
 from recruitment.modules.screening.services.booking_tokens import (
@@ -405,6 +406,7 @@ def book(database: SharedDatabase, settings: Settings, token: str, payload: Book
                WHERE tenant_id=%s AND id=%s""",
             (tenant, thread["application_id"]),
         )
+        extend_retention(connection, tenant, item["candidate_id"])
         connection.execute(
             """INSERT INTO frontdesk.hr_alerts(tenant_id,label,application_id)
                VALUES (%s,%s,%s)""",

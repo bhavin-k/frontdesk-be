@@ -106,7 +106,11 @@ def send(adapter: ComposioMailbox, mailbox: Row, message: Row, body: str) -> Row
             raise ProviderError("OUTLOOK_DRAFT_RESPONSE")
     adapter.outlook(mailbox, "POST", f"{messages}/{quote(draft_id, safe='')}/send")
     # Graph's 202 only confirms acceptance. The sent copy supplies the real conversation ID.
-    return reconcile(adapter, mailbox, message) or {}
+    try:
+        return reconcile(adapter, mailbox, message) or {}
+    except ProviderError:
+        # The message was accepted, so a failed lookup must not look like a rejected send.
+        return {}
 
 
 def read_reply(adapter: ComposioMailbox, mailbox: Row, provider_id: str) -> Row | None:

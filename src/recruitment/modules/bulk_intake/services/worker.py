@@ -679,6 +679,22 @@ class JobWorker:
                 (code, tenant, UUID(payload["cv"]), UUID(payload["jd"])),
             )
             mark_grading_complete(connection, tenant, UUID(payload["cv"]))
+        elif terminal and action == "record_screening_reply" and not payload.get("review_job"):
+            # Surface the email in Miscellaneous so HR can reprocess it.
+            connection.execute(
+                """UPDATE frontdesk.email_messages SET kind='application_intake',
+                          template_data=(template_data-'batch') || '{"intent":"failed"}'
+                   WHERE tenant_id=%s AND mailbox_id=%s AND provider_message_id=%s
+                     AND kind IN ('intake_pending','application_intake')
+                     AND NOT (template_data ? 'cleared')""",
+                (tenant, UUID(payload["mailbox"]), payload["provider_message"]),
+            )
+        elif terminal and action in {"send_screening_email", "send_application_email"}:
+            connection.execute(
+                """UPDATE frontdesk.email_messages SET delivery_status='failed'
+                   WHERE tenant_id=%s AND id=%s AND delivery_status='queued'""",
+                (tenant, UUID(payload["message"])),
+            )
         elif terminal and action in {"publish", "index_cv", "retrieve_cv"}:
             row = revision_row(
                 connection, tenant, UUID(payload["revision"]), cv=action != "publish"

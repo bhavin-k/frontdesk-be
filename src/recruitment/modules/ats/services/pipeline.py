@@ -11,8 +11,9 @@ from recruitment.core.errors import AppError
 from recruitment.modules.ats.models.pipeline import PIPELINE, PIPELINE_FILTERS
 from recruitment.modules.ats.schemas.pipeline import ApplicationAction, PipelineQuery
 from recruitment.modules.audit.models.events import AuditEvent, append
-from recruitment.modules.bulk_intake.models.records import missing
+from recruitment.modules.bulk_intake.models.records import enqueue, missing
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
+from recruitment.modules.candidates.models.profiles import extend_retention
 from recruitment.modules.cv_matching.schemas.assessment import REVIEW_THRESHOLD
 from recruitment.modules.email.services.outcomes import queue_outcome
 from recruitment.modules.email.services.templates import candidate_subject
@@ -189,7 +190,7 @@ def record_action(
         lock(connection, f"phase2-tenant:{tenant}")
         member = ensure_member(connection, identity)
         current = connection.execute(
-            """SELECT a.stage,EXISTS (
+            """SELECT a.stage,a.candidate_id,EXISTS (
                    SELECT 1 FROM frontdesk.screenings s WHERE s.tenant_id=a.tenant_id
                      AND s.application_id=a.id AND s.status='completed'
                ) AS completed_screening FROM frontdesk.applications a
@@ -334,6 +335,8 @@ def record_action(
                     )
             elif payload.action == "reschedule":
                 reschedule(connection, tenant, application, payload.request_id)
+            elif payload.action == "resend_invite":
+                resend_invite(connection, tenant, application, payload.request_id)
             elif payload.action == "reschedule_interview":
                 if stage != "interview" or settings is None:
                     raise AppError(
@@ -418,9 +421,36 @@ def record_action(
                        WHERE tenant_id=%s AND id=%s""",
                     (next_stage, tenant, application),
                 )
+            extend_retention(connection, tenant, current["candidate_id"])
     if connection_override:
         return {"status": "recorded"}
     return application_details(database, tenant, application)
+
+
+def resend_invite(connection: Connection, tenant: UUID, application: UUID, request: UUID) -> None:
+    """Queue a failed or unconfirmed invite again; sending it issues a fresh booking link."""
+    invite = connection.execute(
+        """UPDATE frontdesk.email_messages m SET delivery_status='queued',provider_error_code=NULL
+           FROM frontdesk.screenings s
+           WHERE s.tenant_id=%s AND s.application_id=%s AND s.status='invited'
+             AND (m.tenant_id,m.thread_id)=(s.tenant_id,s.email_thread_id) AND m.kind='invite'
+             AND m.delivery_status IN ('failed','unknown')
+           RETURNING m.id,s.id AS screening""",
+        (tenant, application),
+    ).fetchone()
+    if not invite:
+        raise AppError("RESEND_UNAVAILABLE", "There is no failed invite to resend.", 409)
+    enqueue(
+        connection,
+        tenant,
+        "send_email",
+        f"send:{invite['id']}:resend:{request}",
+        {
+            "action": "send_screening_email",
+            "message": str(invite["id"]),
+            "screening": str(invite["screening"]),
+        },
+    )
 
 
 def reschedule(connection: Connection, tenant: UUID, application: UUID, request: UUID) -> None:

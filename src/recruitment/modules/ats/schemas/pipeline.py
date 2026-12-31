@@ -38,6 +38,7 @@ class ApplicationAction(Contract):
         "pause",
         "resume",
         "reschedule",
+        "resend_invite",
     ]
     screening_id: UUID | None = None
     reason: str = Field(default="", max_length=500)

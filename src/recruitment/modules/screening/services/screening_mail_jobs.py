@@ -1,14 +1,14 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from recruitment.common.models.database import Row
-from recruitment.common.services.database import Connection, SharedDatabase, lock
+from recruitment.common.models.database import Connection, Row
+from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.common.services.sarvam import SarvamDocuments
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
 from recruitment.modules.bulk_intake.models.records import enqueue
 from recruitment.modules.cv_matching.services.matching import facts_for, scrub
-from recruitment.modules.email.adapters.composio import mailer
+from recruitment.modules.email.adapters.composio import REJECTED, mailer
 from recruitment.modules.screening.services.booking_tokens import (
     INVITE_LIFETIME,
     IST,
@@ -140,6 +140,13 @@ class ScreeningMailJobs:
                 (status, code, tenant, message),
             )
 
+    def unsent(self, tenant: UUID, message: UUID, error: ProviderError) -> None:
+        if error.code == REJECTED:
+            # Nothing reached the mailbox, so the job retry sends again instead of reconciling.
+            self.settle(tenant, message, "queued", error.code)
+        else:
+            self.settle(tenant, message, "unknown", "DELIVERY_UNCONFIRMED")
+
     def send_outcome(self, tenant: UUID, application: UUID, message: UUID) -> None:
         with self.database.transaction() as connection:
             lock(connection, f"phase2-tenant:{tenant}")
@@ -235,8 +242,8 @@ class ScreeningMailJobs:
         except AppError as error:
             self.settle(tenant, message, "failed", error.code)
             return
-        except ProviderError:
-            self.settle(tenant, message, "unknown", "DELIVERY_UNCONFIRMED")
+        except ProviderError as error:
+            self.unsent(tenant, message, error)
             raise
         if not result or not result.get("id") or not result.get("threadId"):
             self.settle(tenant, message, "unknown", "DELIVERY_UNCONFIRMED")
@@ -510,8 +517,8 @@ class ScreeningMailJobs:
                             (tenant, thread["mailbox_id"]),
                         )
                 return
-            except ProviderError:
-                self.settle(tenant, message, "unknown", "DELIVERY_UNCONFIRMED")
+            except ProviderError as error:
+                self.unsent(tenant, message, error)
                 raise
         if not result.get("id") or not result.get("threadId"):
             self.settle(tenant, message, "unknown", "DELIVERY_UNCONFIRMED")

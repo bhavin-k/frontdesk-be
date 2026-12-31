@@ -9,6 +9,9 @@ from recruitment.core.errors import AppError
 
 BATCH_EVENT = "phase2.batch.created"
 JOB_PREFIX = "phase2:"
+DEFAULT_ATTEMPTS = 3
+# Six attempts with doubling backoff retry mail work for about five minutes.
+MAIL_ATTEMPTS = {"process_email": 6, "send_email": 6}
 
 
 def missing() -> AppError:
@@ -52,9 +55,16 @@ def enqueue(connection: Connection, tenant: UUID, job: str, key: str, payload: R
     if link := current_trace_link():
         payload = {**payload, "langfuse": link}
     connection.execute(
-        """INSERT INTO frontdesk.workflow_jobs (tenant_id, job_type, dedupe_key, payload)
-           VALUES (%s, %s, %s, %s) ON CONFLICT (tenant_id, dedupe_key) DO NOTHING""",
-        (tenant, job, f"{JOB_PREFIX}{key}", Jsonb(payload)),
+        """INSERT INTO frontdesk.workflow_jobs
+           (tenant_id, job_type, dedupe_key, payload, max_attempts)
+           VALUES (%s, %s, %s, %s, %s) ON CONFLICT (tenant_id, dedupe_key) DO NOTHING""",
+        (
+            tenant,
+            job,
+            f"{JOB_PREFIX}{key}",
+            Jsonb(payload),
+            MAIL_ATTEMPTS.get(job, DEFAULT_ATTEMPTS),
+        ),
     )
 
 

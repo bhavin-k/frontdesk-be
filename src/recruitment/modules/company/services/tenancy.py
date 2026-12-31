@@ -190,6 +190,15 @@ class TenancyService:
                     )
             if role is None:
                 member.active = False
+                # Intake keeps running as the workspace, but HR should reconnect the mailbox.
+                session.execute(
+                    text("""INSERT INTO frontdesk.hr_alerts(tenant_id,label)
+                         SELECT tenant_id,'Mailbox connected by a removed member — reconnect'
+                         FROM frontdesk.mailbox_connections
+                         WHERE tenant_id=:tenant AND connected_by_member_id=:member
+                           AND status='active'"""),
+                    {"tenant": tenant_id, "member": member.id},
+                )
             else:
                 member.role = role
             self.audit(session, administrator, "member.changed", user_id, {"role": role})

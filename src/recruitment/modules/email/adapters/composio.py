@@ -17,6 +17,9 @@ GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
 OUTLOOK = "https://graph.microsoft.com/v1.0"
 INBOX_TRIGGERS = {"gmail": "GMAIL_NEW_GMAIL_MESSAGE", "outlook": "OUTLOOK_MESSAGE_TRIGGER"}
 TEST_MAILBOX_ADDRESS = "screening-test@frontdesk.invalid"
+# A 4xx means the provider did nothing, so a send can be repeated; other failures may have sent.
+REJECTED = "COMPOSIO_REJECTED"
+RETRY_LATER = {408, 429}
 
 
 def mailer(settings: Settings) -> "ComposioMailbox":
@@ -59,6 +62,8 @@ class ComposioMailbox:
                     )
                 if response.status_code in {401, 403}:
                     raise AppError("MAILBOX_RECONNECT", "Reconnect the recruiting inbox.", 409)
+                if 400 <= response.status_code < 500:
+                    raise ProviderError(REJECTED, retryable=response.status_code in RETRY_LATER)
                 response.raise_for_status()
                 result = response.json()
         except (httpx.HTTPError, ValueError):
@@ -103,10 +108,11 @@ class ComposioMailbox:
             raise AppError("OUTLOOK_SYNC_EXPIRED", "The Outlook sync cursor expired.", 409)
         if status in {202, 204} and not isinstance(data, dict):
             return {}
+        if isinstance(status, int) and 400 <= status < 500:
+            raise ProviderError(REJECTED, retryable=status in RETRY_LATER)
         if not isinstance(status, int) or not isinstance(data, dict) or status >= 400:
             raise ProviderError(
-                "COMPOSIO_UPSTREAM",
-                retryable=status in {408, 429} or bool(isinstance(status, int) and status >= 500),
+                "COMPOSIO_UPSTREAM", retryable=bool(isinstance(status, int) and status >= 500)
             )
         return data
 

@@ -62,6 +62,7 @@ def main() -> None:
             "011_question_bank_revision.sql",
             "012_hr_review.sql",
             "013_screening_retries.sql",
+            "014_intake_reliability.sql",
         ):
             connection.execute(
                 (SCHEMA_DIRECTORY / filename).read_text(encoding="utf-8-sig"), prepare=False

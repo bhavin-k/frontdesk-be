@@ -156,10 +156,9 @@ class BulkIntake:
                 raise missing()
             email_source = manifest.get("email_source") or {}
             email_body = bool(email_source.get("body_only"))
-            if (
-                descriptor_issue(descriptor, email_body=email_body)
-                or len(content) != descriptor["size"]
-            ):
+            # Mail providers report attachment sizes with metadata, so check the decoded bytes.
+            checked = {**descriptor, "size": len(content)} if email_source else descriptor
+            if descriptor_issue(checked, email_body=email_body) or len(content) != checked["size"]:
                 raise AppError("FILE_SIZE_OR_TYPE", "Upload the PDF or DOCX selected for this row.")
             fingerprint = hashlib.sha256(content).digest()
             lock(connection, f"phase2-file:{tenant}:{file}")
