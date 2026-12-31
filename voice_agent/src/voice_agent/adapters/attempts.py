@@ -10,13 +10,20 @@ from psycopg.types.json import Jsonb
 from voice_agent.adapters.database import Database
 from voice_agent.adapters.jobs import enqueue
 from voice_agent.adapters.recordings import RECORDING_MIME, RECORDINGS_BUCKET, RecordingAsset
-from voice_agent.core.config import BOOKING_ATTEMPT_LIMIT, FIXTURE_TENANT_SLUG, MAX_DIAL_ATTEMPTS
+from voice_agent.core.config import (
+    BOOKING_ATTEMPT_LIMIT,
+    FIXTURE_TENANT_SLUG,
+    MAX_CALL_SECONDS,
+    MAX_DIAL_ATTEMPTS,
+)
 from voice_agent.modules.screening.contracts import Attempt, CloseReason, Outcome, PartialAnswer
 
 TERMINAL_STATUSES = frozenset({"ended", "failed", "cancelled"})
 RECONNECT_DELAY = timedelta(seconds=15)
 NO_ANSWER_SPACING = timedelta(minutes=5)
 RECONNECT_MINIMUM_TIME = timedelta(seconds=30)
+# Plivo ends every call at its time limit; a call still open well after that lost its hangup.
+STALE_CALL_AGE = timedelta(seconds=MAX_CALL_SECONDS, minutes=5)
 GRADABLE_OUTCOMES = frozenset(
     {
         "completed",
@@ -165,6 +172,22 @@ class Attempts:
                 )
             ).fetchall()
         return [Attempt.model_validate(row) for row in rows]
+
+    async def live_calls(self) -> int:
+        """Count calls holding a carrier channel: dialing, ringing or connected."""
+        async with self.db.transaction() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                SELECT count(*) AS live
+                FROM call_attempts AS a JOIN tenants AS t ON t.id = a.tenant_id
+                WHERE a.status IN ('dial_unknown', 'ringing', 'active') AND a.dialed_at > now() - %s
+                  AND (t.slug = %s OR (%s AND t.slug = 'recruitment-' || t.id::text))
+            """,
+                    (STALE_CALL_AGE, FIXTURE_TENANT_SLUG, self.ats_enabled),
+                )
+            ).fetchone()
+        return int(row["live"]) if row else 0
 
     async def resume_deadline(self, attempt: Attempt) -> datetime | None:
         async with self.db.transaction() as conn:

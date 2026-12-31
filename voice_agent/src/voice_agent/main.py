@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from time import monotonic
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from langfuse import Langfuse
 from psycopg import Error as DatabaseError
+from pydantic import SecretStr
 
 from voice_agent.adapters.attempts import Attempts
 from voice_agent.adapters.database import Database
@@ -21,17 +23,20 @@ from voice_agent.adapters.openai_text import OpenAIText
 from voice_agent.adapters.plivo import Plivo
 from voice_agent.adapters.sarvam import Sarvam
 from voice_agent.adapters.screenings import Screenings
-from voice_agent.adapters.streams import ScreeningDispatch
+from voice_agent.adapters.streams import DIAL_STREAM, GRADE_STREAM, ScreeningDispatch
 from voice_agent.adapters.voice_settings import VoiceSettings
 from voice_agent.api.calls import routes as call_routes
 from voice_agent.api.models import routes as model_routes
 from voice_agent.api.plivo import routes as plivo_routes
 from voice_agent.core.config import MAX_CALL_SECONDS, ProviderName, Settings
 from voice_agent.core.observability import connect, shutdown
+from voice_agent.modules.screening.pool import StreamPool
 from voice_agent.modules.screening.worker import Worker
 from voice_agent.modules.screening_flows.carrier import FlowsCallService
 
 logger = logging.getLogger(__name__)
+# One dial task always listens so a booked call never waits for the pool to wake.
+DIAL_WORKERS_MIN = 1
 
 
 def build_worker(
@@ -67,6 +72,34 @@ def build_worker(
     )
 
 
+def stream_pools(
+    settings: Settings, worker: Worker, redis_url: SecretStr
+) -> tuple[list[StreamPool], list[ScreeningDispatch]]:
+    """Dial and grade get separate pools so a grading backlog never delays a call."""
+    url = redis_url.get_secret_value()
+    dial = ScreeningDispatch(url, DIAL_STREAM, "dial-monitor")
+    grade = ScreeningDispatch(url, GRADE_STREAM, "grade-monitor")
+    pools = [
+        StreamPool(
+            "dial",
+            DIAL_WORKERS_MIN,
+            settings.max_concurrent_calls,
+            settings.worker_idle_seconds,
+            partial(worker.stream_consumer, DIAL_JOBS, url, DIAL_STREAM),
+            dial.backlog,
+        ),
+        StreamPool(
+            "grade",
+            settings.grade_workers_min,
+            settings.grade_workers_max,
+            settings.worker_idle_seconds,
+            partial(worker.stream_consumer, GRADE_JOBS, url, GRADE_STREAM),
+            grade.backlog,
+        ),
+    ]
+    return pools, [dial, grade]
+
+
 def connect_observability(settings: Settings) -> Langfuse | None:
     return connect(
         settings.langfuse_public_key,
@@ -82,6 +115,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     client = httpx.AsyncClient(timeout=10.0, trust_env=False)
     db, worker = build_worker(settings, client)
     tasks: list[asyncio.Task[None]] = []
+    monitors: list[ScreeningDispatch] = []
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -91,10 +125,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             worker.telemetry = worker.calls.telemetry = connect_observability(settings)
             tasks.append(asyncio.create_task(worker.sweep_calls()))
             if settings.redis_url:
-                dispatch = ScreeningDispatch(settings.redis_url.get_secret_value())
-                tasks.append(
-                    asyncio.create_task(worker.run_stream(DIAL_JOBS + GRADE_JOBS, dispatch))
-                )
+                pools, opened = stream_pools(settings, worker, settings.redis_url)
+                monitors.extend(opened)
+                tasks.extend(asyncio.create_task(pool.run()) for pool in pools)
             else:
                 tasks.extend(
                     asyncio.create_task(worker.run(types)) for types in (DIAL_JOBS, GRADE_JOBS)
@@ -104,6 +137,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            for monitor in monitors:
+                await monitor.redis.aclose()
             await client.aclose()
             await asyncio.to_thread(shutdown, worker.telemetry)
 

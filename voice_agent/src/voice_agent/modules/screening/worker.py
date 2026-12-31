@@ -2,7 +2,12 @@
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+import os
+import socket
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from functools import partial
 from uuid import UUID
 
 import httpx
@@ -15,13 +20,15 @@ from voice_agent.adapters.screenings import Screenings
 from voice_agent.adapters.streams import ScreeningDispatch
 from voice_agent.core.config import ProviderName
 from voice_agent.core.observability import Observation, annotate, screening_session, workflow
-from voice_agent.modules.screening.call_service import CallService
+from voice_agent.modules.screening.call_service import CallService, LinesBusy
 from voice_agent.modules.screening.contracts import Job
 from voice_agent.modules.screening.grading import GradeOutputError, GradeProvider, grade
+from voice_agent.modules.screening.pool import Step
 
 logger = logging.getLogger(__name__)
 POLL_SECONDS = 0.25
 SWEEP_SECONDS = 60
+LINES_BUSY_DELAY = timedelta(seconds=15)
 
 
 class Worker:
@@ -57,22 +64,36 @@ class Worker:
                 logger.info("call_sweep_unavailable", extra={"error": type(error).__name__})
             await asyncio.sleep(SWEEP_SECONDS)
 
-    async def run_stream(self, types: tuple[str, ...], dispatch: ScreeningDispatch) -> None:
+    @asynccontextmanager
+    async def stream_consumer(
+        self, types: tuple[str, ...], url: str, stream: str, slot: int
+    ) -> AsyncIterator[Step]:
+        """Give each pool task its own Redis connection and a stable consumer name."""
+        name = f"{socket.gethostname()}-{os.getpid()}-{stream.rsplit(':', 1)[-1]}-{slot}"
+        dispatch = ScreeningDispatch(url, stream, name)
         try:
-            while True:
-                try:
-                    if item := await dispatch.next():
-                        entry, tenant, job_id = item
-                        await self.one(types, tenant, job_id)
-                        await dispatch.ack(entry)
-                        continue
-                except (DatabaseError, RedisError) as error:
-                    logger.info(
-                        "screening_queue_unavailable", extra={"error": type(error).__name__}
-                    )
-                await asyncio.sleep(POLL_SECONDS)
+            yield partial(self.step, types, dispatch)
         finally:
             await dispatch.redis.aclose()
+
+    async def step(self, types: tuple[str, ...], dispatch: ScreeningDispatch) -> bool:
+        """Run one stream entry; return false when the stream had nothing to deliver."""
+        item = await dispatch.next()
+        if item is None:
+            return False
+        entry, tenant, job_id = item
+        try:
+            await self.one(types, tenant, job_id)
+        except (DatabaseError, RedisError):
+            # Infrastructure is down; leave the entry pending so it is reclaimed later.
+            raise
+        except Exception as error:
+            await dispatch.dead_letter(
+                entry, {"tenant": str(tenant), "job": str(job_id)}, type(error).__name__
+            )
+            return True
+        await dispatch.ack(entry)
+        return True
 
     async def one(
         self, types: tuple[str, ...], tenant: UUID | None = None, job_id: UUID | None = None
@@ -109,6 +130,10 @@ class Worker:
             key = "screening_id" if job.job_type == "grade_screening" else "attempt_id"
             target_id = UUID(job.payload[key])
             finished = await self.dispatch(job, target_id)
+        except LinesBusy:
+            owned = await self.jobs.postpone(job, LINES_BUSY_DELAY)
+            outcome = "lines_busy" if owned else "lease_lost"
+            annotate(observation, outcome=outcome, output={"outcome": outcome})
         except Exception as error:
             logger.warning(
                 "voice_job_failed",

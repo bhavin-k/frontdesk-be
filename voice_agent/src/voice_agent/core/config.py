@@ -29,6 +29,7 @@ INDIA_NATIONAL_NUMBER_LENGTH = 10
 MAX_DIAL_ATTEMPTS = 4
 # A booking allows the initial call plus four callbacks; reconnects use the whole budget.
 BOOKING_ATTEMPT_LIMIT = 5
+MAX_WORKERS = 50
 MOBILE_TYPES = frozenset(
     {phonenumbers.PhoneNumberType.MOBILE, phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE}
 )
@@ -84,6 +85,11 @@ class Settings(BaseSettings):
     test_numbers: str = ""
     dial_policy: Literal["allowlist", "any"] = "allowlist"
     max_dial_attempts: int = Field(default=MAX_DIAL_ATTEMPTS, ge=1, le=BOOKING_ATTEMPT_LIMIT)
+    # The Plivo account's channel limit; it caps live calls and concurrent dial jobs.
+    max_concurrent_calls: int = Field(default=5, ge=1, le=MAX_WORKERS)
+    grade_workers_min: int = Field(default=1, ge=0, le=MAX_WORKERS)
+    grade_workers_max: int = Field(default=3, ge=1, le=MAX_WORKERS)
+    worker_idle_seconds: float = Field(default=60, gt=0)
     internal_token: SecretStr | None = Field(default=None, min_length=32)
     credential_key: SecretStr | None = None
     public_origin: str = ""
@@ -98,6 +104,8 @@ class Settings(BaseSettings):
         """Require the carrier configuration before a live worker can start."""
         if self.environment == "production" and self.mode != "live":
             raise ValueError("Fake calls are forbidden in production.")
+        if self.grade_workers_min > self.grade_workers_max:
+            raise ValueError("VOICE_AGENT_GRADE_WORKERS_MIN exceeds its MAX.")
         if self.environment == "production" and "dial_policy" not in self.model_fields_set:
             raise ValueError("Set VOICE_AGENT_DIAL_POLICY explicitly in production.")
         if self.mode != "live":

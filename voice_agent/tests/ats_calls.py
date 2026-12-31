@@ -20,7 +20,7 @@ from voice_agent.adapters.screenings import Screenings
 from voice_agent.adapters.voice_settings import VoiceSettings
 from voice_agent.api import plivo as plivo_api
 from voice_agent.cli import FIXTURE
-from voice_agent.core.config import Settings
+from voice_agent.core.config import MAX_WORKERS, Settings
 from voice_agent.modules.screening.contracts import ScreeningFixture
 from voice_agent.modules.screening_flows.carrier import FlowsCallService
 
@@ -44,6 +44,8 @@ def live_settings(**overrides: Any) -> Settings:
         "public_origin": ORIGIN,
         "sarvam_api_key": SecretStr("fixture-sarvam-key"),
         "dial_policy": "any",
+        # Earlier tests leave calls dialing in the shared database; only the limit test caps it.
+        "max_concurrent_calls": MAX_WORKERS,
         **overrides,
     }
     return Settings(_env_file=None, **values)

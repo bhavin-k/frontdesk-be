@@ -114,3 +114,17 @@ class Jobs:
                 ),
             )
             return result.rowcount == 1
+
+    async def postpone(self, job: Job, delay: timedelta) -> bool:
+        """Requeue a job that cannot start yet without spending one of its attempts."""
+        async with self.db.transaction() as conn:
+            result = await conn.execute(
+                """
+                UPDATE workflow_jobs SET status = 'queued', run_at = now() + %s,
+                    attempt_count = GREATEST(attempt_count - 1, 0),
+                    lease_token = NULL, leased_until = NULL, updated_at = now()
+                WHERE (tenant_id, id, lease_token) = (%s, %s, %s) AND status = 'leased'
+            """,
+                (delay, job.tenant_id, job.id, job.lease_token),
+            )
+            return result.rowcount == 1

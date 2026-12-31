@@ -57,6 +57,8 @@ Jobs live in PostgreSQL; Redis streams only carry pointers to them. Six queues k
 - Each queue runs between a minimum and maximum of consumer threads. A thread is added while more entries wait than the running threads hold (`pool.scale_up queue=intake threads=3`), and a thread idle for `RECRUITMENT_WORKER_IDLE_SECONDS` retires down to the minimum (`pool.cool_down queue=intake threads=1`). Set the limits with `RECRUITMENT_WORKERS_<QUEUE>_MIN` and `_MAX` (defaults: intake 1–4, transcript 1–2, email_in 1–3, email_out 1–3).
 - Each process allows 4 concurrent Sarvam calls and 4 concurrent Composio calls, whatever its thread count.
 - An entry that cannot run (malformed, or failing with an unexpected error) is logged, moved to `<stream>:dead` and acknowledged. A database or Redis outage leaves it pending for redelivery.
+- The voice agent runs a dial pool of up to `VOICE_AGENT_MAX_CONCURRENT_CALLS` tasks (default 5, the Plivo channel limit) and a grade pool of `VOICE_AGENT_GRADE_WORKERS_MIN`–`_MAX` (default 1–3). A dial waits, without spending an attempt, while that many calls are dialing, ringing or connected.
+- Run the voice agent as a single replica. Live call media sessions are held in its memory, and Plivo's callbacks must reach the process that dialed.
 
 ```powershell
 docker compose --env-file .env.docker logs -f intake-worker email-worker scheduler

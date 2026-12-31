@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import httpx
@@ -12,7 +12,12 @@ from langfuse import Langfuse
 from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
-from voice_agent.adapters.attempts import RECONNECT_MINIMUM_TIME, TERMINAL_STATUSES, Attempts
+from voice_agent.adapters.attempts import (
+    RECONNECT_MINIMUM_TIME,
+    STALE_CALL_AGE,
+    TERMINAL_STATUSES,
+    Attempts,
+)
 from voice_agent.adapters.fake_call import run_fake_call
 from voice_agent.adapters.plivo import (
     TERMINAL_CARRIER_STATES,
@@ -22,21 +27,23 @@ from voice_agent.adapters.plivo import (
 )
 from voice_agent.adapters.screenings import Screenings
 from voice_agent.adapters.voice_settings import VoiceSettings
-from voice_agent.core.config import MAX_CALL_SECONDS, Settings, india_mobile, india_phone
+from voice_agent.core.config import Settings, india_mobile, india_phone
 from voice_agent.core.observability import annotate, observe
 from voice_agent.modules.screening.contracts import Attempt, Job, Outcome
 from voice_agent.modules.screening.session import ScreeningSession
 from voice_agent.prompts.loader import validate_screening_prompts
 
 logger = logging.getLogger(__name__)
-# Plivo ends every call at its time limit; a call still open well after that lost its hangup.
-STALE_CALL_AGE = timedelta(seconds=MAX_CALL_SECONDS, minutes=5)
 NOT_MOBILE = "Call blocked · the confirmed number is not an Indian mobile"
 NOT_ALLOWED = "Call blocked · the number is not on the test allowlist"
 SETUP_INCOMPLETE = "Call not placed · voice setup is incomplete"
 CARRIER_REJECTED = "Call not placed · the carrier rejected the request"
 CARRIER_UNAVAILABLE = "Call not placed · the carrier is unavailable"
 STATUS_UNKNOWN = "Call status unknown · check the call with the candidate"
+
+
+class LinesBusy(Exception):
+    """Every carrier channel is in use; the dial waits without spending an attempt."""
 
 
 class CallService(ABC):
@@ -110,6 +117,9 @@ class CallService(ABC):
             except ValueError:
                 await self.block(attempt, "prompt_unavailable", SETUP_INCOMPLETE)
                 return True
+        # Plivo rejects calls over the channel limit; its 429 still covers a race past this check.
+        if live and await self.attempts.live_calls() >= self.settings.max_concurrent_calls:
+            raise LinesBusy()
         if not await self.attempts.reserve(attempt):
             current = await self.attempts.get(attempt.id)
             if current and current.status == "queued":
