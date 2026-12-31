@@ -19,6 +19,7 @@ from recruitment.modules.document_processing.schemas.documents import (
 SARVAM_API = "https://api.sarvam.ai/v2"
 FLASH = "glm5.3-flash"
 GRADER = "glm5.3"
+OUTPUT_TOKENS = 8192
 DECISION_THRESHOLD = 0.9
 GUARD_PAGE_WINDOW = 8
 # Caps model calls per process so a scaled-up worker pool stays inside Sarvam's rate limit.
@@ -53,9 +54,20 @@ GUARD_QUESTIONS: dict[str, Any] = {
 
 
 class SarvamDocuments:
-    def __init__(self, api_key: str | None, timeout: float) -> None:
+    def __init__(
+        self,
+        api_key: str | None,
+        timeout: float,
+        *,
+        profile_model: str = FLASH,
+        grader_model: str = GRADER,
+        output_tokens: int = OUTPUT_TOKENS,
+    ) -> None:
         self.api_key = api_key
         self.timeout = timeout
+        self.profile_model = profile_model
+        self.grader_model = grader_model
+        self.output_tokens = output_tokens
 
     def post(self, endpoint: str, body: dict[str, Any]) -> dict[str, Any]:
         if not self.api_key:
@@ -100,9 +112,9 @@ class SarvamDocuments:
         content: list[dict[str, Any]],
         *,
         final: bool = False,
-        max_tokens: int = 8192,
+        max_tokens: int | None = None,
     ) -> Result:
-        model, effort = (GRADER, "high") if final else (FLASH, "low")
+        model, effort = (self.grader_model, "high") if final else (self.profile_model, "low")
         with observe(
             f"phase2.{result.__name__}",
             model=model,
@@ -118,7 +130,7 @@ class SarvamDocuments:
                 {
                     "model": model,
                     "reasoning_effort": effort,
-                    "max_tokens": max_tokens,
+                    "max_tokens": max_tokens or self.output_tokens,
                     "messages": [
                         {"role": "system", "content": instruction},
                         {"role": "user", "content": content},
@@ -163,16 +175,16 @@ class SarvamDocuments:
         for effort in ("low", "high"):
             with observe(
                 "phase2.PageTranscript",
-                model=FLASH,
+                model=self.profile_model,
                 reasoning_effort=effort,
                 input_fields={"page": page.number},
             ) as span:
                 data = self.post(
                     "chat/completions",
                     {
-                        "model": FLASH,
+                        "model": self.profile_model,
                         "reasoning_effort": effort,
-                        "max_tokens": 8192,
+                        "max_tokens": self.output_tokens,
                         "messages": [
                             {"role": "system", "content": instruction},
                             {

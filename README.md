@@ -70,6 +70,18 @@ Jobs live in PostgreSQL; Redis streams only carry pointers to them. Six queues k
 docker compose --env-file .env.docker logs -f intake-worker email-worker scheduler
 ```
 
+### Model and job settings
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `RECRUITMENT_PROFILE_MODEL` | `glm5.3-flash` | Sarvam model for extraction, document checks, matching assessments and email replies |
+| `RECRUITMENT_GRADER_MODEL` | `glm5.3` | Sarvam model for the final CV–JD grade; each score records it |
+| `RECRUITMENT_LLM_OUTPUT_TOKENS` | `8192` | Output cap for model calls that do not set their own (the grade allows 16384) |
+| `RECRUITMENT_LLM_TIMEOUT_SECONDS` | `45` | Timeout for one Sarvam request |
+| `RECRUITMENT_LEASE_SECONDS` | `300` | Lease on a running Phase 2 job, renewed every third of it; a crashed worker's job is picked up once it lapses |
+
+A job is attempted 3 times (mail jobs 6) with doubling backoff. There is no spending cap: each call logs `phase2.model_usage` with its token counts, and Langfuse traces carry the same usage. The unused `RECRUITMENT_USAGE_RATES_INR`, `RECRUITMENT_USAGE_MONTHLY_BUDGET_INR`, `RECRUITMENT_CV_TOKEN_CEILING`, `RECRUITMENT_LLM_REQUEST_TOKENS`, `RECRUITMENT_LLM_PROVIDER`, `RECRUITMENT_LLM_BASE_URL`, `RECRUITMENT_LLM_API_KEY`, `RECRUITMENT_LLM_API_FORMAT`, `RECRUITMENT_LLM_OUTPUT_MODE`, `RECRUITMENT_OPENAI_API_KEY`, `RECRUITMENT_PROFILE_CHAT_DISABLE_THINKING`, `RECRUITMENT_GRADER_CHAT_DISABLE_THINKING` and `RECRUITMENT_MAX_JOB_ATTEMPTS` settings were removed and are ignored if still set.
+
 Upgrading from `phase2-worker` and `screening-email-worker`: run `docker compose --env-file .env.docker up -d --build --remove-orphans`. The scheduler relays every queued job from the database to the new queues, so entries left in the old `files`, `email` and `screening` streams are not needed and can be deleted.
 
 ## Database

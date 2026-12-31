@@ -596,7 +596,12 @@ def save_pairs(
 
 
 def save_grade(
-    connection: Connection, tenant: UUID, cv: UUID, jd: UUID, grade: MatchGrade | None
+    connection: Connection,
+    tenant: UUID,
+    cv: UUID,
+    jd: UUID,
+    grade: MatchGrade | None,
+    model: str,
 ) -> str:
     if grade is None or not pair_is_current(connection, tenant, cv, jd):
         connection.execute(
@@ -609,7 +614,7 @@ def save_grade(
     evidence = [item.model_dump(mode="json") for item in grade.evidence]
     result = connection.execute(
         """UPDATE frontdesk.cv_matches SET status='scored',score=%s,depth_points=%s,reason=%s,
-                  evidence=evidence || %s,model_id='glm5.3',prompt_version=%s,
+                  evidence=evidence || %s,model_id=%s,prompt_version=%s,
                   rubric_version=%s,scored_at=now()
            WHERE tenant_id=%s AND resume_revision_id=%s AND job_revision_id=%s
              AND status='queued'""",
@@ -618,6 +623,7 @@ def save_grade(
             grade_score(grade.depth_points),
             grade.reason,
             Jsonb([*evidence, {"kind": "gaps", "items": grade.gaps}]),
+            model,
             GRADE_RUBRIC_VERSION,
             GRADE_RUBRIC_VERSION,
             tenant,

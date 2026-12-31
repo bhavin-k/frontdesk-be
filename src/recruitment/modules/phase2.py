@@ -51,6 +51,9 @@ class Phase2:
         sarvam = SarvamDocuments(
             settings.sarvam_api_key.get_secret_value() if settings.sarvam_api_key else None,
             settings.llm_timeout_seconds,
+            profile_model=settings.profile_model,
+            grader_model=settings.grader_model,
+            output_tokens=settings.llm_output_tokens,
         )
         embeddings = SarvamEmbeddings(sarvam)
         return cls(

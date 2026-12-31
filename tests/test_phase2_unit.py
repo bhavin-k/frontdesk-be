@@ -11,10 +11,10 @@ from uuid import uuid4
 
 import pymupdf
 import pytest
-from pydantic import SecretStr, ValidationError
+from pydantic import ValidationError
 
 from recruitment.common.services.sarvam import SarvamDocuments
-from recruitment.core.config import SARVAM_CHAT_BASE_URL, Settings
+from recruitment.core.config import Settings
 from recruitment.core.errors import ProviderError
 from recruitment.modules.cv_matching.adapters.embeddings import (
     NATIVE_DIMENSIONS,
@@ -207,20 +207,6 @@ def test_information_collection_keeps_grounded_negative_answers_and_ignores_quot
     answers = verified_answers(extracted, ["relocation", "notice_period"], authored_reply(message))
 
     assert answers == {"relocation": "I can't relocate for this role."}
-
-
-def test_sarvam_gateway_reuses_the_provider_key_only_for_sarvam():
-    key = SecretStr("fictional-sarvam-key")
-    assert (
-        Settings.model_construct(llm_base_url=SARVAM_CHAT_BASE_URL, sarvam_api_key=key).llm_key()
-        == key
-    )
-    assert (
-        Settings.model_construct(
-            llm_base_url="https://example.com/v2", sarvam_api_key=key
-        ).llm_key()
-        is None
-    )
 
 
 def facts(**fields):

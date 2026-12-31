@@ -12,8 +12,9 @@ from pydantic import ValidationError
 
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
-from recruitment.modules.bulk_intake.services import worker as worker_module
 from recruitment.modules.bulk_intake.services.worker import JobWorker, Lease
+from recruitment.modules.document_processing.schemas.documents import PageTranscript
+from recruitment.modules.phase2 import Phase2
 from recruitment.modules.workflow.services.elastic_pool import ElasticPool, PoolSize
 
 IDLE_SECONDS = 0.3
@@ -102,8 +103,8 @@ def test_pool_replaces_a_consumer_that_crashed():
 
 
 def test_lease_renewal_survives_a_transient_database_error(monkeypatch):
-    monkeypatch.setattr(worker_module, "RENEW_SECONDS", 0.01)
     worker = JobWorker(None, None, None, None, None)
+    worker.lease_seconds = 0.03
     renewals = []
     failures = [AppError("PHASE2_DATABASE_UNAVAILABLE", "The database is unavailable.", 503)]
 
@@ -117,6 +118,33 @@ def test_lease_renewal_survives_a_transient_database_error(monkeypatch):
     with worker.heartbeat(Lease(uuid4(), uuid4(), uuid4(), {}, 1, 3)):
         wait_for(lambda: len(renewals) >= 2)
     assert not failures
+
+
+def test_model_lease_and_output_settings_reach_the_providers(monkeypatch):
+    configured = Settings(
+        _env_file=None,
+        auth_database_url="postgresql+psycopg://fixture@127.0.0.1/frontdesk_voice_test",
+        profile_model="profile-fixture",
+        grader_model="grader-fixture",
+        llm_output_tokens=1024,
+        lease_seconds=90,
+    )
+    sarvam = Phase2.configured(configured, None, None).worker.matcher.sarvam
+    requests = []
+
+    def post(endpoint, body):
+        requests.append(body)
+        message = {"content": '{"text":"ok","readable":true}'}
+        return {"choices": [{"finish_reason": "stop", "message": message}]}
+
+    monkeypatch.setattr(sarvam, "post", post)
+    sarvam.generate(PageTranscript, "Read.", [])
+    sarvam.generate(PageTranscript, "Grade.", [], final=True, max_tokens=4096)
+    assert [(body["model"], body["max_tokens"]) for body in requests] == [
+        ("profile-fixture", 1024),
+        ("grader-fixture", 4096),
+    ]
+    assert JobWorker(None, None, None, None, None, settings=configured).lease_seconds == 90
 
 
 def test_worker_bounds_must_be_ordered():

@@ -69,7 +69,6 @@ JOB_TYPES = (
     "process_email",
 )
 LEASE_SECONDS = 300
-RENEW_SECONDS = LEASE_SECONDS / 3
 TIMING_POLL_SECONDS = 15
 TIMING_TIMEOUT_SECONDS = 900
 FILE_REJECTIONS = {
@@ -139,6 +138,7 @@ class JobWorker:
         self.matcher = matcher
         self.recordings_dir = recordings_dir
         self.mail = ScreeningMailJobs(database, settings) if settings else None
+        self.lease_seconds = settings.lease_seconds if settings else LEASE_SECONDS
         self.telemetry: Langfuse | None = None
 
     def claim(self, tenant: UUID | None = None, job: UUID | None = None) -> Lease | None:
@@ -178,7 +178,7 @@ class JobWorker:
                    RETURNING j.*, GREATEST(
                      0, EXTRACT(EPOCH FROM (statement_timestamp()-j.run_at))*1000
                    )::bigint AS queue_delay_ms""",
-                (list(JOB_TYPES), job, tenant, job, token, LEASE_SECONDS),
+                (list(JOB_TYPES), job, tenant, job, token, self.lease_seconds),
             ).fetchone()
         if row is None:
             return None
@@ -210,13 +210,13 @@ class JobWorker:
         stop = Event()
 
         def renew() -> None:
-            while not stop.wait(RENEW_SECONDS):
+            while not stop.wait(self.lease_seconds / 3):
                 try:
                     with self.owned(lease) as connection:
                         connection.execute(
                             """UPDATE frontdesk.workflow_jobs SET leased_until =
                                now()+%s * interval '1 second' WHERE tenant_id=%s AND id=%s""",
-                            (LEASE_SECONDS, lease.tenant, lease.id),
+                            (self.lease_seconds, lease.tenant, lease.id),
                         )
                 except LeaseLost:
                     return
@@ -428,7 +428,9 @@ class JobWorker:
                 input_fields={"cv_revision_id": str(cv), "jd_revision_id": str(jd)},
             ) as persistence:
                 with self.owned(lease) as connection:
-                    routing = save_grade(connection, tenant, cv, jd, grade)
+                    routing = save_grade(
+                        connection, tenant, cv, jd, grade, self.matcher.sarvam.grader_model
+                    )
                     mark_grading_complete(connection, tenant, cv)
                 annotate(
                     persistence,

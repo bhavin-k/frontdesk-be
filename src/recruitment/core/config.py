@@ -1,4 +1,3 @@
-from decimal import Decimal
 from pathlib import Path
 from re import fullmatch
 from typing import Literal
@@ -7,12 +6,6 @@ from urllib.parse import urlsplit
 from pydantic import AwareDatetime, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
-from recruitment.common.models.usage import ModelRate
-
-OPENAI_BASE_URL = "https://api.openai.com/v1"
-SARVAM_CHAT_BASE_URL = "https://api.sarvam.ai/v2"
-LLMAPIFormat = Literal["responses", "chat_completions"]
-LLMOutputMode = Literal["json_schema", "json_object", "text"]
 MAX_QUEUE_WORKERS = 16
 # Queues the Phase 2 worker consumes; the voice agent consumes dial and grade.
 PHASE2_QUEUES = ("intake", "transcript", "email_in", "email_out")
@@ -48,12 +41,13 @@ class Settings(BaseSettings):
     auth_database_url: SecretStr
     auth_signing_key: SecretStr | None = None
     provider_mode: Literal["real", "fake"] = "real"
-    usage_rates_inr: dict[str, ModelRate] = Field(default_factory=dict, max_length=100)
-    usage_monthly_budget_inr: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
-    cv_token_ceiling: int = Field(default=20_000, ge=1, le=200_000)
-    llm_request_tokens: int = Field(default=32_768, ge=1024, le=1_000_000)
-    llm_output_tokens: int = Field(default=3072, ge=128, le=65_536)
     sarvam_api_key: SecretStr | None = None
+    # Sarvam chat models for extraction and for the final CV-JD grade.
+    profile_model: str = Field(default="glm5.3-flash", min_length=1, max_length=200, pattern=r"\S")
+    grader_model: str = Field(default="glm5.3", min_length=1, max_length=200, pattern=r"\S")
+    # Output cap for model calls that do not set their own, such as page transcription.
+    llm_output_tokens: int = Field(default=8192, ge=128, le=65_536)
+    llm_timeout_seconds: float = Field(default=45, gt=0, le=120)
     langfuse_public_key: SecretStr | None = None
     langfuse_secret_key: SecretStr | None = None
     langfuse_base_url: str = "https://cloud.langfuse.com"
@@ -77,18 +71,6 @@ class Settings(BaseSettings):
     screening_test_application_id: str = ""
     screening_test_slot: AwareDatetime | None = None
     screening_test_numbers: str = ""
-    llm_provider: str = Field(default="openai", min_length=1, max_length=200, pattern=r"\S")
-    llm_base_url: str = OPENAI_BASE_URL
-    llm_api_key: SecretStr | None = None
-    llm_api_format: Literal["auto", "responses", "chat_completions"] = "auto"
-    llm_output_mode: LLMOutputMode = "json_schema"
-    llm_timeout_seconds: float = Field(default=45, gt=0, le=120)
-    # Compatibility with existing installations; never use this at a custom endpoint.
-    openai_api_key: SecretStr | None = None
-    profile_model: str = Field(default="gpt-6-luna", min_length=1, max_length=200, pattern=r"\S")
-    profile_chat_disable_thinking: bool = False
-    grader_model: str = Field(default="gpt-6.1-terra", min_length=1, max_length=200, pattern=r"\S")
-    grader_chat_disable_thinking: bool = False
     public_app_url: str = "http://localhost:3100"
     document_converter_url: str = "http://127.0.0.1:8300"
     document_conversion_timeout_seconds: int = Field(default=60, ge=1, le=120)
@@ -98,8 +80,8 @@ class Settings(BaseSettings):
     auto_delete_enabled: bool = False
     session_limit: int = 10
     login_attempt_limit: int = 10
-    lease_seconds: int = 300
-    max_job_attempts: int = 3
+    # A Phase 2 job lease; the worker renews it every third of this while the job runs.
+    lease_seconds: int = Field(default=300, ge=30, le=3600)
     worker_poll_seconds: float = 1.0
     # Consumer threads per queue; each pool grows with its backlog and shrinks when idle.
     workers_intake_min: int = Field(default=1, ge=0, le=MAX_QUEUE_WORKERS)
@@ -117,17 +99,7 @@ class Settings(BaseSettings):
     def empty_test_slot_is_unset(cls, value: object) -> object:
         return None if value == "" else value
 
-    @field_validator("llm_provider")
-    @classmethod
-    def validate_ai_provider(cls, value: str) -> str:
-        value = value.strip()
-        if not value or value.casefold() == "fake":
-            raise ValueError("Use a provider name; select local fakes with provider_mode instead.")
-        return value
-
-    @field_validator(
-        "llm_api_key", "openai_api_key", "sarvam_api_key", "phase2_database_url", mode="before"
-    )
+    @field_validator("sarvam_api_key", "phase2_database_url", mode="before")
     @classmethod
     def empty_ai_key_is_unset(cls, value: object) -> object:
         raw = value.get_secret_value() if isinstance(value, SecretStr) else value
@@ -135,25 +107,8 @@ class Settings(BaseSettings):
             return raw.strip() or None
         return value
 
-    @field_validator("llm_base_url")
-    @classmethod
-    def validate_ai_endpoint(cls, value: str) -> str:
-        endpoint = urlsplit(value)
-        if (
-            endpoint.scheme != "https"
-            or not endpoint.hostname
-            or endpoint.username is not None
-            or endpoint.password is not None
-            or endpoint.query
-            or endpoint.fragment
-        ):
-            raise ValueError("AI endpoints require an HTTPS URL without credentials or query data.")
-        return value.rstrip("/")
-
     @model_validator(mode="after")
     def production_guards(self) -> "Settings":
-        if self.llm_output_tokens >= self.llm_request_tokens:
-            raise ValueError("LLM output tokens must be less than the total request budget.")
         if self.environment == "production" and (
             self.provider_mode == "fake" or self.composio_mode == "fake"
         ):
@@ -170,10 +125,6 @@ class Settings(BaseSettings):
             self.proxy_secret and len(self.proxy_secret.get_secret_value()) >= 32
         ):
             raise ValueError("Production requires a proxy secret of at least 32 characters.")
-        if self.llm_api() == "responses" and self.llm_output_mode != "json_schema":
-            raise ValueError(
-                "Responses requires json_schema output; use chat_completions otherwise"
-            )
         parsed = urlsplit(self.public_app_url)
         local = parsed.hostname in {"localhost", "127.0.0.1"}
         if (
@@ -210,11 +161,6 @@ class Settings(BaseSettings):
             getattr(self, f"workers_{queue}_max")
         )
 
-    def llm_api(self) -> LLMAPIFormat:
-        if self.llm_api_format != "auto":
-            return self.llm_api_format
-        return "responses" if self.llm_base_url == OPENAI_BASE_URL else "chat_completions"
-
     @model_validator(mode="after")
     def phase2_uses_local_postgres(self) -> "Settings":
         if self.phase2_database_url:
@@ -235,12 +181,3 @@ class Settings(BaseSettings):
             if len({(url.port or 5432, url.path) for url in urls}) != 1:
                 raise ValueError("Authentication and intake must use the same Frontdesk database.")
         return self
-
-    def llm_key(self) -> SecretStr | None:
-        if self.llm_api_key and self.llm_api_key.get_secret_value():
-            return self.llm_api_key
-        if self.llm_base_url.rstrip("/") == SARVAM_CHAT_BASE_URL:
-            return self.sarvam_api_key
-        if self.llm_base_url.rstrip("/") == OPENAI_BASE_URL:
-            return self.openai_api_key
-        return None
