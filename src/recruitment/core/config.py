@@ -142,6 +142,10 @@ class Settings(BaseSettings):
             self.provider_mode == "fake" or self.composio_mode == "fake"
         ):
             raise ValueError("Fake providers are forbidden in production.")
+        if self.environment == "production" and not (
+            self.composio_api_key and self.composio_webhook_secret
+        ):
+            raise ValueError("Production requires the Composio API key and webhook secret.")
         if self.llm_api() == "responses" and self.llm_output_mode != "json_schema":
             raise ValueError(
                 "Responses requires json_schema output; use chat_completions otherwise"

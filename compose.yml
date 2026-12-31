@@ -4,6 +4,7 @@ x-runtime: &runtime
   image: frontdesk-backend:local
   pull_policy: never
   environment:
+    RECRUITMENT_ENVIRONMENT: ${FRONTDESK_ENVIRONMENT:-development}
     RECRUITMENT_LOCAL_DOCKER: "true"
     RECRUITMENT_PROVIDER_MODE: ${FRONTDESK_PROVIDER_MODE:-real}
     RECRUITMENT_AUTH_DATABASE_URL: postgresql+psycopg://recruitment_auth:${RECRUITMENT_DB_AUTH_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
@@ -224,6 +225,7 @@ services:
     image: frontdesk-voice:local
     command: ["voice-agent", "run", "--host", "0.0.0.0"]
     environment:
+      VOICE_AGENT_ENVIRONMENT: ${FRONTDESK_ENVIRONMENT:-development}
       VOICE_AGENT_LOCAL_DOCKER: "true"
       VOICE_AGENT_MODE: ${VOICE_AGENT_MODE:-fake}
       VOICE_AGENT_ATS_ENABLED: ${FRONTDESK_ATS_DIAL_ENABLED:-true}

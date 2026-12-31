@@ -18,6 +18,18 @@ Open the frontend on port 3100. Backend readiness is available at `http://127.0.
 
 Use Settings → Integrations to connect Gmail or Outlook through Composio. Registration and Google sign-in use Frontdesk's own authentication. See [operations](docs/phase2-operations.md) for live callbacks and Langfuse settings.
 
+### Production checklist
+
+Set these in the production `.env.docker`, then run `docker compose --env-file .env.docker up -d` to recreate the API, workers and voice agent:
+
+- `FRONTDESK_ENVIRONMENT=production`
+- `FRONTDESK_COMPOSIO_MODE=live`, `COMPOSIO_API_KEY` and `COMPOSIO_WEBHOOK_SECRET`
+- `COMPOSIO_OUTLOOK_AUTH_CONFIG_ID` and `COMPOSIO_OUTLOOK_SHARED_AUTH_CONFIG_ID` for Outlook
+- `APP_BASE_URL=https://<production domain>`
+- `VOICE_AGENT_MODE=live` with the Plivo settings
+
+In production the API, workers and voice agent refuse to start when a provider is fake, the Composio key or webhook secret is missing, or the app URL is not HTTPS.
+
 ## Database
 
 The single local PostgreSQL database contains 26 application tables in `frontdesk` and four LangGraph checkpoint tables in `ats_checkpoints`. The `public` namespace contains PostgreSQL extension objects.

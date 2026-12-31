@@ -52,6 +52,7 @@ class Settings(BaseSettings):
         env_ignore_empty=True,
         extra="ignore",
     )
+    environment: Literal["development", "test", "production"] = "development"
     mode: Literal["fake", "live"] = "fake"
     local_docker: bool = False
     redis_url: SecretStr | None = None
@@ -78,6 +79,8 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_live(self) -> "Settings":
         """Require the carrier configuration before a live worker can start."""
+        if self.environment == "production" and self.mode != "live":
+            raise ValueError("Fake calls are forbidden in production.")
         if self.mode != "live":
             return self
         if not all(

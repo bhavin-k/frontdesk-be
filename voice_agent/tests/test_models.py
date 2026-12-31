@@ -105,6 +105,12 @@ def test_default_live_backend_serves_flows(
         assert response.json() == {"status": "ok", "pipeline": "pipecat_flows"}
 
 
+def test_production_refuses_fake_calls() -> None:
+    with pytest.raises(ValueError, match="Fake calls are forbidden"):
+        Settings(_env_file=None, environment="production", mode="fake")
+    assert Settings(_env_file=None, environment="development", mode="fake").mode == "fake"
+
+
 def test_model_voice_lists_use_provider_specific_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     token = SecretStr(uuid4().hex)
     settings = Settings(
