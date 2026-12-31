@@ -60,7 +60,8 @@ class Settings(BaseSettings):
     redis_url: SecretStr | None = None
     composio_api_key: SecretStr | None = None
     composio_mode: Literal["live", "fake"] = "fake"
-    composio_test_sender: str = "biton.tree.hr@gmail.com"
+    # Address of the simulated mailbox, used only while composio_mode is fake.
+    composio_test_sender: str = "hr@example.com"
     composio_webhook_secret: SecretStr | None = None
     composio_outlook_auth_config_id: str = ""
     composio_outlook_shared_auth_config_id: str = ""
