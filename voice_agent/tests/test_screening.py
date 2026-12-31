@@ -123,6 +123,21 @@ def interview() -> ScreeningSession:
     )
 
 
+async def test_reconnect_consent_matches_the_prompt_that_was_spoken(
+    interview: ScreeningSession,
+) -> None:
+    interview.phase = Phase.WILLINGNESS
+    interview.resume_deadline = datetime.now(UTC) + timedelta(minutes=6, seconds=5)
+    spoken = interview.consent_prompt()
+    # The minute rolls over while the prompt is still playing.
+    interview.resume_deadline -= timedelta(seconds=10)
+    assert interview.consent_prompt() != spoken
+    await interview.record("agent", spoken)
+    interview.candidate_turn()
+    assert interview.opening_prompt_delivered
+    assert interview.confirm_opening(OpeningConfirmation(gate="willingness"))
+
+
 def test_reconnect_announces_current_budget(interview: ScreeningSession) -> None:
     interview.resume_deadline = datetime.now(UTC) + timedelta(minutes=6, seconds=42)
     assert "about 6 minutes left" in interview.consent_prompt()

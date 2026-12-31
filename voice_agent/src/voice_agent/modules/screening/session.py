@@ -134,6 +134,8 @@ class ScreeningSession:
         self._last_follow_up_turn = 0
         self._last_reply_turn = 0
         self._delivered_opening: tuple[Phase, Language] | None = None
+        # A reconnect's time notice changes as the clock runs, so match what was actually said.
+        self._consent_prompts: set[tuple[Language, str]] = set()
         self.opening_company_questions = False
         self._recruiter_prompt_turn: int | None = None
         self._stop_prompt_turn: int | None = None
@@ -464,13 +466,16 @@ class ScreeningSession:
                 notice = f"This screening takes up to {amount} {unit}."
         if self.hindi:
             capture = "कॉल की रिकॉर्डिंग और लिखित विवरण" if config.record_audio else "लिखित विवरण"
-            return f"{notice} मूल्यांकन के लिए हम {capture} रखेंगे। क्या यह ठीक है?"
-        capture = (
-            "record the audio and keep a transcript"
-            if config.record_audio
-            else "keep a written transcript"
-        )
-        return f"{notice} We'll {capture} for evaluation. Does that work for you?"
+            prompt = f"{notice} मूल्यांकन के लिए हम {capture} रखेंगे। क्या यह ठीक है?"
+        else:
+            capture = (
+                "record the audio and keep a transcript"
+                if config.record_audio
+                else "keep a written transcript"
+            )
+            prompt = f"{notice} We'll {capture} for evaluation. Does that work for you?"
+        self._consent_prompts.add((self.language, prompt))
+        return prompt
 
     def question_mix(self) -> dict[str, int]:
         """Count the categories in the frozen screening without exposing question text."""
@@ -789,7 +794,14 @@ class ScreeningSession:
                 and not interrupted
                 and self.in_opening
                 and not self.opening_company_questions
-                and self.opening_prompt() in value
+                and (
+                    self.greeting() in value
+                    if self.phase is Phase.IDENTITY
+                    else any(
+                        language == self.language and prompt in value
+                        for language, prompt in self._consent_prompts
+                    )
+                )
             ):
                 self._delivered_opening = (self.phase, self.language)
             if (
