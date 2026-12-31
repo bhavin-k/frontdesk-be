@@ -8,7 +8,7 @@ from recruitment.common.models.database import Row
 from recruitment.core.errors import ProviderError
 from recruitment.modules.document_processing.adapters.documents import MAX_BYTES
 from recruitment.modules.email.adapters.composio import ComposioMailbox
-from recruitment.modules.email.adapters.outlook import address, result, root
+from recruitment.modules.email.adapters.outlook import address, in_junk, result, root
 
 MAX_BODY_CHARS = 12000
 
@@ -80,7 +80,8 @@ def read_message(adapter: ComposioMailbox, mailbox: Row, provider_id: str) -> Ro
             "GET",
             f"{root(mailbox)}/messages/{identifier}?"
             "$select=id,conversationId,internetMessageId,from,toRecipients,ccRecipients,"
-            "body,subject,isDraft,hasAttachments,internetMessageHeaders,receivedDateTime",
+            "body,subject,isDraft,hasAttachments,internetMessageHeaders,receivedDateTime,"
+            "parentFolderId",
         )
         headers = {
             h["name"].casefold(): h["value"] for h in remote.get("internetMessageHeaders", [])
@@ -93,7 +94,7 @@ def read_message(adapter: ComposioMailbox, mailbox: Row, provider_id: str) -> Ro
         content = str(body.get("content", ""))
         if body.get("contentType", "").casefold() == "html":
             content = html_text(content)
-        if remote.get("isDraft"):
+        if remote.get("isDraft") or in_junk(adapter, mailbox, remote):
             return None
         message = {
             **result(remote),

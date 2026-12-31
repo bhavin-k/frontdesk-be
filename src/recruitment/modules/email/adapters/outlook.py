@@ -8,6 +8,7 @@ from recruitment.core.errors import ProviderError
 from recruitment.modules.email.adapters.composio import ComposioMailbox
 
 DELIVERY_PROPERTY = "String {9b3fe9ee-5a99-4d33-9308-876a87ff8169} Name FrontdeskDelivery"
+JUNK_FOLDERS = ("junkemail", "deleteditems")
 
 
 def shared_root(mailbox_address: str) -> str:
@@ -52,6 +53,16 @@ def result(message: Row) -> Row:
         "threadId": message.get("conversationId"),
         "internetMessageId": message.get("internetMessageId"),
     }
+
+
+def in_junk(adapter: ComposioMailbox, mailbox: Row, message: Row) -> bool:
+    """Tell whether Outlook filed the message as junk or deleted, like Gmail SPAM and TRASH."""
+    folder = message.get("parentFolderId")
+    return bool(folder) and any(
+        adapter.outlook(mailbox, "GET", f"{root(mailbox)}/mailFolders/{name}?$select=id").get("id")
+        == folder
+        for name in JUNK_FOLDERS
+    )
 
 
 def reconcile(adapter: ComposioMailbox, mailbox: Row, message: Row) -> Row | None:
@@ -114,7 +125,9 @@ def send(adapter: ComposioMailbox, mailbox: Row, message: Row, body: str) -> Row
 
 
 def read_reply(adapter: ComposioMailbox, mailbox: Row, provider_id: str) -> Row | None:
-    fields = "id,conversationId,internetMessageId,from,toRecipients,body,subject,isDraft"
+    fields = (
+        "id,conversationId,internetMessageId,from,toRecipients,body,subject,isDraft,parentFolderId"
+    )
     message = adapter.outlook(
         mailbox, "GET", f"{root(mailbox)}/messages/{quote(provider_id, safe='')}?$select={fields}"
     )
@@ -126,6 +139,7 @@ def read_reply(adapter: ComposioMailbox, mailbox: Row, provider_id: str) -> Row 
         or body.get("contentType", "").casefold() != "text"
         or not isinstance(body.get("content"), str)
         or mailbox["mailbox_address"] not in {address(item) for item in recipients}
+        or in_junk(adapter, mailbox, message)
     ):
         return None
     return {
