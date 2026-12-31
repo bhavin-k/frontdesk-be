@@ -25,6 +25,13 @@ FINAL_ANSWER_GRACE_SECONDS = 8
 FIXTURE_TENANT_SLUG = "standalone-voice-fixture"
 INDIA_DIALING_PREFIX = "+91"
 INDIA_NATIONAL_NUMBER_LENGTH = 10
+# The initial call plus three retries spaced through the booked slot.
+MAX_DIAL_ATTEMPTS = 4
+# A booking allows the initial call plus four callbacks; reconnects use the whole budget.
+BOOKING_ATTEMPT_LIMIT = 5
+MOBILE_TYPES = frozenset(
+    {phonenumbers.PhoneNumberType.MOBILE, phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE}
+)
 
 
 def india_phone(value: str, *, live: bool) -> str:
@@ -40,6 +47,14 @@ def india_phone(value: str, *, live: bool) -> str:
         raise ValueError("An Indian +91 number is required.")
     if live and not phonenumbers.is_valid_number(phonenumbers.parse(normalized, "IN")):
         raise ValueError("The live Indian number is invalid.")
+    return normalized
+
+
+def india_mobile(value: str) -> str:
+    """Validate a destination the carrier will dial; landlines cannot take the screening."""
+    normalized = india_phone(value, live=True)
+    if phonenumbers.number_type(phonenumbers.parse(normalized, "IN")) not in MOBILE_TYPES:
+        raise ValueError("A live call needs an Indian mobile number.")
     return normalized
 
 
@@ -67,6 +82,8 @@ class Settings(BaseSettings):
     plivo_auth_token: SecretStr | None = None
     plivo_from_number: str = ""
     test_numbers: str = ""
+    dial_policy: Literal["allowlist", "any"] = "allowlist"
+    max_dial_attempts: int = Field(default=MAX_DIAL_ATTEMPTS, ge=1, le=BOOKING_ATTEMPT_LIMIT)
     internal_token: SecretStr | None = Field(default=None, min_length=32)
     credential_key: SecretStr | None = None
     public_origin: str = ""
@@ -81,6 +98,8 @@ class Settings(BaseSettings):
         """Require the carrier configuration before a live worker can start."""
         if self.environment == "production" and self.mode != "live":
             raise ValueError("Fake calls are forbidden in production.")
+        if self.environment == "production" and "dial_policy" not in self.model_fields_set:
+            raise ValueError("Set VOICE_AGENT_DIAL_POLICY explicitly in production.")
         if self.mode != "live":
             return self
         if not all(
@@ -88,14 +107,13 @@ class Settings(BaseSettings):
                 self.plivo_auth_id,
                 self.plivo_auth_token,
                 self.plivo_from_number,
-                self.test_numbers,
                 self.public_origin,
             )
         ):
-            raise ValueError("Live mode requires Plivo, a public origin and test numbers.")
+            raise ValueError("Live mode requires Plivo and a public origin.")
         india_phone(self.plivo_from_number, live=True)
-        if not self.allowed_destinations():
-            raise ValueError("Set at least one opted-in test destination.")
+        if self.dial_policy == "allowlist" and not self.allowed_destinations():
+            raise ValueError("The allowlist dial policy needs at least one opted-in test number.")
         origin = urlsplit(self.public_origin)
         if (
             origin.scheme != "https"

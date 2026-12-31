@@ -874,7 +874,7 @@ async def test_flows_voice_round_trip(
             "withdraw": "consent_withdrawn",
             "clipped_opening": "consent_withdrawn",
             "opening_limit": "consent_withdrawn",
-            "reschedule": "busy",
+            "reschedule": "callback_requested",
             "hard_cap": "timeout",
             "overall_limit_during_opening": "timeout",
             "opening_past_old_limit": "consent_withdrawn",
@@ -900,7 +900,7 @@ async def test_flows_voice_round_trip(
     elif scenario == "warnings":
         assert session.warning_count == 5 and session.end_reason is CloseReason.OFF_TOPIC_LIMIT
     elif scenario == "reschedule":
-        assert any("email HR" in turn.turn_text for turn in evidence.turns)
+        assert any("email you a link" in turn.turn_text for turn in evidence.turns)
     elif scenario == "hard_cap":
         assert session.end_reason is CloseReason.CALL_TIME_LIMIT
     elif scenario == "overall_limit_during_opening":

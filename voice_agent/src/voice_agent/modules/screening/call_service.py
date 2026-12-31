@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import httpx
@@ -14,16 +14,29 @@ from pydantic import ValidationError
 
 from voice_agent.adapters.attempts import RECONNECT_MINIMUM_TIME, TERMINAL_STATUSES, Attempts
 from voice_agent.adapters.fake_call import run_fake_call
-from voice_agent.adapters.plivo import TERMINAL_CARRIER_STATES, DialRejected, Plivo
+from voice_agent.adapters.plivo import (
+    TERMINAL_CARRIER_STATES,
+    DialRejected,
+    DialRetryable,
+    Plivo,
+)
 from voice_agent.adapters.screenings import Screenings
 from voice_agent.adapters.voice_settings import VoiceSettings
-from voice_agent.core.config import Settings, india_phone
+from voice_agent.core.config import MAX_CALL_SECONDS, Settings, india_mobile, india_phone
 from voice_agent.core.observability import annotate, observe
 from voice_agent.modules.screening.contracts import Attempt, Job, Outcome
 from voice_agent.modules.screening.session import ScreeningSession
 from voice_agent.prompts.loader import validate_screening_prompts
 
 logger = logging.getLogger(__name__)
+# Plivo ends every call at its time limit; a call still open well after that lost its hangup.
+STALE_CALL_AGE = timedelta(seconds=MAX_CALL_SECONDS, minutes=5)
+NOT_MOBILE = "Call blocked · the confirmed number is not an Indian mobile"
+NOT_ALLOWED = "Call blocked · the number is not on the test allowlist"
+SETUP_INCOMPLETE = "Call not placed · voice setup is incomplete"
+CARRIER_REJECTED = "Call not placed · the carrier rejected the request"
+CARRIER_UNAVAILABLE = "Call not placed · the carrier is unavailable"
+STATUS_UNKNOWN = "Call status unknown · check the call with the candidate"
 
 
 class CallService(ABC):
@@ -47,30 +60,38 @@ class CallService(ABC):
         self.telemetry: Langfuse | None = None
         self.active: dict[UUID, asyncio.Event] = {}
 
-    async def dial(self, job: Job, attempt_id: UUID) -> None:
-        """Process a durable dial without resubmitting an ambiguous request."""
+    async def dial(self, job: Job, attempt_id: UUID) -> bool:
+        """Process a durable dial; return false to retry it after a temporary carrier error."""
         attempt = await self.attempts.get(attempt_id)
         if attempt is None or attempt.tenant_id != job.tenant_id:
             raise ValueError("Job attempt was not found in its tenant.")
         if attempt.status == "dial_unknown":
             await self.attempts.schedule_reconciliation(attempt)
-            return
+            return True
         if attempt.status != "queued":
-            return
+            return True
         if attempt.attempt_kind == "reconnect":
             deadline = await self.attempts.resume_deadline(attempt)
             if deadline and datetime.now(UTC) + RECONNECT_MINIMUM_TIME >= deadline:
                 await self.attempts.finish(attempt, "disconnected")
-                return
+                return True
         live = self.plivo is not None
-        destination = india_phone(attempt.to_phone_e164, live=live)
-        if live and destination not in self.settings.allowed_destinations():
-            logger.warning(
-                "screening_dial_blocked",
-                extra={"attempt_id": str(attempt.id), "reason": "destination_not_allowed"},
+        try:
+            destination = (
+                india_mobile(attempt.to_phone_e164)
+                if live
+                else india_phone(attempt.to_phone_e164, live=False)
             )
-            await self.attempts.finish(attempt, "failed")
-            return
+        except ValueError:
+            await self.block(attempt, "destination_not_mobile", NOT_MOBILE)
+            return True
+        if (
+            live
+            and self.settings.dial_policy == "allowlist"
+            and destination not in self.settings.allowed_destinations()
+        ):
+            await self.block(attempt, "destination_not_allowed", NOT_ALLOWED)
+            return True
         screening = await self.screenings.snapshot(attempt.tenant_id, attempt.screening_id)
         if live:
             stored = await self.voice.read()
@@ -82,18 +103,13 @@ class CallService(ABC):
                 config.grader_provider,
             }
             if any(self.voice.key(stored, provider) is None for provider in providers):
-                logger.warning(
-                    "screening_dial_blocked",
-                    extra={"attempt_id": str(attempt.id), "reason": "provider_key_missing"},
-                )
-                await self.attempts.finish(attempt, "failed")
-                return
+                await self.block(attempt, "provider_key_missing", SETUP_INCOMPLETE)
+                return True
             try:
                 validate_screening_prompts(screening.config.prompt_versions)
             except ValueError:
-                logger.info("screening_prompt_unavailable", extra={"attempt_id": str(attempt.id)})
-                await self.attempts.finish(attempt, "failed")
-                return
+                await self.block(attempt, "prompt_unavailable", SETUP_INCOMPLETE)
+                return True
         if not await self.attempts.reserve(attempt):
             current = await self.attempts.get(attempt.id)
             if current and current.status == "queued":
@@ -102,19 +118,26 @@ class CallService(ABC):
                     extra={"attempt_id": str(attempt.id), "reason": "booking_unavailable"},
                 )
                 await self.attempts.finish(current, "failed")
-            return
+            return True
         if self.plivo is None:
             await self.fake(attempt)
-            return
+            return True
         with observe("voice.carrier_dial", as_type="tool", provider="plivo") as observation:
             try:
                 request_id = await self.plivo.dial(
                     attempt.id, destination, screening.config.duration_seconds
                 )
+            except DialRetryable:
+                annotate(observation, level="WARNING", status="dial_retryable")
+                await self.attempts.release(attempt)
+                if job.attempt_count < job.max_attempts:
+                    return False
+                await self.attempts.finish(attempt, "failed", alert=CARRIER_UNAVAILABLE)
+                return True
             except DialRejected:
                 annotate(observation, level="ERROR", status="dial_rejected")
-                await self.attempts.finish(attempt, "failed")
-                return
+                await self.attempts.finish(attempt, "failed", alert=CARRIER_REJECTED)
+                return True
             except (httpx.HTTPError, ValidationError):
                 annotate(observation, level="WARNING", status="dial_outcome_unknown")
                 logger.info("dial_outcome_unknown", extra={"attempt_id": str(attempt.id)})
@@ -122,6 +145,26 @@ class CallService(ABC):
                 await self.attempts.note_request(attempt, request_id)
                 annotate(observation, output={"submitted": True})
         await self.attempts.schedule_reconciliation(attempt)
+        return True
+
+    async def block(self, attempt: Attempt, reason: str, alert: str) -> None:
+        """Hand a call that cannot be placed to a recruiter instead of cancelling it."""
+        logger.warning(
+            "screening_dial_blocked", extra={"attempt_id": str(attempt.id), "reason": reason}
+        )
+        await self.attempts.finish(attempt, "failed", alert=alert)
+
+    async def carrier_status(self, attempt: Attempt) -> str | None:
+        """Ask Plivo for the call state; None means the carrier cannot say."""
+        if self.plivo is None or not attempt.provider_call_id:
+            return None
+        with observe("voice.carrier_status", as_type="retriever", provider="plivo") as observation:
+            try:
+                return await self.plivo.status(attempt.provider_call_id)
+            except (httpx.HTTPError, ValueError):
+                annotate(observation, level="WARNING", status="carrier_status_unavailable")
+                logger.warning("carrier_status_unavailable", extra={"attempt_id": str(attempt.id)})
+                return None
 
     async def reconcile(self, job: Job, attempt_id: UUID) -> bool:
         """Return true when reconciliation can stop and false to retry the lookup."""
@@ -130,27 +173,41 @@ class CallService(ABC):
             raise ValueError("Job attempt was not found in its tenant.")
         if attempt.status in TERMINAL_STATUSES or attempt.id in self.active:
             return True
-        provider_status = None
-        if self.plivo is not None and attempt.provider_call_id:
-            with observe(
-                "voice.carrier_status", as_type="retriever", provider="plivo"
-            ) as observation:
-                try:
-                    provider_status = await self.plivo.status(attempt.provider_call_id)
-                except (httpx.HTTPError, ValueError):
-                    annotate(observation, level="WARNING", status="carrier_status_unavailable")
-                    logger.warning(
-                        "carrier_status_unavailable", extra={"attempt_id": str(attempt.id)}
-                    )
+        provider_status = await self.carrier_status(attempt)
         if provider_status == "active":
             return True
         if provider_status is not None and provider_status in TERMINAL_CARRIER_STATES:
             await self.attempts.finish(attempt, carrier_outcome(attempt, provider_status))
             return True
         if job.attempt_count >= job.max_attempts:
-            await self.attempts.finish(attempt, "failed", unknown=True)
+            await self.attempts.finish(attempt, "failed", unknown=True, alert=STATUS_UNKNOWN)
             return True
         return False
+
+    async def sweep(self) -> None:
+        """Close calls whose hangup never arrived so the booking does not stay in progress."""
+        for attempt in await self.attempts.stale(STALE_CALL_AGE):
+            status = await self.carrier_status(attempt)
+            logger.warning(
+                "stale_call_swept", extra={"attempt_id": str(attempt.id), "carrier": status}
+            )
+            if event := self.active.get(attempt.id):
+                event.set()
+            if status is not None and status in TERMINAL_CARRIER_STATES:
+                await self.attempts.finish(attempt, carrier_outcome(attempt, status))
+            else:
+                await self.attempts.finish(attempt, "failed", unknown=True, alert=STATUS_UNKNOWN)
+
+    async def voicemail(self, attempt: Attempt) -> None:
+        """End a call a machine answered; the attempt is retried and never graded."""
+        if self.plivo is not None and attempt.provider_call_id:
+            try:
+                await self.plivo.hangup(attempt.provider_call_id)
+            except httpx.HTTPError:
+                logger.warning("hangup_unconfirmed", extra={"attempt_id": str(attempt.id)})
+        await self.attempts.finish(attempt, "voicemail")
+        if event := self.active.get(attempt.id):
+            event.set()
 
     async def fake(self, attempt: Attempt) -> None:
         """Use fictional speech with the same session and result persistence."""

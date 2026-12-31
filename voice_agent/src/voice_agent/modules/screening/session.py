@@ -34,7 +34,7 @@ OUTCOMES: dict[CloseReason, Outcome] = {
     CloseReason.FINISHED: "completed",
     CloseReason.DECLINED: "declined",
     CloseReason.CANDIDATE_ENDED: "declined",
-    CloseReason.UNAVAILABLE: "busy",
+    CloseReason.UNAVAILABLE: "callback_requested",
     CloseReason.WRONG_PERSON: "wrong_person",
     CloseReason.RECRUITER: "human_requested",
     CloseReason.INACTIVITY: "timeout",
@@ -593,9 +593,9 @@ class ScreeningSession:
         """Use a fixed closing phrase with a reason when it helps the candidate."""
         if self.end_reason is CloseReason.UNAVAILABLE:
             return (
-                "कृपया दूसरा समय तय करने के लिए एचआर को ईमेल करें। धन्यवाद।"
+                "हम आपको दूसरा समय चुनने के लिए एक लिंक ईमेल करेंगे। बताने के लिए धन्यवाद।"
                 if self.hindi
-                else "Please email HR to arrange another time. Thanks for letting me know."
+                else "We'll email you a link to pick another time. Thanks for letting me know."
             )
         if self.end_reason is CloseReason.RECRUITER:
             return (

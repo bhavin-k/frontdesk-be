@@ -12,7 +12,7 @@ CLOSE_REASON_TEXT: dict[str, str] = {
     CloseReason.FINISHED: "The screening reached the end of the approved questions.",
     CloseReason.DECLINED: "The candidate declined to start the screening.",
     CloseReason.CANDIDATE_ENDED: "The candidate confirmed they wanted to stop the screening.",
-    CloseReason.UNAVAILABLE: "The candidate was unavailable and was directed to HR to rebook.",
+    CloseReason.UNAVAILABLE: "The candidate asked for another time and was sent a rebooking link.",
     CloseReason.WRONG_PERSON: "A different person answered the call.",
     CloseReason.RECRUITER: "The candidate confirmed they wanted to speak with a recruiter.",
     CloseReason.INACTIVITY: "The caller did not respond after the silence reminders.",
@@ -27,8 +27,9 @@ CLOSE_REASON_TEXT: dict[str, str] = {
 OUTCOME_TEXT = {
     "completed": "The screening finished.",
     "no_answer": "The screening call went unanswered.",
-    "busy": "The destination was busy or the candidate was unavailable.",
+    "busy": "The destination was busy.",
     "voicemail": "The call reached voicemail.",
+    "callback_requested": "The candidate asked to be called at another time.",
     "disconnected": "The call connection closed before the agent recorded a closing reason.",
     "declined": "The candidate declined or stopped the interview.",
     "wrong_person": CLOSE_REASON_TEXT[CloseReason.WRONG_PERSON],
@@ -91,9 +92,10 @@ def flows_goodbye(session: "ScreeningSession", farewell: str | None) -> str:
             )
         case CloseReason.UNAVAILABLE:
             return (
-                "अभी समय ठीक नहीं है, इसलिए मैं कॉल समाप्त कर रही हूँ। दूसरे समय के लिए एचआर को ईमेल करें।"
+                "अभी समय ठीक नहीं है, इसलिए मैं कॉल समाप्त कर रही हूँ। "
+                "हम आपको दूसरा समय चुनने के लिए एक लिंक ईमेल करेंगे।"
                 if hindi
-                else "Since now isn't a good time, please email HR to arrange another time."
+                else "Since now isn't a good time, we'll email you a link to pick another time."
             )
         case CloseReason.RECRUITER:
             return (

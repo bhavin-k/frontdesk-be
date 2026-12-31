@@ -64,6 +64,7 @@ def main() -> None:
             "013_screening_retries.sql",
             "014_intake_reliability.sql",
             "015_auth_tokens.sql",
+            "016_dial_outcomes.sql",
         ):
             connection.execute(
                 (SCHEMA_DIRECTORY / filename).read_text(encoding="utf-8-sig"), prepare=False

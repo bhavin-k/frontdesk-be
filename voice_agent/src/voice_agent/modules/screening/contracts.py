@@ -38,6 +38,7 @@ type Outcome = Literal[
     "no_answer",
     "busy",
     "voicemail",
+    "callback_requested",
     "disconnected",
     "declined",
     "wrong_person",

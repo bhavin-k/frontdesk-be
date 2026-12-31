@@ -35,6 +35,13 @@ class Callback(BaseModel):
     to: str = Field(alias="To", min_length=1, max_length=32)
 
 
+class MachineDetection(BaseModel):
+    """The signed result of Plivo's asynchronous answering-machine detection."""
+
+    call_id: UUID = Field(alias="CallUUID")
+    machine: bool = Field(alias="Machine")
+
+
 class MediaFormat(BaseModel):
     encoding: Literal["audio/x-mulaw"]
     sample_rate: int = Field(alias="sampleRate")
@@ -67,13 +74,8 @@ class StartEvent(BaseModel):
     start: StreamStart
 
 
-async def callback(
-    request: Request,
-    settings: Settings,
-    *,
-    direction: Literal["inbound", "outbound"] = "outbound",
-) -> Callback:
-    """Validate the form used to construct the signed Plivo request."""
+async def signed_fields(request: Request, settings: Settings) -> dict[str, str]:
+    """Read a bounded Plivo form and reject it unless its signature matches."""
     if settings.mode != "live" or request.url.query:
         raise HTTPException(403, "Plivo callbacks are unavailable.")
     data = bytearray()
@@ -94,6 +96,17 @@ async def callback(
         fields,
     ):
         raise HTTPException(403, "Invalid Plivo callback signature.")
+    return fields
+
+
+async def callback(
+    request: Request,
+    settings: Settings,
+    *,
+    direction: Literal["inbound", "outbound"] = "outbound",
+) -> Callback:
+    """Validate the call fields of a signed Plivo request."""
+    fields = await signed_fields(request, settings)
     try:
         event = Callback.model_validate(fields)
     except ValidationError:
@@ -153,6 +166,21 @@ def routes(settings: Settings, calls: CallService) -> APIRouter:
             refreshed = await calls.attempts.get(attempt_id)
             if refreshed:
                 await calls.terminal(refreshed, incoming.status)
+        return Response(status_code=204)
+
+    @router.post("/machine/{attempt_id}", status_code=204)
+    async def machine(attempt_id: UUID, request: Request) -> Response:
+        fields = await signed_fields(request, settings)
+        try:
+            detection = MachineDetection.model_validate(fields)
+        except ValidationError:
+            raise HTTPException(400, "Invalid machine detection fields.") from None
+        attempt = await calls.attempts.get(attempt_id)
+        if not attempt or attempt.provider_call_id != str(detection.call_id):
+            raise HTTPException(404, "Outbound attempt unavailable.")
+        if detection.machine and attempt.status not in TERMINAL_STATUSES:
+            logger.info("plivo_machine_detected", extra={"attempt_id": str(attempt_id)})
+            await calls.voicemail(attempt)
         return Response(status_code=204)
 
     @router.websocket("/stream/{attempt_id}")

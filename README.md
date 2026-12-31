@@ -26,7 +26,7 @@ Set these in the production `.env.docker`, then run `docker compose --env-file .
 - `FRONTDESK_COMPOSIO_MODE=live`, `COMPOSIO_API_KEY` and `COMPOSIO_WEBHOOK_SECRET`
 - `COMPOSIO_OUTLOOK_AUTH_CONFIG_ID` and `COMPOSIO_OUTLOOK_SHARED_AUTH_CONFIG_ID` for Outlook
 - `APP_BASE_URL=https://<production domain>`
-- `VOICE_AGENT_MODE=live` with the Plivo settings
+- `VOICE_AGENT_MODE=live` with the Plivo settings, `FRONTDESK_ATS_DIAL_ENABLED=true` and `VOICE_AGENT_DIAL_POLICY=any` so the agent dials every confirmed Indian mobile (`allowlist` dials only `VOICE_AGENT_TEST_NUMBERS`). The callback gateway must route `/plivo/machine/<attempt>` for voicemail detection.
 - `FRONTDESK_PLATFORM_COMPOSIO_ACCOUNT_ID`, `FRONTDESK_PLATFORM_COMPOSIO_USER_ID` and `FRONTDESK_PLATFORM_COMPOSIO_PROVIDER` for the one platform mailbox that sends signup codes and password reset links. Connect it once with `docker compose run --rm frontdesk-api python scripts/connect_platform_mailbox.py link`, then `verify --account <id>`; the script prints the values.
 - `FRONTDESK_PROXY_SECRET` (32+ characters), the same value in the backend and frontend `.env.docker`. The web app sends the browser address with it so sign-in limits apply per address.
 

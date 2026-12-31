@@ -146,7 +146,9 @@ async def initialize_database(settings: Settings, schema_path: Path) -> None:
                     )
                 )
             await connection.execute(
-                schema_path.with_name("008_ats_interview_readiness.sql").read_text(encoding="utf-8"),
+                schema_path.with_name("008_ats_interview_readiness.sql").read_text(
+                    encoding="utf-8"
+                ),
                 prepare=False,
             )
             await connection.execute(
@@ -158,6 +160,10 @@ async def initialize_database(settings: Settings, schema_path: Path) -> None:
             )
             await connection.execute(
                 schema_path.with_name("006_voice_access.sql").read_text(encoding="utf-8"),
+                prepare=False,
+            )
+            await connection.execute(
+                schema_path.with_name("016_dial_outcomes.sql").read_text(encoding="utf-8"),
                 prepare=False,
             )
     if not await Database(settings.secret_database_url()).ready():

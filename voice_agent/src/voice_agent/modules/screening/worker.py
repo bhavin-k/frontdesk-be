@@ -5,6 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from uuid import UUID
 
+import httpx
 from langfuse import Langfuse
 from psycopg import Error as DatabaseError
 from redis.exceptions import RedisError
@@ -20,6 +21,7 @@ from voice_agent.modules.screening.grading import GradeOutputError, GradeProvide
 
 logger = logging.getLogger(__name__)
 POLL_SECONDS = 0.25
+SWEEP_SECONDS = 60
 
 
 class Worker:
@@ -45,6 +47,15 @@ class Worker:
             except DatabaseError as error:
                 logger.info("worker_database_unavailable", extra={"error": type(error).__name__})
             await asyncio.sleep(POLL_SECONDS)
+
+    async def sweep_calls(self) -> None:
+        """Periodically close calls whose carrier hangup was lost."""
+        while True:
+            try:
+                await self.calls.sweep()
+            except (DatabaseError, httpx.HTTPError) as error:
+                logger.info("call_sweep_unavailable", extra={"error": type(error).__name__})
+            await asyncio.sleep(SWEEP_SECONDS)
 
     async def run_stream(self, types: tuple[str, ...], dispatch: ScreeningDispatch) -> None:
         try:
@@ -122,15 +133,14 @@ class Worker:
             )
         else:
             owned = await self.jobs.finish(job, retry=not finished)
-            outcome = ("succeeded" if finished else "reconcile_pending") if owned else "lease_lost"
+            outcome = ("succeeded" if finished else "retry_pending") if owned else "lease_lost"
             annotate(observation, outcome=outcome, output={"outcome": outcome})
 
     async def dispatch(self, job: Job, target_id: UUID) -> bool:
         """Route a validated job type to its bounded service operation."""
         if job.job_type == "dial_attempt":
-            await self.calls.dial(job, target_id)
-        elif job.job_type == "reconcile_call":
+            return await self.calls.dial(job, target_id)
+        if job.job_type == "reconcile_call":
             return await self.calls.reconcile(job, target_id)
-        else:
-            await grade(self.screenings, job, target_id, self.grader)
+        await grade(self.screenings, job, target_id, self.grader)
         return True

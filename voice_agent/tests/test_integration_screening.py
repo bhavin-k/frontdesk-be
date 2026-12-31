@@ -36,6 +36,8 @@ from voice_agent.modules.screening.contracts import (
 )
 from voice_agent.modules.screening.session import SaveFailure
 
+pytestmark = pytest.mark.usefixtures("voice_test_database")
+
 
 @pytest.mark.integration
 def test_shared_ats_workspace_dial_without_legacy_tenant_marker() -> None:
@@ -92,7 +94,7 @@ async def exercise_shared_ats_workspace() -> None:
                 )
             ).fetchone()
         assert retry is not None
-        for outcome in ("busy", "voicemail", "no_answer", "no_answer"):
+        for outcome in ("busy", "voicemail", "no_answer"):
             async with owner.transaction() as conn:
                 queued = await (
                     await conn.execute(
@@ -121,7 +123,7 @@ async def exercise_shared_ats_workspace() -> None:
                     (attempt.tenant_id, booking),
                 )
             ).fetchone()
-            assert totals == {"total": 5, "queued": 0}
+            assert totals == {"total": 4, "queued": 0}
             missed = await (
                 await conn.execute(
                     """SELECT payload->>'kind' AS kind FROM workflow_jobs WHERE tenant_id=%s

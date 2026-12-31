@@ -46,9 +46,10 @@ def build_worker(
         else None
     )
     voice = VoiceSettings(database, settings)
-    calls = FlowsCallService(
-        settings, Attempts(database, ats_enabled=settings.ats_enabled), screenings, plivo, voice
+    attempts = Attempts(
+        database, ats_enabled=settings.ats_enabled, max_dial_attempts=settings.max_dial_attempts
     )
+    calls = FlowsCallService(settings, attempts, screenings, plivo, voice)
     calls.telemetry = telemetry
 
     async def grader(provider: ProviderName) -> Sarvam | OpenAIText | None:
@@ -88,6 +89,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not await db.ready():
                 raise RuntimeError("Apply the local frontdesk voice baseline before starting.")
             worker.telemetry = worker.calls.telemetry = connect_observability(settings)
+            tasks.append(asyncio.create_task(worker.sweep_calls()))
             if settings.redis_url:
                 dispatch = ScreeningDispatch(settings.redis_url.get_secret_value())
                 tasks.append(

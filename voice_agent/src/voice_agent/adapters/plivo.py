@@ -68,6 +68,10 @@ class DialRejected(Exception):
     """Plivo declined the request before it could start a call."""
 
 
+class DialRetryable(Exception):
+    """Plivo was rate limited or unavailable; the same attempt can be dialed again."""
+
+
 class DialResponse(BaseModel):
     """Relevant result of provisioning a call."""
 
@@ -96,7 +100,7 @@ class Plivo:
         self.base_url = f"https://api.plivo.com/v1/Account/{settings.plivo_auth_id}/Call/"
 
     async def dial(self, attempt_id: UUID, destination: str, duration_seconds: int) -> str:
-        """Return the carrier request ID without retrying ambiguous responses."""
+        """Return the carrier request ID; only rate limits and server errors can be retried."""
         origin = self.settings.public_origin
         call_budget = self.total_call_seconds
         if call_budget is None:
@@ -115,8 +119,13 @@ class Plivo:
                 "hangup_url": f"{origin}/plivo/status/{attempt_id}",
                 "hangup_method": "POST",
                 "time_limit": carrier_limit,
+                "machine_detection": "true",
+                "machine_detection_url": f"{origin}/plivo/machine/{attempt_id}",
+                "machine_detection_method": "POST",
             },
         )
+        if response.status_code == httpx.codes.TOO_MANY_REQUESTS or response.is_server_error:
+            raise DialRetryable(f"Plivo could not take the call with HTTP {response.status_code}.")
         if response.is_client_error:
             raise DialRejected(f"Plivo rejected the call with HTTP {response.status_code}.")
         response.raise_for_status()

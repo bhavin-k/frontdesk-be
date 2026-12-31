@@ -162,5 +162,5 @@
   the question. The service retains the evidence and resumes the pending item.
   Resolve “the previous question” to the prior position from the service state and conversation.
 - **Handle an explicit rescheduling request by email.** Use `leave_before_start` or `leave_screening`
-  with `candidate_unavailable` when they need another time. The service refers them to HR by email.
+  with `candidate_unavailable` when they need another time. The service emails them a rebooking link.
   Keep slot changes, transfers and hiring decisions outside the call.

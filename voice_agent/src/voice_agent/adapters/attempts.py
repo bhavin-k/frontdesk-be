@@ -10,11 +10,10 @@ from psycopg.types.json import Jsonb
 from voice_agent.adapters.database import Database
 from voice_agent.adapters.jobs import enqueue
 from voice_agent.adapters.recordings import RECORDING_MIME, RECORDINGS_BUCKET, RecordingAsset
-from voice_agent.core.config import FIXTURE_TENANT_SLUG
+from voice_agent.core.config import BOOKING_ATTEMPT_LIMIT, FIXTURE_TENANT_SLUG, MAX_DIAL_ATTEMPTS
 from voice_agent.modules.screening.contracts import Attempt, CloseReason, Outcome, PartialAnswer
 
 TERMINAL_STATUSES = frozenset({"ended", "failed", "cancelled"})
-MAX_BOOKING_ATTEMPTS = 5
 RECONNECT_DELAY = timedelta(seconds=15)
 NO_ANSWER_SPACING = timedelta(minutes=5)
 RECONNECT_MINIMUM_TIME = timedelta(seconds=30)
@@ -28,14 +27,26 @@ GRADABLE_OUTCOMES = frozenset(
         "failed",
     }
 )
+# The candidate was never interviewed, so the booking ends without a screening.
+UNREACHED_OUTCOMES = frozenset({"no_answer", "busy", "voicemail", "callback_requested"})
+ATTEMPT_FIELDS = """a.id, a.tenant_id, a.screening_id, a.booking_id, a.to_phone_e164, a.status,
+    a.outcome, a.provider_call_id, a.provider_request_id, a.dialed_at, a.answered_at,
+    a.ended_at, a.attempt_kind"""
 
 
 class Attempts:
     """Keep recoverable outbound call state in PostgreSQL."""
 
-    def __init__(self, db: Database, *, ats_enabled: bool = False) -> None:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        ats_enabled: bool = False,
+        max_dial_attempts: int = MAX_DIAL_ATTEMPTS,
+    ) -> None:
         self.db = db
         self.ats_enabled = ats_enabled
+        self.max_dial_attempts = max_dial_attempts
 
     async def save_trace(self, attempt: Attempt, stage: str, data: dict[str, object]) -> None:
         """Update one trace section without overwriting concurrent trace writers."""
@@ -127,10 +138,8 @@ class Attempts:
         async with self.db.transaction() as conn:
             row = await (
                 await conn.execute(
-                    """
-                SELECT a.id, a.tenant_id, a.screening_id, a.booking_id, a.to_phone_e164,
-                    a.status, a.outcome, a.provider_call_id, a.provider_request_id, a.dialed_at,
-                    a.answered_at, a.ended_at, a.attempt_kind
+                    f"""
+                SELECT {ATTEMPT_FIELDS}
                 FROM call_attempts AS a JOIN tenants AS t ON t.id = a.tenant_id
                 WHERE a.id = %s
                   AND (t.slug = %s OR (%s AND t.slug = 'recruitment-' || t.id::text))
@@ -139,6 +148,23 @@ class Attempts:
                 )
             ).fetchone()
         return Attempt.model_validate(row) if row else None
+
+    async def stale(self, age: timedelta) -> list[Attempt]:
+        """Find calls the carrier should have ended long ago, in case a hangup was lost."""
+        async with self.db.transaction() as conn:
+            rows = await (
+                await conn.execute(
+                    f"""
+                SELECT {ATTEMPT_FIELDS}
+                FROM call_attempts AS a JOIN tenants AS t ON t.id = a.tenant_id
+                WHERE a.status IN ('ringing', 'active') AND a.dialed_at < now() - %s
+                  AND (t.slug = %s OR (%s AND t.slug = 'recruitment-' || t.id::text))
+                ORDER BY a.dialed_at LIMIT 50
+            """,
+                    (age, FIXTURE_TENANT_SLUG, self.ats_enabled),
+                )
+            ).fetchall()
+        return [Attempt.model_validate(row) for row in rows]
 
     async def resume_deadline(self, attempt: Attempt) -> datetime | None:
         async with self.db.transaction() as conn:
@@ -205,6 +231,18 @@ class Attempts:
             )
             return updated.rowcount == 1
 
+    async def release(self, attempt: Attempt) -> None:
+        """Requeue a reservation the carrier refused before it could place a call."""
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                """
+                UPDATE call_attempts SET status = 'queued', dialed_at = NULL
+                WHERE (tenant_id, id) = (%s, %s) AND status = 'dial_unknown'
+                  AND provider_call_id IS NULL
+            """,
+                (attempt.tenant_id, attempt.id),
+            )
+
     async def schedule_reconciliation(self, attempt: Attempt) -> None:
         """Recover a dial that may have reached the carrier before a timeout."""
         async with self.db.transaction() as conn:
@@ -262,17 +300,26 @@ class Attempts:
         outcome: Outcome,
         *,
         unknown: bool = False,
+        alert: str | None = None,
         recording: RecordingAsset | None = None,
         closure: dict[str, object] | None = None,
         partial: PartialAnswer | None = None,
     ) -> None:
-        """Commit one terminal result and its grading job together."""
+        """Commit one terminal result and its grading job together.
+
+        An alert hands the screening to a recruiter and tells HR why the call did not happen.
+        """
+        if outcome == "timeout" and not (closure and closure.get("screening_started_at")):
+            # Silence or a voicemail greeting before consent is an unanswered call.
+            outcome = "no_answer"
         handoff = {
             "wrong_person": "wrong_person",
             "human_requested": "human_requested",
         }.get(outcome)
         if unknown:
             handoff = "delivery_unknown"
+        elif alert:
+            handoff = "other"
         if closure and closure.get("reason") in {
             CloseReason.OFF_TOPIC_LIMIT.value,
             CloseReason.LANGUAGE_UNAVAILABLE.value,
@@ -284,7 +331,7 @@ class Attempts:
             "needs_recruiter"
             if handoff
             else "awaiting_rebooking"
-            if outcome in {"busy", "no_answer", "voicemail", "disconnected"}
+            if outcome in UNREACHED_OUTCOMES or outcome == "disconnected"
             else "declined"
             if outcome in {"declined", "consent_withdrawn"}
             else "cancelled"
@@ -311,6 +358,13 @@ class Attempts:
             ).fetchone()
             if row is None:
                 return
+            if alert and self.ats_enabled:
+                await conn.execute(
+                    """INSERT INTO hr_alerts (tenant_id, label, application_id)
+                       SELECT tenant_id, %s, application_id FROM screenings
+                       WHERE (tenant_id, id) = (%s, %s)""",
+                    (alert, attempt.tenant_id, attempt.screening_id),
+                )
             if recording:
                 await conn.execute(
                     """
@@ -426,7 +480,7 @@ class Attempts:
                 answered = previous is not None
             booking_status = (
                 "no_answer"
-                if not answered
+                if not answered or outcome in UNREACHED_OUTCOMES
                 else "cancelled"
                 if outcome == "consent_withdrawn"
                 else "completed"
@@ -450,17 +504,18 @@ class Attempts:
                 and closure.get("reason") == CloseReason.CANDIDATE_ENDED.value
                 and bool(closure.get("screening_started_at"))
             )
-            if answered and (outcome in GRADABLE_OUTCOMES or candidate_ended_screening):
+            # An interrupted screening is graded on what the candidate already answered.
+            if interrupted or (
+                answered and (outcome in GRADABLE_OUTCOMES or candidate_ended_screening)
+            ):
                 await enqueue(
                     conn,
                     attempt.tenant_id,
                     "grade_screening",
-                    f"grade:{attempt.screening_id}",
+                    f"grade:{attempt.screening_id}:{attempt.id}",
                     {"screening_id": str(attempt.screening_id)},
                 )
-            if interrupted or (
-                self.ats_enabled and not handoff and outcome in {"no_answer", "busy", "voicemail"}
-            ):
+            if interrupted or (self.ats_enabled and not handoff and outcome in UNREACHED_OUTCOMES):
                 event = "call_interrupted" if interrupted else "call_missed"
                 await conn.execute(
                     """INSERT INTO workflow_jobs (tenant_id,job_type,dedupe_key,payload)
@@ -507,7 +562,8 @@ class Attempts:
                 (kind, attempt.tenant_id, attempt.booking_id),
             )
         ).fetchone()
-        if not row or row["attempts"] >= MAX_BOOKING_ATTEMPTS:
+        limit = BOOKING_ATTEMPT_LIMIT if reconnect else self.max_dial_attempts
+        if not row or row["attempts"] >= limit:
             return False
         now = datetime.now(UTC)
         scheduled = (

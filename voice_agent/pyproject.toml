@@ -50,4 +50,7 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-markers = ["integration: requires the dedicated PostgreSQL database"]
+markers = [
+    "integration: requires the dedicated PostgreSQL database",
+    "live_llm: makes real Sarvam calls; runs only with FRONTDESK_LIVE_LLM=1",
+]
