@@ -19,6 +19,7 @@ from recruitment.modules.cv_matching.models.embedding_refresh import queue_legac
 from recruitment.modules.document_processing.adapters.conversion import GotenbergConverter
 from recruitment.modules.document_processing.adapters.documents import ClamAVScanner
 from recruitment.modules.phase2 import Phase2
+from recruitment.modules.retention.services.purge import RetentionPurge, purge_mode
 from recruitment.modules.workflow.adapters.streams import StreamDispatch, stream_consumer
 from recruitment.modules.workflow.services.elastic_pool import ElasticPool, PoolSize
 from recruitment.modules.workflow.services.scheduler import LeaderLock, Scheduler
@@ -95,6 +96,12 @@ def supervise(
             monitor,
             LeaderLock(monitor.redis),
             poll_mail=settings.composio_mode == "live",
+            retention=RetentionPurge(
+                feature.database,
+                feature.worker.storage,
+                settings.recordings_dir,
+                purge_mode(settings),
+            ).run,
         )
         if lead
         else None

@@ -1,6 +1,7 @@
 """Relay due jobs to their queues and schedule mailbox polls from a single leader."""
 
 import logging
+from collections.abc import Callable
 from time import monotonic
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from recruitment.modules.workflow.adapters.streams import StreamDispatch
 logger = logging.getLogger(__name__)
 LEADER_KEY = "frontdesk:scheduler:leader"
 LEADER_SECONDS = 15
+RETENTION_SECONDS = 24 * 60 * 60
 RENEW = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('EXPIRE', KEYS[1], ARGV[2])
@@ -59,11 +61,14 @@ class Scheduler:
         lock: LeaderLock,
         *,
         poll_mail: bool,
+        retention: Callable[[], bool] | None = None,
     ) -> None:
         self.database, self.dispatch, self.lock = database, dispatch, lock
         self.poll_mail = poll_mail
+        self.retention = retention
         self.leading = False
         self.next_mailbox_poll = 0.0
+        self.next_retention = 0.0
 
     def tick(self) -> bool:
         """Run one relay pass if this process leads; return whether it does."""
@@ -80,4 +85,9 @@ class Scheduler:
             schedule_gmail(self.database)
             self.next_mailbox_poll = monotonic() + POLL_SECONDS
         self.dispatch.publish_due()
+        if self.retention and monotonic() >= self.next_retention:
+            # Once a day, and again on the next pass while a full batch keeps coming back.
+            self.next_retention = monotonic() + RETENTION_SECONDS
+            if self.retention():
+                self.next_retention = 0.0
         return True

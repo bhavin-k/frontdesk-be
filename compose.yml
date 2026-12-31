@@ -20,6 +20,7 @@ x-runtime: &runtime
     RECRUITMENT_PHASE2_DATABASE_URL: postgresql://frontdesk_recruitment:${FRONTDESK_PHASE2_PASSWORD:?Run scripts/configure_docker.py}@frontdesk-postgres/${POSTGRES_DB:-frontdesk_voice_dev}
     RECRUITMENT_PHASE2_ASSET_DIR: /app/.local/documents
     RECRUITMENT_RECORDINGS_DIR: /app/.local/recordings
+    RECRUITMENT_RETENTION_PURGE: ${FRONTDESK_RETENTION_PURGE:-auto}
     RECRUITMENT_REDIS_URL: redis://redis:6379/0
     RECRUITMENT_COMPOSIO_MODE: ${FRONTDESK_COMPOSIO_MODE:-fake}
     RECRUITMENT_COMPOSIO_API_KEY: ${COMPOSIO_API_KEY:-}
@@ -254,6 +255,10 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    # The retention purge removes deleted recordings, so only the scheduler mounts them writable.
+    volumes:
+      - ${FRONTDESK_ASSET_DIR:-./.local/phase2-documents}:/app/.local/documents
+      - ${FRONTDESK_RECORDINGS_DIR:-./voice_agent/var/recordings}:/app/.local/recordings
     mem_limit: ${FRONTDESK_SCHEDULER_MEMORY:-384m}
     memswap_limit: ${FRONTDESK_SCHEDULER_MEMORY:-384m}
     pids_limit: 512

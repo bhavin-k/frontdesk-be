@@ -32,6 +32,14 @@ Set `RECRUITMENT_LANGFUSE_PUBLIC_KEY`, `RECRUITMENT_LANGFUSE_SECRET_KEY` and `FR
 
 The file workflow records validation, extraction, embedding, retrieval and grading observations. Email and voice workflows provide their respective traces, conversation context and outcomes.
 
+## Candidate privacy and retention
+
+- A "not interested" or unsubscribe reply that matches a candidate only by sender address, not by an existing email thread, is not applied. HR gets a "Candidate may have withdrawn · confirm" alert to confirm or dismiss in the HR inbox. Replies in the original thread still withdraw automatically.
+- Gmail SPAM and TRASH and Outlook Junk Email and Deleted Items are ignored.
+- A candidate can withdraw call consent from their booking link, also after the call, and HR can record a withdrawal received another way. Both delete the transcript, call trace and answer quotes and hide the recording at once.
+- The scheduler purges candidates whose retention date has passed and who have no shortlisted, screening, screened or interview application. It erases their contact details, CV text and files, email content, transcripts and recordings, and keeps anonymous scores for reports. It runs at start-up and then daily, in batches of 50, and also removes the files of any deleted CV or recording.
+- Set `FRONTDESK_RETENTION_PURGE` (`RECRUITMENT_RETENTION_PURGE` outside Docker) to `enforce` to erase, `log` to only log how many candidates are due, or `auto` (default) to enforce in production and only log elsewhere. Only the scheduler mounts the recordings volume writable.
+
 ## Inspect the database and workers
 
 ```powershell

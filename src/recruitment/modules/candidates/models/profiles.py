@@ -33,6 +33,6 @@ def extend_retention(connection: Connection, tenant: UUID, candidate: UUID) -> N
                       now() + t.candidate_retention_days * interval '1 day')
            FROM frontdesk.tenants t
            WHERE t.id=c.tenant_id AND c.tenant_id=%s AND c.id=%s
-             AND c.retention_expires_at IS NOT NULL""",
+             AND c.retention_expires_at IS NOT NULL AND c.redacted_at IS NULL""",
         (tenant, candidate),
     )

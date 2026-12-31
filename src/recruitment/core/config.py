@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     phase2_database_url: SecretStr | None = None
     phase2_asset_dir: Path = Path(".local/phase2-documents")
     recordings_dir: Path = Path("voice_agent/var/recordings")
+    # auto enforces in production and only logs elsewhere. See docs/phase2-operations.md.
+    retention_purge: Literal["auto", "enforce", "log"] = "auto"
     redis_url: SecretStr | None = None
     composio_api_key: SecretStr | None = None
     composio_mode: Literal["live", "fake"] = "fake"
