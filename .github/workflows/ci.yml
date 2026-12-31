@@ -1,0 +1,82 @@
+name: ci
+
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+    branches: [main, development]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg16-bookworm
+        env:
+          POSTGRES_USER: frontdesk_owner
+          # Throwaway login of a service container that only this job can reach.
+          POSTGRES_PASSWORD: frontdesk-ci
+          POSTGRES_DB: frontdesk_phase2_test
+        ports: ["127.0.0.1:5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U frontdesk_owner -d frontdesk_phase2_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:8-alpine
+        ports: ["127.0.0.1:6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.10"
+          enable-cache: true
+      - name: Install the backend
+        run: uv sync --locked
+      - name: Lint
+        run: uv run ruff check .
+      - name: Format
+        run: uv run ruff format --check .
+      - name: Type check
+        run: uv run mypy
+      - name: Prepare the test database
+        run: |
+          uv run python scripts/test_database.py attach \
+            --postgres postgresql://frontdesk_owner:frontdesk-ci@127.0.0.1:5432/frontdesk_phase2_test \
+            --redis redis://127.0.0.1:6379/0
+          uv run python - <<'PY'
+          import json, os
+          environment = json.load(open(".local/test-database.json"))["environment"]
+          with open(os.environ["GITHUB_ENV"], "a") as github_env:
+              for key, value in environment.items():
+                  if key.endswith(("PASSWORD", "KEY")):
+                      print(f"::add-mask::{value}")
+                  github_env.write(f"{key}={value}\n")
+          PY
+      - name: Test (integration included, live LLM excluded)
+        run: uv run pytest -m "not live_llm"
+      - name: Install the voice agent
+        working-directory: voice_agent
+        run: uv sync --locked
+      - name: Lint the voice agent
+        working-directory: voice_agent
+        run: uv run ruff check .
+      - name: Format the voice agent
+        working-directory: voice_agent
+        run: uv run ruff format --check .
+      - name: Type check the voice agent
+        working-directory: voice_agent
+        run: uv run mypy
+      - name: Test the voice agent (integration included, live LLM excluded)
+        working-directory: voice_agent
+        run: uv run pytest -m "not live_llm"

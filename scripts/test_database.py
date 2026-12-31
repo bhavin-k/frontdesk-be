@@ -1,4 +1,7 @@
-"""Create or stop only this project's disposable PostgreSQL test container."""
+"""Create or stop only this project's disposable PostgreSQL test container.
+
+`attach` prepares an existing empty database and Redis instead, such as CI service containers.
+"""
 
 import argparse
 import hashlib
@@ -8,7 +11,7 @@ import secrets
 import subprocess
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import psycopg
 
@@ -36,7 +39,6 @@ def start() -> None:
         raise RuntimeError("The saved test container stopped. Run stop before starting another.")
     STATE.parent.mkdir(exist_ok=True)
     admin_password = secrets.token_urlsafe(36)
-    auth_password, worker_password, voice_password = (secrets.token_urlsafe(36) for _ in range(3))
     env_file = STATE.parent / "postgres.env"
     env_file.write_text(
         f"POSTGRES_USER=frontdesk_owner\nPOSTGRES_PASSWORD={admin_password}\n"
@@ -75,8 +77,19 @@ def start() -> None:
     )
     redis_port = docker("port", REDIS_NAME, "6379/tcp").splitlines()[0].rsplit(":", 1)[1]
     port = docker("port", NAME, "5432/tcp").splitlines()[0].rsplit(":", 1)[1]
-    suffix = f"@127.0.0.1:{port}/frontdesk_phase2_test"
-    admin_url = f"postgresql://frontdesk_owner:{quote(admin_password)}{suffix}"
+    admin_url = f"postgresql://frontdesk_owner:{quote(admin_password)}@127.0.0.1:{port}/frontdesk_phase2_test"
+    prepare(admin_url, f"redis://127.0.0.1:{redis_port}/0", NAME)
+    if os.name != "nt":
+        env_file.chmod(0o600)
+
+
+def prepare(admin_url: str, redis_url: str, container: str | None) -> None:
+    """Install the schema and roles, then save the logins the tests read."""
+    owner = urlsplit(admin_url)
+    if owner.path != "/frontdesk_phase2_test" or owner.username != "frontdesk_owner":
+        raise RuntimeError("Attach only the frontdesk_owner login of frontdesk_phase2_test.")
+    auth_password, worker_password, voice_password = (secrets.token_urlsafe(36) for _ in range(3))
+    suffix = f"@{owner.hostname}:{owner.port or 5432}{owner.path}"
     for attempt in range(60):
         try:
             with psycopg.connect(admin_url, connect_timeout=2):
@@ -99,7 +112,7 @@ def start() -> None:
         "RECRUITMENT_AUTH_DATABASE_URL": f"postgresql+psycopg://recruitment_auth:{auth_password}{suffix}",
         "RECRUITMENT_PHASE2_DATABASE_URL": f"postgresql://frontdesk_recruitment:{worker_password}{suffix}",
         "RECRUITMENT_AUTH_SIGNING_KEY": secrets.token_urlsafe(36),
-        "FRONTDESK_TEST_REDIS_URL": f"redis://127.0.0.1:{redis_port}/0",
+        "FRONTDESK_TEST_REDIS_URL": redis_url,
     }
     subprocess.run(
         [os.sys.executable, str(ROOT / "scripts/bootstrap_docker_database.py")],
@@ -108,13 +121,12 @@ def start() -> None:
         cwd=ROOT,
     )
     STATE.write_text(
-        json.dumps({"container": NAME, "environment": env}, indent=2), encoding="utf-8"
+        json.dumps({"container": container, "environment": env}, indent=2), encoding="utf-8"
     )
     if os.name != "nt":
         STATE.chmod(0o600)
-        env_file.chmod(0o600)
     print(
-        f"Dedicated PostgreSQL test database ready on localhost:{port}. "
+        f"Dedicated PostgreSQL test database ready on {owner.hostname}:{owner.port or 5432}. "
         "Credentials stay in .local/."
     )
 
@@ -124,6 +136,10 @@ def stop() -> None:
         print("No project test database state exists.")
         return
     state = json.loads(STATE.read_text("utf-8"))
+    if state["container"] is None:
+        STATE.unlink()
+        print("Forgot the attached test database; its server was left running.")
+        return
     if state["container"] != NAME:
         raise RuntimeError("Refusing to stop an unrelated container.")
     names = [NAME]
@@ -145,6 +161,16 @@ def stop() -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("start", "stop"))
+    parser.add_argument("action", choices=("start", "stop", "attach"))
+    parser.add_argument("--postgres", help="attach: owner URL of an empty frontdesk_phase2_test")
+    parser.add_argument("--redis", help="attach: URL of a disposable Redis database")
     args = parser.parse_args()
-    start() if args.action == "start" else stop()
+    if args.action == "attach":
+        if not (args.postgres and args.redis):
+            parser.error("attach needs --postgres and --redis")
+        if STATE.exists():
+            parser.error("A test database is already saved; run stop first.")
+        STATE.parent.mkdir(exist_ok=True)
+        prepare(args.postgres, args.redis, None)
+    else:
+        start() if args.action == "start" else stop()

@@ -101,4 +101,4 @@ uv run python scripts/check.py
 uv run python scripts/test_database.py stop
 ```
 
-Run checks only against the dedicated test database with fictional data. Use `docker compose --env-file .env.docker exec frontdesk-api python scripts/schema_status.py` to inspect the running schema.
+Run checks only against the dedicated test database with fictional data. CI (`.github/workflows/ci.yml`) runs the same lint, format, type and test checks for the backend and `voice_agent` on pushes and pull requests to `development` and `main`; it prepares its PostgreSQL and Redis service containers with `scripts/test_database.py attach`. The security guard runs the base branch's `scripts/check_no_autorun.py` on pull requests; keep branch protection requiring code owner review so a pull request cannot change the workflow unreviewed. Use `docker compose --env-file .env.docker exec frontdesk-api python scripts/schema_status.py` to inspect the running schema.
