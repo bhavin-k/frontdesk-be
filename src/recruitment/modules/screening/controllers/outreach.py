@@ -142,6 +142,10 @@ def withdraw(token: str, feature: Feature) -> Row:
     return booking.withdraw(feature.database, config(feature), token)
 
 
+def consent_state(token: str, feature: Feature) -> Row:
+    return consent.consent_state(feature.database, config(feature), token)
+
+
 def withdraw_consent(token: str, feature: Feature) -> Row:
     return consent.withdraw_by_candidate(feature.database, config(feature), token)
 

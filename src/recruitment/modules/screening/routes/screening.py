@@ -12,6 +12,9 @@ public_router.add_api_route(
     "/screening-bookings/{token}/withdraw", outreach.withdraw, methods=["POST"]
 )
 public_router.add_api_route(
+    "/screening-bookings/{token}/consent", outreach.consent_state, methods=["GET"]
+)
+public_router.add_api_route(
     "/screening-bookings/{token}/withdraw-consent", outreach.withdraw_consent, methods=["POST"]
 )
 public_router.add_api_route("/webhooks/composio", outreach.webhook, methods=["POST"])

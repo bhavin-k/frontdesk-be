@@ -32,7 +32,10 @@ def screening_result(database: SharedDatabase, tenant: UUID, screening: UUID) ->
         summary = connection.execute(
             """SELECT s.id,s.application_id,s.candidate_id,s.opening_id,s.status,s.grading_status,
                       s.overall_score,s.technical_score,s.general_score,s.scored_count,
-                      s.question_count,s.handoff_reason,s.finalized_at,o.title,c.full_name
+                      s.question_count,s.handoff_reason,s.finalized_at,o.title,c.full_name,
+                      EXISTS (SELECT 1 FROM frontdesk.screening_bookings b
+                              WHERE b.tenant_id=s.tenant_id AND b.screening_id=s.id
+                                AND b.consent_withdrawn_at IS NOT NULL) AS consent_withdrawn
                FROM frontdesk.screenings s
                JOIN frontdesk.job_openings o ON (o.tenant_id,o.id)=(s.tenant_id,s.opening_id)
                JOIN frontdesk.candidates c ON (c.tenant_id,c.id)=(s.tenant_id,s.candidate_id)

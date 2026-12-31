@@ -97,6 +97,25 @@ def withdraw_by_candidate(database: SharedDatabase, settings: Settings, token: s
     return {"status": "consent_withdrawn"}
 
 
+def consent_state(database: SharedDatabase, settings: Settings, token: str) -> Row:
+    """Tell the booking page whether call consent can still be withdrawn, and nothing more."""
+    screening = validate_token(secret(settings), token)
+    with database.transaction() as connection:
+        row = connection.execute(
+            """SELECT bool_or(b.consent_accepted_at IS NOT NULL
+                              AND b.consent_withdrawn_at IS NULL) AS given,
+                      bool_or(b.consent_withdrawn_at IS NOT NULL) AS withdrawn
+               FROM frontdesk.screenings s
+               LEFT JOIN frontdesk.screening_bookings b
+                 ON (b.tenant_id,b.screening_id)=(s.tenant_id,s.id)
+               WHERE s.id=%s AND s.booking_token_hash=%s GROUP BY s.id""",
+            (screening, token_hash(token)),
+        ).fetchone()
+    if not row:
+        raise invalid_token()
+    return {"consent": "given" if row["given"] else "withdrawn" if row["withdrawn"] else "none"}
+
+
 def withdraw_by_hr(database: SharedDatabase, identity: ActorIdentity, screening: UUID) -> Row:
     """Record a withdrawal the candidate sent HR another way, such as by email or phone."""
     tenant = identity.tenant_id

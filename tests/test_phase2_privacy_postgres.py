@@ -36,7 +36,11 @@ from recruitment.modules.screening.schemas.outreach import BookScreening
 from recruitment.modules.screening.services import screening_mail_jobs
 from recruitment.modules.screening.services.booking import book, preview
 from recruitment.modules.screening.services.booking_tokens import booking_token
-from recruitment.modules.screening.services.consent import withdraw_by_candidate, withdraw_by_hr
+from recruitment.modules.screening.services.consent import (
+    consent_state,
+    withdraw_by_candidate,
+    withdraw_by_hr,
+)
 from recruitment.modules.screening.services.reply_graph import (
     ReplyDecision,
     handle_reply,
@@ -313,6 +317,7 @@ def test_hr_withdraws_call_consent_after_the_call(database, tmp_path, monkeypatc
     tenant_id = invited.owner.tenant_id
     shown = transcript(database, tenant_id, invited.screening, attempt, role="admin")
     assert shown["turns"] and shown["audio_available"] and "trace" in shown
+    assert not screening_result(database, tenant_id, invited.screening)["consent_withdrawn"]
     assert withdraw_by_hr(database, invited.owner, invited.screening) == {
         "status": "consent_withdrawn"
     }
@@ -320,6 +325,7 @@ def test_hr_withdraws_call_consent_after_the_call(database, tmp_path, monkeypatc
     assert (state["turns"], state["recording_deleted"], state["trace"]) == (0, True, {})
     assert state["withdrawn"] and all(item == [] for item in state["evidence"])
     assert hidden(database, invited, attempt)
+    assert screening_result(database, tenant_id, invited.screening)["consent_withdrawn"]
     with pytest.raises(AppError, match="not found"):
         withdraw_by_hr(database, tenant(), invited.screening)
 
@@ -349,15 +355,28 @@ def test_candidate_withdraws_call_consent_with_the_booking_link(database, tmp_pa
     invited = Invited(database, tmp_path, monkeypatch)
     recordings = tmp_path / "recordings"
     recordings.mkdir()
+    unbooked = booking_token(
+        invited.settings.screening_link_secret.get_secret_value(),
+        invited.screening,
+        invited.thread["booking_token_expires_at"],
+    )
+    assert consent_state(database, invited.settings, unbooked) == {"consent": "none"}
     token, attempt = completed_call(invited, recordings)
     with pytest.raises(AppError, match="invalid"):
         withdraw_by_candidate(database, invited.settings, token[:-1] + "0")
+    with pytest.raises(AppError, match="invalid"):
+        consent_state(database, invited.settings, token[:-1] + "0")
+    # The finished call no longer books, but the link still reports that consent can be withdrawn.
+    with pytest.raises(AppError, match="invalid"):
+        preview(database, invited.settings, token)
+    assert consent_state(database, invited.settings, token) == {"consent": "given"}
     assert withdraw_by_candidate(database, invited.settings, token) == {
         "status": "consent_withdrawn"
     }
     assert withdraw_by_candidate(database, invited.settings, token) == {
         "status": "consent_withdrawn"
     }
+    assert consent_state(database, invited.settings, token) == {"consent": "withdrawn"}
     state = erased(invited, attempt)
     assert (state["turns"], state["recording_deleted"], state["withdrawn"]) == (0, True, True)
     labels = [item["label"] for item in inbox(database, invited.owner.tenant_id)["alerts"]]
