@@ -3182,6 +3182,40 @@ def missed_four_calls(database, tmp_path, monkeypatch):
     return owner, application, settings, screening, booking, times, body
 
 
+class WeekdayEvening(datetime):
+    """8 PM IST on the latest weekday, after office hours."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return RecentBusinessHours.now(IST).replace(hour=20).astimezone(tz)
+
+
+def test_missed_call_email_is_sent_after_office_hours(database, tmp_path, monkeypatch):
+    owner, _, settings, screening, booking, _, _ = missed_four_calls(
+        database, tmp_path, monkeypatch
+    )
+    monkeypatch.setattr(screening_mail_jobs, "datetime", WeekdayEvening)
+    with database.transaction() as connection:
+        connection.execute(
+            """UPDATE frontdesk.email_messages SET sent_at=now()-interval '5 minutes'
+               WHERE tenant_id=%s AND delivery_status='sent'""",
+            (owner.tenant_id,),
+        )
+        message = connection.execute(
+            "SELECT id,subject FROM frontdesk.email_messages WHERE tenant_id=%s AND kind=%s",
+            (owner.tenant_id, f"rebook:{booking['id']}"),
+        ).fetchone()
+    assert message["subject"].startswith("We couldn't reach you for your ")
+    screening_mail_jobs.ScreeningMailJobs(database, settings).send(
+        owner.tenant_id, screening, message["id"]
+    )
+    with database.transaction() as connection:
+        status = connection.execute(
+            "SELECT delivery_status FROM frontdesk.email_messages WHERE id=%s", (message["id"],)
+        ).fetchone()["delivery_status"]
+    assert status == "sent"
+
+
 def test_missed_calls_email_names_the_number_and_resume_regrades(database, tmp_path, monkeypatch):
     from recruitment.modules.ats.schemas.pipeline import ApplicationAction
     from recruitment.modules.ats.services.pipeline import record_action

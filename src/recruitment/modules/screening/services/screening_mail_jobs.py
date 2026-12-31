@@ -131,6 +131,12 @@ def missed_call_body(calls: list[Row]) -> str:
     )
 
 
+def missed_call_subject(calls: list[Row], role: str) -> str:
+    if calls and calls[-1]["outcome"] == "callback_requested":
+        return f"Choose a new time for your {role} screening"
+    return f"We couldn't reach you for your {role} screening"
+
+
 class MailDeferred(Exception):
     def __init__(self, seconds: int) -> None:
         self.seconds = seconds
@@ -501,7 +507,9 @@ class ScreeningMailJobs:
                     (thread["mailbox_address"].casefold(),),
                 ).fetchone()
                 local = datetime.now(UTC).astimezone(IST)
-                transactional = kind.startswith(("confirmation:", "reminder:"))
+                # A missed-call note answers a slot the candidate booked, so it can't wait for
+                # office hours.
+                transactional = kind.startswith(("confirmation:", "reminder:", "rebook"))
                 if not transactional and (local.weekday() >= 5 or not 9 <= local.hour < 19):
                     raise MailDeferred(3600)
                 if (
@@ -733,7 +741,14 @@ class ScreeningMailJobs:
                     (token_hash(token), expiry, tenant, screening),
                 )
                 schedule_expiry(connection, tenant, screening, expiry)
-                enqueue_message(connection, tenant, thread, rebook_kind, missed_call_body(dialled))
+                enqueue_message(
+                    connection,
+                    tenant,
+                    thread,
+                    rebook_kind,
+                    missed_call_body(dialled),
+                    subject=missed_call_subject(dialled, thread["settings_snapshot"]["role_title"]),
+                )
                 return
             if kind == "invite_expiry" or kind.startswith("invite_expiry:"):
                 if not thread or thread["status"] not in EXPIRABLE:
