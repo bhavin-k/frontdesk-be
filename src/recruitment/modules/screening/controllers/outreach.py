@@ -15,7 +15,7 @@ from recruitment.modules.screening.schemas.outreach import (
     SelectMailbox,
     SendScreeningInvite,
 )
-from recruitment.modules.screening.services import booking, outreach
+from recruitment.modules.screening.services import booking, consent, outreach
 from recruitment.modules.screening.services.screening_mail_jobs import booking_url
 
 
@@ -140,6 +140,10 @@ def book(token: str, payload: BookScreening, feature: Feature) -> Row:
 
 def withdraw(token: str, feature: Feature) -> Row:
     return booking.withdraw(feature.database, config(feature), token)
+
+
+def withdraw_consent(token: str, feature: Feature) -> Row:
+    return consent.withdraw_by_candidate(feature.database, config(feature), token)
 
 
 async def webhook(request: Request, feature: Feature) -> JSONResponse:

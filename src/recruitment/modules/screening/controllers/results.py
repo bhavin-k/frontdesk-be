@@ -8,7 +8,7 @@ from recruitment.common.api.dependencies import HR, Feature
 from recruitment.common.models.database import Row
 from recruitment.modules.screening.models.catalog import screening_catalog
 from recruitment.modules.screening.schemas.catalog import ScreeningCatalogQuery
-from recruitment.modules.screening.services import screening_result
+from recruitment.modules.screening.services import consent, screening_result
 from recruitment.modules.screening.services.recording_waveform import recording_waveform
 
 
@@ -19,6 +19,10 @@ def catalog(filters: Annotated[ScreeningCatalogQuery, Query()], hr: HR, feature:
 
 def review(screening: UUID, hr: HR, feature: Feature) -> Row:
     return screening_result.screening_result(feature.database, hr.tenant_id, screening)
+
+
+def withdraw_consent(screening: UUID, hr: HR, feature: Feature) -> Row:
+    return consent.withdraw_by_hr(feature.database, hr, screening)
 
 
 def transcript(screening: UUID, attempt: UUID, hr: HR, feature: Feature) -> Row:

@@ -111,6 +111,7 @@ def test_screening_transcript_diagnostics_are_admin_only(monkeypatch, role):
             "answered_at": None,
             "ended_at": None,
             "trace": trace,
+            "consent_withdrawn": False,
         },
     )
     response = screening_result.transcript(database, uuid4(), uuid4(), attempt, role=role)

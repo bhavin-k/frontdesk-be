@@ -50,9 +50,14 @@ def screening_result(database: SharedDatabase, tenant: UUID, screening: UUID) ->
             (tenant, screening),
         ).fetchall()
         questions = connection.execute(
-            """SELECT position,prompt_text,category,answer_status,score,grade_reason,evidence
-               FROM frontdesk.screening_items WHERE tenant_id=%s AND screening_id=%s
-               ORDER BY position""",
+            """SELECT i.position,i.prompt_text,i.category,i.answer_status,i.score,i.grade_reason,
+                      CASE WHEN EXISTS (SELECT 1 FROM frontdesk.screening_bookings b
+                                        WHERE b.tenant_id=i.tenant_id
+                                          AND b.screening_id=i.screening_id
+                                          AND b.consent_withdrawn_at IS NOT NULL)
+                           THEN '[]'::jsonb ELSE i.evidence END AS evidence
+               FROM frontdesk.screening_items i WHERE i.tenant_id=%s AND i.screening_id=%s
+               ORDER BY i.position""",
             (tenant, screening),
         ).fetchall()
     return {**summary, "attempts": attempts, "questions": questions}
@@ -60,7 +65,8 @@ def screening_result(database: SharedDatabase, tenant: UUID, screening: UUID) ->
 
 def attempt(connection: Connection, tenant: UUID, screening: UUID, attempt_id: UUID) -> Row:
     row = connection.execute(
-        f"""SELECT a.id,a.status,a.answered_at,a.ended_at,a.trace,f.object_key
+        f"""SELECT a.id,a.status,a.answered_at,a.ended_at,a.trace,f.object_key,
+                   b.consent_withdrawn_at IS NOT NULL AS consent_withdrawn
             {ATTEMPT_ASSET} AND a.id=%s""",
         (tenant, screening, attempt_id),
     ).fetchone()
@@ -106,14 +112,17 @@ def transcript(
                WHERE tenant_id=%s AND dedupe_key=%s""",
             (tenant, f"phase2:align:{attempt_id}"),
         ).fetchone()
+    # A withdrawn consent hides what the call captured, even before the erase has run.
+    withdrawn = row["consent_withdrawn"]
     return {
         "id": row["id"],
         "audio_available": row["object_key"] is not None,
-        "turns": turns,
+        "turns": [] if withdrawn else turns,
         "answered_at": row["answered_at"],
         "ended_at": row["ended_at"],
-        "timeline_events": playback_events(row["trace"]),
-        **({"trace": row["trace"]} if role == "admin" else {}),
+        "consent_withdrawn": withdrawn,
+        "timeline_events": [] if withdrawn else playback_events(row["trace"]),
+        **({"trace": row["trace"]} if role == "admin" and not withdrawn else {}),
         "timing_status": job["status"] if job else "unavailable",
     }
 

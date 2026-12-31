@@ -11,6 +11,9 @@ public_router.add_api_route("/screening-bookings/{token}", outreach.book, method
 public_router.add_api_route(
     "/screening-bookings/{token}/withdraw", outreach.withdraw, methods=["POST"]
 )
+public_router.add_api_route(
+    "/screening-bookings/{token}/withdraw-consent", outreach.withdraw_consent, methods=["POST"]
+)
 public_router.add_api_route("/webhooks/composio", outreach.webhook, methods=["POST"])
 router.add_api_route("/ats/applications/{application}/invite", outreach.invite, methods=["POST"])
 router.add_api_route(
@@ -26,6 +29,9 @@ router.add_api_route(
     "/ats/screenings/{screening}/test-link", outreach.test_booking_link, methods=["GET"]
 )
 router.add_api_route("/ats/screenings/{screening}", results.review, methods=["GET"])
+router.add_api_route(
+    "/ats/screenings/{screening}/withdraw-consent", results.withdraw_consent, methods=["POST"]
+)
 router.add_api_route(
     "/ats/screenings/{screening}/attempts/{attempt}", results.transcript, methods=["GET"]
 )
