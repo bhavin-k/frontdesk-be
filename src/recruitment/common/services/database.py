@@ -1,14 +1,16 @@
 """Access the shared Frontdesk schema for recruitment and screening."""
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from pydantic import SecretStr
 
 from recruitment.common.models.database import Connection
@@ -16,12 +18,25 @@ from recruitment.core.config import is_local_postgres_host
 from recruitment.core.errors import AppError
 
 RECRUITMENT_ROLE = "frontdesk_recruitment"
+CONNECT_TIMEOUT_SECONDS = 5
+# Ends a stuck query so its job fails and retries instead of holding a worker forever.
+STATEMENT_TIMEOUT_MS = 60_000
+CONNECTION_OPTIONS = (
+    f"-c search_path=frontdesk,public -c timezone=UTC -c statement_timeout={STATEMENT_TIMEOUT_MS}"
+)
 
 
 class SharedDatabase:
-    def __init__(self, url: SecretStr | None, *, local_docker: bool = False) -> None:
+    """Open a connection per transaction, or borrow one from a pool when given a size."""
+
+    def __init__(
+        self, url: SecretStr | None, *, local_docker: bool = False, pool_size: int | None = None
+    ) -> None:
         self.url = url
         self.local_docker = local_docker
+        self.pool_size = pool_size
+        self.pool: ConnectionPool[Connection] | None = None
+        self.pool_lock = Lock()
 
     @property
     def enabled(self) -> bool:
@@ -42,12 +57,7 @@ class SharedDatabase:
                 or address.fragment
             ):
                 raise AppError("PHASE2_DATABASE_CONFIG", "Check the local database settings.", 503)
-            with psycopg.connect(
-                dsn,
-                row_factory=dict_row,
-                connect_timeout=5,
-                options="-c search_path=frontdesk,public -c timezone=UTC",
-            ) as connection:
+            with self.connect(dsn) as connection:
                 yield connection
         except psycopg.IntegrityError:
             raise AppError("PHASE2_CONFLICT", "The shared records conflict.", 409) from None
@@ -55,6 +65,34 @@ class SharedDatabase:
             raise AppError(
                 "PHASE2_DATABASE_UNAVAILABLE", "The local database is unavailable.", 503
             ) from None
+
+    def connect(self, dsn: str) -> AbstractContextManager[Connection]:
+        if self.pool_size is None:
+            return psycopg.connect(
+                dsn,
+                row_factory=dict_row,
+                connect_timeout=CONNECT_TIMEOUT_SECONDS,
+                options=CONNECTION_OPTIONS,
+            )
+        with self.pool_lock:
+            if self.pool is None:
+                self.pool = ConnectionPool(
+                    dsn,
+                    kwargs={
+                        "row_factory": dict_row,
+                        "connect_timeout": CONNECT_TIMEOUT_SECONDS,
+                        "options": CONNECTION_OPTIONS,
+                    },
+                    min_size=1,
+                    max_size=self.pool_size,
+                    check=ConnectionPool.check_connection,
+                    open=True,
+                )
+        return self.pool.connection()
+
+    def close(self) -> None:
+        if self.pool is not None:
+            self.pool.close()
 
 
 def lock(connection: Connection, key: str) -> None:

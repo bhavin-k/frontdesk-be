@@ -36,7 +36,7 @@ The file workflow records validation, extraction, embedding, retrieval and gradi
 
 ```powershell
 docker compose --env-file .env.docker exec frontdesk-api python scripts/schema_status.py
-docker compose --env-file .env.docker logs -f phase2-worker screening-email-worker
+docker compose --env-file .env.docker logs -f intake-worker email-worker scheduler
 ```
 
 The database contains one shared application schema and a separate LangGraph checkpoint schema.

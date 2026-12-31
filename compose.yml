@@ -1,5 +1,13 @@
 name: recruitment-phase2
 
+# Workers touch this file every supervisor pass; a stale file means the process is stuck.
+x-worker-health: &worker-health
+  test: ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.path.getmtime('/tmp/frontdesk-worker.alive') > 30)"]
+  start_period: 60s
+  interval: 15s
+  timeout: 5s
+  retries: 3
+
 x-runtime: &runtime
   image: frontdesk-backend:local
   pull_policy: never
@@ -43,6 +51,15 @@ x-runtime: &runtime
     RECRUITMENT_LANGFUSE_PUBLIC_KEY: ${RECRUITMENT_LANGFUSE_PUBLIC_KEY:-}
     RECRUITMENT_LANGFUSE_SECRET_KEY: ${RECRUITMENT_LANGFUSE_SECRET_KEY:-}
     RECRUITMENT_LANGFUSE_BASE_URL: ${FRONTDESK_LANGFUSE_URL:-http://host.docker.internal:3000}
+    RECRUITMENT_WORKERS_INTAKE_MIN: ${RECRUITMENT_WORKERS_INTAKE_MIN:-1}
+    RECRUITMENT_WORKERS_INTAKE_MAX: ${RECRUITMENT_WORKERS_INTAKE_MAX:-4}
+    RECRUITMENT_WORKERS_TRANSCRIPT_MIN: ${RECRUITMENT_WORKERS_TRANSCRIPT_MIN:-1}
+    RECRUITMENT_WORKERS_TRANSCRIPT_MAX: ${RECRUITMENT_WORKERS_TRANSCRIPT_MAX:-2}
+    RECRUITMENT_WORKERS_EMAIL_IN_MIN: ${RECRUITMENT_WORKERS_EMAIL_IN_MIN:-1}
+    RECRUITMENT_WORKERS_EMAIL_IN_MAX: ${RECRUITMENT_WORKERS_EMAIL_IN_MAX:-3}
+    RECRUITMENT_WORKERS_EMAIL_OUT_MIN: ${RECRUITMENT_WORKERS_EMAIL_OUT_MIN:-1}
+    RECRUITMENT_WORKERS_EMAIL_OUT_MAX: ${RECRUITMENT_WORKERS_EMAIL_OUT_MAX:-3}
+    RECRUITMENT_WORKER_IDLE_SECONDS: ${RECRUITMENT_WORKER_IDLE_SECONDS:-60}
   volumes:
     - ${FRONTDESK_ASSET_DIR:-./.local/phase2-documents}:/app/.local/documents
     - ${FRONTDESK_RECORDINGS_DIR:-./voice_agent/var/recordings}:/app/.local/recordings:ro
@@ -198,9 +215,9 @@ services:
       timeout: 5s
       retries: 12
 
-  phase2-worker:
+  intake-worker:
     <<: *runtime
-    command: ["recruitment-phase2-worker", "--queue", "files"]
+    command: ["recruitment-phase2-worker", "--queues", "intake,transcript"]
     depends_on:
       frontdesk-api:
         condition: service_healthy
@@ -210,15 +227,31 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck: *worker-health
+    restart: unless-stopped
 
-  screening-email-worker:
+  email-worker:
     <<: *runtime
-    command: ["recruitment-phase2-worker", "--queue", "email"]
+    command: ["recruitment-phase2-worker", "--queues", "email_in,email_out"]
     depends_on:
       frontdesk-api:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck: *worker-health
+    restart: unless-stopped
+
+  # The only process that relays due jobs to Redis and schedules mailbox polls.
+  scheduler:
+    <<: *runtime
+    command: ["recruitment-phase2-worker", "--scheduler"]
+    depends_on:
+      frontdesk-api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck: *worker-health
+    restart: unless-stopped
 
   voice-agent:
     build:

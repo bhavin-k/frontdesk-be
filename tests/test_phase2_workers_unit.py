@@ -1,0 +1,129 @@
+"""Elastic consumer pools and lease renewal, without Redis or PostgreSQL."""
+
+import logging
+from contextlib import contextmanager
+from threading import Lock
+from time import monotonic, sleep
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from pydantic import ValidationError
+
+from recruitment.core.config import Settings
+from recruitment.core.errors import AppError
+from recruitment.modules.bulk_intake.services import worker as worker_module
+from recruitment.modules.bulk_intake.services.worker import JobWorker, Lease
+from recruitment.modules.workflow.services.elastic_pool import ElasticPool, PoolSize
+
+IDLE_SECONDS = 0.3
+JOB_SECONDS = 0.02
+
+
+def wait_for(condition, timeout=5.0, tick=None):
+    deadline = monotonic() + timeout
+    while not condition():
+        assert monotonic() < deadline, "condition not met in time"
+        if tick:
+            tick()
+        sleep(0.01)
+
+
+class Backlog:
+    """A queue of fake jobs that records how many ran at the same time."""
+
+    def __init__(self, jobs):
+        self.remaining, self.running, self.busiest = jobs, 0, 0
+        self.lock = Lock()
+
+    def step(self):
+        with self.lock:
+            if not self.remaining:
+                return False
+            self.remaining -= 1
+            self.running += 1
+            self.busiest = max(self.busiest, self.running)
+        sleep(JOB_SECONDS)
+        with self.lock:
+            self.running -= 1
+        return True
+
+    @contextmanager
+    def consumer(self, slot):
+        yield self.step
+
+
+def test_pool_scales_up_under_backlog_and_cools_down_to_its_minimum(caplog):
+    caplog.set_level(logging.INFO)
+    backlog = Backlog(60)
+    pool = ElasticPool(
+        "intake",
+        PoolSize(1, 4),
+        IDLE_SECONDS,
+        backlog.consumer,
+        lambda: backlog.remaining,
+        poll_seconds=0.01,
+    )
+    try:
+        wait_for(lambda: pool.threads == 4, tick=pool.scale)
+        wait_for(lambda: backlog.remaining == 0)
+        assert backlog.busiest == 4
+        wait_for(lambda: pool.threads == 1, tick=pool.scale)
+        for _ in range(int(IDLE_SECONDS / 0.01) * 2):
+            pool.scale()
+            sleep(0.01)
+        assert pool.threads == 1
+    finally:
+        pool.stop()
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(m.startswith("pool.scale_up queue=intake threads=4 ") for m in messages)
+    assert "pool.cool_down queue=intake threads=1" in messages
+    assert not any("threads=5" in m or "threads=0" in m for m in messages)
+
+
+def test_pool_replaces_a_consumer_that_crashed():
+    @contextmanager
+    def broken(slot):
+        def step():
+            raise RuntimeError("bug")
+
+        yield step
+
+    pool = ElasticPool(
+        "email_in", PoolSize(1, 2), IDLE_SECONDS, broken, lambda: 0, poll_seconds=0.01
+    )
+    try:
+        pool.scale()
+        wait_for(lambda: pool.threads == 0)
+        pool.scale()
+        assert pool.threads == 1
+    finally:
+        pool.stop()
+
+
+def test_lease_renewal_survives_a_transient_database_error(monkeypatch):
+    monkeypatch.setattr(worker_module, "RENEW_SECONDS", 0.01)
+    worker = JobWorker(None, None, None, None, None)
+    renewals = []
+    failures = [AppError("PHASE2_DATABASE_UNAVAILABLE", "The database is unavailable.", 503)]
+
+    @contextmanager
+    def owned(lease):
+        if failures:
+            raise failures.pop()
+        yield SimpleNamespace(execute=lambda *args: renewals.append(args))
+
+    monkeypatch.setattr(worker, "owned", owned)
+    with worker.heartbeat(Lease(uuid4(), uuid4(), uuid4(), {}, 1, 3)):
+        wait_for(lambda: len(renewals) >= 2)
+    assert not failures
+
+
+def test_worker_bounds_must_be_ordered():
+    with pytest.raises(ValidationError, match="RECRUITMENT_WORKERS_INTAKE_MIN exceeds its MAX"):
+        Settings(
+            _env_file=None,
+            auth_database_url="postgresql+psycopg://fixture@127.0.0.1/frontdesk_voice_test",
+            workers_intake_min=5,
+            workers_intake_max=2,
+        )

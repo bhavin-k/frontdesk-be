@@ -12,6 +12,9 @@ OPENAI_BASE_URL = "https://api.openai.com/v1"
 SARVAM_CHAT_BASE_URL = "https://api.sarvam.ai/v2"
 LLMAPIFormat = Literal["responses", "chat_completions"]
 LLMOutputMode = Literal["json_schema", "json_object", "text"]
+MAX_QUEUE_WORKERS = 16
+# Queues the Phase 2 worker consumes; the voice agent consumes dial and grade.
+PHASE2_QUEUES = ("intake", "transcript", "email_in", "email_out")
 
 
 def is_local_postgres_host(hostname: str | None, *, local_docker: bool = False) -> bool:
@@ -99,6 +102,16 @@ class Settings(BaseSettings):
     lease_seconds: int = 300
     max_job_attempts: int = 3
     worker_poll_seconds: float = 1.0
+    # Consumer threads per queue; each pool grows with its backlog and shrinks when idle.
+    workers_intake_min: int = Field(default=1, ge=0, le=MAX_QUEUE_WORKERS)
+    workers_intake_max: int = Field(default=4, ge=1, le=MAX_QUEUE_WORKERS)
+    workers_transcript_min: int = Field(default=1, ge=0, le=MAX_QUEUE_WORKERS)
+    workers_transcript_max: int = Field(default=2, ge=1, le=MAX_QUEUE_WORKERS)
+    workers_email_in_min: int = Field(default=1, ge=0, le=MAX_QUEUE_WORKERS)
+    workers_email_in_max: int = Field(default=3, ge=1, le=MAX_QUEUE_WORKERS)
+    workers_email_out_min: int = Field(default=1, ge=0, le=MAX_QUEUE_WORKERS)
+    workers_email_out_max: int = Field(default=3, ge=1, le=MAX_QUEUE_WORKERS)
+    worker_idle_seconds: float = Field(default=60, gt=0)
 
     @field_validator("screening_test_slot", mode="before")
     @classmethod
@@ -183,6 +196,20 @@ class Settings(BaseSettings):
         ):
             raise ValueError("Document converter requires a private HTTP(S) endpoint.")
         return self
+
+    @model_validator(mode="after")
+    def worker_bounds_are_ordered(self) -> "Settings":
+        for queue in PHASE2_QUEUES:
+            minimum, maximum = self.worker_bounds(queue)
+            if minimum > maximum:
+                raise ValueError(f"RECRUITMENT_WORKERS_{queue.upper()}_MIN exceeds its MAX.")
+        return self
+
+    def worker_bounds(self, queue: str) -> tuple[int, int]:
+        """Read RECRUITMENT_WORKERS_<QUEUE>_MIN and _MAX for a Phase 2 queue."""
+        return int(getattr(self, f"workers_{queue}_min")), int(
+            getattr(self, f"workers_{queue}_max")
+        )
 
     def llm_api(self) -> LLMAPIFormat:
         if self.llm_api_format != "auto":

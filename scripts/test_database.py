@@ -14,8 +14,10 @@ import psycopg
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "pgvector/pgvector:0.8.7-pg16-bookworm"
+REDIS_IMAGE = "redis:8-alpine"
 PROJECT = hashlib.sha256(str(ROOT).encode()).hexdigest()[:10]
 NAME = f"frontdesk-phase2-test-{PROJECT}"
+REDIS_NAME = f"frontdesk-phase2-test-redis-{PROJECT}"
 STATE = ROOT / ".local" / "test-database.json"
 
 
@@ -58,6 +60,20 @@ def start() -> None:
         "/var/lib/postgresql/data",
         IMAGE,
     )
+    docker(
+        "run",
+        "--detach",
+        "--name",
+        REDIS_NAME,
+        "--label",
+        f"recruitment.project={PROJECT}",
+        "--label",
+        "recruitment.purpose=phase2-tests",
+        "--publish",
+        "127.0.0.1::6379",
+        REDIS_IMAGE,
+    )
+    redis_port = docker("port", REDIS_NAME, "6379/tcp").splitlines()[0].rsplit(":", 1)[1]
     port = docker("port", NAME, "5432/tcp").splitlines()[0].rsplit(":", 1)[1]
     suffix = f"@127.0.0.1:{port}/frontdesk_phase2_test"
     admin_url = f"postgresql://frontdesk_owner:{quote(admin_password)}{suffix}"
@@ -83,6 +99,7 @@ def start() -> None:
         "RECRUITMENT_AUTH_DATABASE_URL": f"postgresql+psycopg://recruitment_auth:{auth_password}{suffix}",
         "RECRUITMENT_PHASE2_DATABASE_URL": f"postgresql://frontdesk_recruitment:{worker_password}{suffix}",
         "RECRUITMENT_AUTH_SIGNING_KEY": secrets.token_urlsafe(36),
+        "FRONTDESK_TEST_REDIS_URL": f"redis://127.0.0.1:{redis_port}/0",
     }
     subprocess.run(
         [os.sys.executable, str(ROOT / "scripts/bootstrap_docker_database.py")],
@@ -109,13 +126,21 @@ def stop() -> None:
     state = json.loads(STATE.read_text("utf-8"))
     if state["container"] != NAME:
         raise RuntimeError("Refusing to stop an unrelated container.")
-    label = docker("inspect", "--format", '{{index .Config.Labels "recruitment.project"}}', NAME)
-    if label != PROJECT:
-        raise RuntimeError("Refusing to remove a container without this project's ownership label.")
-    docker("rm", "--force", NAME)
+    names = [NAME]
+    if "FRONTDESK_TEST_REDIS_URL" in state["environment"]:
+        names.append(REDIS_NAME)
+    for name in names:
+        label = docker(
+            "inspect", "--format", '{{index .Config.Labels "recruitment.project"}}', name
+        )
+        if label != PROJECT:
+            raise RuntimeError(
+                "Refusing to remove a container without this project's ownership label."
+            )
+    docker("rm", "--force", *names)
     STATE.unlink()
     (STATE.parent / "postgres.env").unlink(missing_ok=True)
-    print("Only the disposable project test container was removed.")
+    print("Only the disposable project test containers were removed.")
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ dependencies = [
     "redis==8.2.1",
     "langgraph==1.3.3",
     "langgraph-checkpoint-postgres==3.3.0",
+    "psycopg-pool==3.3.4",
 ]
 
 [project.scripts]

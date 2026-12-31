@@ -40,6 +40,30 @@ In production the API, workers and voice agent refuse to start when a provider i
 - The API trusts `X-Frontdesk-Client-IP` only with the matching `X-Frontdesk-Proxy-Secret`. The web app takes the last `X-Forwarded-For` entry, so run it behind one reverse proxy that appends that header (for example nginx `proxy_add_x_forwarded_for`).
 - A refresh token stays valid for 30 seconds after rotation and parallel refreshes receive the same new pair.
 
+## Workers
+
+Jobs live in PostgreSQL; Redis streams only carry pointers to them. Six queues keep slow work from delaying calls:
+
+| Queue | Jobs | Consumer |
+| --- | --- | --- |
+| `intake` | JD indexing, CV matching | `intake-worker` |
+| `transcript` | call transcript timing | `intake-worker` |
+| `email_in` | mailbox polling and inbound email | `email-worker` |
+| `email_out` | outreach, follow-ups and reminders | `email-worker` |
+| `dial` | dialing and call reconciliation | `voice-agent` |
+| `grade` | screening grades | `voice-agent` |
+
+- The `scheduler` service relays due jobs to every queue and schedules mailbox polls. Only the process holding the Redis leader lock does this, so a second scheduler is a hot standby that takes over within 15 seconds.
+- Each queue runs between a minimum and maximum of consumer threads. A thread is added while more entries wait than the running threads hold (`pool.scale_up queue=intake threads=3`), and a thread idle for `RECRUITMENT_WORKER_IDLE_SECONDS` retires down to the minimum (`pool.cool_down queue=intake threads=1`). Set the limits with `RECRUITMENT_WORKERS_<QUEUE>_MIN` and `_MAX` (defaults: intake 1–4, transcript 1–2, email_in 1–3, email_out 1–3).
+- Each process allows 4 concurrent Sarvam calls and 4 concurrent Composio calls, whatever its thread count.
+- An entry that cannot run (malformed, or failing with an unexpected error) is logged, moved to `<stream>:dead` and acknowledged. A database or Redis outage leaves it pending for redelivery.
+
+```powershell
+docker compose --env-file .env.docker logs -f intake-worker email-worker scheduler
+```
+
+Upgrading from `phase2-worker` and `screening-email-worker`: run `docker compose --env-file .env.docker up -d --build --remove-orphans`. The scheduler relays every queued job from the database to the new queues, so entries left in the old `files`, `email` and `screening` streams are not needed and can be deleted.
+
 ## Database
 
 The single local PostgreSQL database contains 26 application tables in `frontdesk` and four LangGraph checkpoint tables in `ats_checkpoints`. The `public` namespace contains PostgreSQL extension objects.

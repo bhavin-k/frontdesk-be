@@ -12,6 +12,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 from zipfile import BadZipFile
 
+import psycopg
 from langfuse import Langfuse
 from psycopg.types.json import Jsonb
 
@@ -68,6 +69,7 @@ JOB_TYPES = (
     "process_email",
 )
 LEASE_SECONDS = 300
+RENEW_SECONDS = LEASE_SECONDS / 3
 TIMING_POLL_SECONDS = 15
 TIMING_TIMEOUT_SECONDS = 900
 FILE_REJECTIONS = {
@@ -208,7 +210,7 @@ class JobWorker:
         stop = Event()
 
         def renew() -> None:
-            while not stop.wait(LEASE_SECONDS / 3):
+            while not stop.wait(RENEW_SECONDS):
                 try:
                     with self.owned(lease) as connection:
                         connection.execute(
@@ -216,8 +218,15 @@ class JobWorker:
                                now()+%s * interval '1 second' WHERE tenant_id=%s AND id=%s""",
                             (LEASE_SECONDS, lease.tenant, lease.id),
                         )
-                except (LeaseLost, AppError):
+                except LeaseLost:
                     return
+                except (AppError, psycopg.Error) as error:
+                    # The lease outlives two missed renewals, so a database blip must not end them.
+                    logger.warning(
+                        "phase2.lease_renewal_failed job_id=%s error=%s",
+                        lease.id,
+                        type(error).__name__,
+                    )
 
         thread = Thread(target=renew, daemon=True)
         thread.start()

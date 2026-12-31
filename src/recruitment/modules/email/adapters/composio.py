@@ -3,6 +3,7 @@
 from base64 import urlsafe_b64encode
 from email.message import EmailMessage
 from re import fullmatch
+from threading import BoundedSemaphore
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -20,6 +21,9 @@ TEST_MAILBOX_ADDRESS = "screening-test@frontdesk.invalid"
 # A 4xx means the provider did nothing, so a send can be repeated; other failures may have sent.
 REJECTED = "COMPOSIO_REJECTED"
 RETRY_LATER = {408, 429}
+# Caps Composio calls per process so scaled-up email workers stay inside its rate limit.
+MAX_CONCURRENT_REQUESTS = 4
+REQUEST_SLOTS = BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
 
 
 def mailer(settings: Settings) -> "ComposioMailbox":
@@ -39,7 +43,7 @@ class ComposioMailbox:
                 "COMPOSIO_NOT_CONFIGURED", "Ask an administrator to configure Composio.", 503
             )
         try:
-            with httpx.Client(timeout=25, follow_redirects=False) as client:
+            with REQUEST_SLOTS, httpx.Client(timeout=25, follow_redirects=False) as client:
                 response = client.request(
                     method,
                     COMPOSIO_API + path,

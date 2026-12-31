@@ -2,6 +2,7 @@
 
 import json
 import logging
+from threading import BoundedSemaphore
 from typing import Any
 
 import httpx
@@ -20,6 +21,9 @@ FLASH = "glm5.3-flash"
 GRADER = "glm5.3"
 DECISION_THRESHOLD = 0.9
 GUARD_PAGE_WINDOW = 8
+# Caps model calls per process so a scaled-up worker pool stays inside Sarvam's rate limit.
+MAX_CONCURRENT_REQUESTS = 4
+REQUEST_SLOTS = BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
 logger = logging.getLogger(__name__)
 
 GUARD_QUESTIONS: dict[str, Any] = {
@@ -57,7 +61,10 @@ class SarvamDocuments:
         if not self.api_key:
             raise ProviderError("SARVAM_NOT_CONFIGURED", retryable=True)
         try:
-            with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
+            with (
+                REQUEST_SLOTS,
+                httpx.Client(timeout=self.timeout, follow_redirects=False) as client,
+            ):
                 response = client.post(
                     f"{SARVAM_API}/{endpoint}",
                     headers={"api-subscription-key": self.api_key},

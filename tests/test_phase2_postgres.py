@@ -998,8 +998,9 @@ def test_ats_moves_from_upload_through_invite_and_booking(
 
     def work(queue):
         if dispatch:
-            dispatch.publish_due(queue)
-            assert dispatch.consume(queue, worker.run_once)
+            queues = ("email_in", "email_out") if queue == "email" else ("intake",)
+            dispatch.publish_due(*queues)
+            assert any(dispatch.consume(name, worker.run_once) for name in queues)
         else:
             with database.transaction() as connection:
                 queued = connection.execute(
@@ -1466,8 +1467,8 @@ def test_ats_moves_from_upload_through_invite_and_booking(
                 consumed.append((tenant_id, job_id))
                 return True
 
-            dispatch.publish_due("screening")
-            assert dispatch.consume("screening", inspect_job)
+            dispatch.publish_due("dial")
+            assert dispatch.consume("dial", inspect_job)
             assert consumed == [(owner.tenant_id, dial["id"])]
             with database.transaction() as connection:
                 connection.execute(

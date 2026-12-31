@@ -37,9 +37,16 @@ class Phase2:
 
     @classmethod
     def configured(
-        cls, settings: Settings, scanner: MalwareScanner, converter: DocumentConverter
+        cls,
+        settings: Settings,
+        scanner: MalwareScanner,
+        converter: DocumentConverter,
+        *,
+        pool_size: int | None = None,
     ) -> "Phase2":
-        database = SharedDatabase(settings.phase2_database_url, local_docker=settings.local_docker)
+        database = SharedDatabase(
+            settings.phase2_database_url, local_docker=settings.local_docker, pool_size=pool_size
+        )
         storage = LocalAssets(settings.phase2_asset_dir)
         sarvam = SarvamDocuments(
             settings.sarvam_api_key.get_secret_value() if settings.sarvam_api_key else None,
