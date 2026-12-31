@@ -27,6 +27,9 @@ def member_role(
 
 @router.post("", response_model=TenantRead, status_code=201)
 def create_tenant(payload: TenantCreate, actor: Actor, services: Services) -> dict[str, Any]:
+    services.accounts.require_verified(
+        actor.user_id, "Verify your email address before creating a workspace."
+    )
     return services.tenants.create(actor, payload.name)
 
 
@@ -44,6 +47,9 @@ def members(tenant_id: UUID, actor: Actor, services: Services) -> list[dict[str,
 def add_member(
     tenant_id: UUID, payload: MemberCreate, actor: Actor, services: Services
 ) -> dict[str, Any]:
+    services.accounts.require_verified(
+        payload.user_id, "This person must verify their email address before joining."
+    )
     return services.tenants.add_member(actor, tenant_id, payload.user_id)
 
 

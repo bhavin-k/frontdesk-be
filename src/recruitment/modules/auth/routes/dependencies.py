@@ -1,3 +1,5 @@
+import hmac
+from ipaddress import ip_address
 from typing import Annotated
 from uuid import UUID
 
@@ -35,3 +37,28 @@ def principal(services: Services, token: SessionToken, request: Request) -> Prin
 
 
 Actor = Annotated[Principal, Depends(principal)]
+
+
+# The web app sends the browser's address with the shared proxy secret. Without the secret the
+# header is ignored, so a caller cannot pick its own rate-limit bucket.
+CLIENT_HEADER = "x-frontdesk-client-ip"
+PROXY_SECRET_HEADER = "x-frontdesk-proxy-secret"
+
+
+def client_address(request: Request, services: Services) -> str | None:
+    secret = services.auth.settings.proxy_secret
+    stated = request.headers.get(CLIENT_HEADER, "").strip()
+    presented = request.headers.get(PROXY_SECRET_HEADER, "")
+    if (
+        stated
+        and secret
+        and hmac.compare_digest(presented.encode(), secret.get_secret_value().encode())
+    ):
+        try:
+            return str(ip_address(stated))
+        except ValueError:
+            return None
+    return request.client.host if request.client else None
+
+
+ClientAddress = Annotated[str | None, Depends(client_address)]

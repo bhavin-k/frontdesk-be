@@ -27,8 +27,18 @@ Set these in the production `.env.docker`, then run `docker compose --env-file .
 - `COMPOSIO_OUTLOOK_AUTH_CONFIG_ID` and `COMPOSIO_OUTLOOK_SHARED_AUTH_CONFIG_ID` for Outlook
 - `APP_BASE_URL=https://<production domain>`
 - `VOICE_AGENT_MODE=live` with the Plivo settings
+- `FRONTDESK_PLATFORM_COMPOSIO_ACCOUNT_ID`, `FRONTDESK_PLATFORM_COMPOSIO_USER_ID` and `FRONTDESK_PLATFORM_COMPOSIO_PROVIDER` for the one platform mailbox that sends signup codes and password reset links. Connect it once with `docker compose run --rm frontdesk-api python scripts/connect_platform_mailbox.py link`, then `verify --account <id>`; the script prints the values.
+- `FRONTDESK_PROXY_SECRET` (32+ characters), the same value in the backend and frontend `.env.docker`. The web app sends the browser address with it so sign-in limits apply per address.
 
-In production the API, workers and voice agent refuse to start when a provider is fake, the Composio key or webhook secret is missing, or the app URL is not HTTPS.
+In production the API, workers and voice agent refuse to start when a provider is fake, the Composio key or webhook secret is missing, the platform mailbox or proxy secret is missing, or the app URL is not HTTPS.
+
+### Sign-in protection
+
+- New accounts confirm their email with a 6-digit code (10 minutes, 5 guesses, at most 5 codes per email per hour). Unverified accounts are sent back to the code step when they sign in.
+- Password reset links are single use, expire after 30 minutes and sign the account out everywhere.
+- Only failed sign-ins count: 10 per email and browser address, 50 per address and 100 per email in 15 minutes. Each address may create 5 accounts per hour.
+- The API trusts `X-Frontdesk-Client-IP` only with the matching `X-Frontdesk-Proxy-Secret`. The web app takes the last `X-Forwarded-For` entry, so run it behind one reverse proxy that appends that header (for example nginx `proxy_add_x_forwarded_for`).
+- A refresh token stays valid for 30 seconds after rotation and parallel refreshes receive the same new pair.
 
 ## Database
 

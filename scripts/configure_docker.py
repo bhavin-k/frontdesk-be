@@ -139,6 +139,7 @@ def main() -> None:
         }:
             del settings[field]
     settings.setdefault("FRONTDESK_AUTH_SIGNING_KEY", secrets.token_urlsafe(32))
+    settings.setdefault("FRONTDESK_PROXY_SECRET", secrets.token_urlsafe(32))
     settings.pop("FRONTDESK_POSTGRES_PASSWORD_URL", None)
     settings.setdefault("POSTGRES_DB", "frontdesk_voice_dev")
     settings.setdefault("APP_BASE_URL", "http://127.0.0.1:3100")
@@ -186,6 +187,7 @@ def main() -> None:
     for field in ("BETTER_AUTH_SECRET", "RECRUITMENT_AUTH_DATABASE_URL"):
         frontend_settings.pop(field, None)
     frontend_settings["APP_BASE_URL"] = settings["APP_BASE_URL"]
+    frontend_settings["FRONTDESK_PROXY_SECRET"] = settings["FRONTDESK_PROXY_SECRET"]
     copy_options(
         frontend_settings, settings, ("FRONTDESK_DOCKER_NETWORK", "FRONTDESK_PROVIDER_MODE")
     )

@@ -64,6 +64,12 @@ class Settings(BaseSettings):
     composio_webhook_secret: SecretStr | None = None
     composio_outlook_auth_config_id: str = ""
     composio_outlook_shared_auth_config_id: str = ""
+    # The one platform-owned mailbox that sends account email (verification, password reset).
+    platform_composio_account_id: str = ""
+    platform_composio_user_id: str = ""
+    platform_composio_provider: Literal["gmail", "outlook"] = "gmail"
+    # Shared with the web app; only requests carrying it may state the browser's address.
+    proxy_secret: SecretStr | None = None
     screening_link_secret: SecretStr | None = None
     ats_dial_enabled: bool = False
     screening_test_application_id: str = ""
@@ -144,6 +150,14 @@ class Settings(BaseSettings):
             self.composio_api_key and self.composio_webhook_secret
         ):
             raise ValueError("Production requires the Composio API key and webhook secret.")
+        if self.environment == "production" and not (
+            self.platform_composio_account_id and self.platform_composio_user_id
+        ):
+            raise ValueError("Production requires the platform Composio mailbox for account email.")
+        if self.environment == "production" and not (
+            self.proxy_secret and len(self.proxy_secret.get_secret_value()) >= 32
+        ):
+            raise ValueError("Production requires a proxy secret of at least 32 characters.")
         if self.llm_api() == "responses" and self.llm_output_mode != "json_schema":
             raise ValueError(
                 "Responses requires json_schema output; use chat_completions otherwise"

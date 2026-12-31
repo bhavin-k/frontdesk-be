@@ -8,6 +8,7 @@ for module in (
     "recruitment.common.models.tenant",
     "recruitment.common.models.tenant_member",
     "recruitment.modules.auth.models.auth_session",
+    "recruitment.modules.auth.models.auth_token",
     "recruitment.modules.auth.models.login_attempt",
     "recruitment.modules.auth.models.user",
 ):

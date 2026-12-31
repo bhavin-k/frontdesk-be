@@ -25,7 +25,9 @@ from recruitment.core.errors import AppError, ProviderError
 from recruitment.core.logging import configure_provider_logging
 from recruitment.modules.ats.routes import router as ats_router
 from recruitment.modules.auth.routes import auth
+from recruitment.modules.auth.services.accounts import AccountService
 from recruitment.modules.auth.services.auth import AuthService
+from recruitment.modules.auth.services.platform_mail import PlatformMail
 from recruitment.modules.bulk_intake.routes import router as bulk_router
 from recruitment.modules.company.routes import tenants
 from recruitment.modules.company.services.tenancy import TenancyService
@@ -89,7 +91,10 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
     db = Database(settings)
     providers = providers or Providers.from_settings(settings)
     tenancy = TenancyService(db)
-    services = Container(AuthService(db, settings), tenancy)
+    authentication = AuthService(db, settings)
+    services = Container(
+        authentication, tenancy, AccountService(authentication, PlatformMail(settings))
+    )
     phase2 = Phase2.configured(settings, providers.scanner, providers.converter)
 
     @asynccontextmanager

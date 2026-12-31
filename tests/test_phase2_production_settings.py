@@ -1,3 +1,5 @@
+import os
+
 import pytest
 from pydantic import ValidationError
 
@@ -11,7 +13,18 @@ PRODUCTION = {
     "composio_api_key": "fictional-composio-key",
     "composio_webhook_secret": "fictional-webhook-secret",
     "public_app_url": "https://frontdesk.example.com",
+    "platform_composio_account_id": "ca_fictional",
+    "platform_composio_user_id": "frontdesk-platform",
+    "proxy_secret": "fictional-proxy-secret-0123456789abcdef",
 }
+
+
+@pytest.fixture(autouse=True)
+def isolated_environment(monkeypatch):
+    # The integration database environment must not leak into these settings.
+    for key in list(os.environ):
+        if key.startswith("RECRUITMENT_"):
+            monkeypatch.delenv(key)
 
 
 def settings(**overrides: object) -> Settings:
@@ -32,6 +45,10 @@ def test_production_accepts_live_configured_providers():
         ({"composio_webhook_secret": None}, "webhook secret"),
         ({"public_app_url": "http://frontdesk.example.com"}, "requires HTTPS"),
         ({"public_app_url": "http://localhost:3100"}, "requires HTTPS"),
+        ({"platform_composio_account_id": ""}, "platform Composio mailbox"),
+        ({"platform_composio_user_id": ""}, "platform Composio mailbox"),
+        ({"proxy_secret": None}, "proxy secret"),
+        ({"proxy_secret": "short"}, "proxy secret"),
     ],
 )
 def test_production_refuses_fake_or_unconfigured_providers(overrides, message):

@@ -1,12 +1,14 @@
 import hashlib
+import hmac
 import secrets
+from base64 import urlsafe_b64encode
 from dataclasses import dataclass
 from datetime import timedelta
 from unicodedata import normalize
 from uuid import UUID
 
 from pwdlib import PasswordHash
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -18,7 +20,45 @@ from recruitment.core.time import utcnow
 from recruitment.modules.auth.models.auth_session import AuthSession
 from recruitment.modules.auth.models.login_attempt import LoginAttempt
 from recruitment.modules.auth.models.user import User
-from recruitment.modules.auth.services.tokens import ACCESS_SECONDS, REFRESH_SECONDS, claims, issue
+from recruitment.modules.auth.services.tokens import (
+    ACCESS_SECONDS,
+    REFRESH_SECONDS,
+    claims,
+    issue,
+    signing_key,
+)
+
+LOGIN_WINDOW = timedelta(minutes=15)
+# Failed sign-ins from one address across emails, and for one email across addresses. The
+# per-email ceiling bounds guessing from many addresses without one address locking a user out.
+CLIENT_LOGIN_LIMIT = 50
+EMAIL_LOGIN_LIMIT = 100
+SIGNUP_WINDOW = timedelta(hours=1)
+SIGNUP_LIMIT = 5
+REFRESH_GRACE = timedelta(seconds=30)
+
+
+def digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def client_digest(client: str | None) -> str:
+    return digest("client:" + (client or "unknown"))
+
+
+def attempts(session: Session, kind: str, client: str, since: timedelta) -> int:
+    return (
+        session.scalar(
+            select(func.count())
+            .select_from(LoginAttempt)
+            .where(
+                LoginAttempt.kind == kind,
+                LoginAttempt.client_hash == client,
+                LoginAttempt.created_at > utcnow() - since,
+            )
+        )
+        or 0
+    )
 
 
 @dataclass(frozen=True)
@@ -33,11 +73,22 @@ class AuthService:
         self.hasher = PasswordHash.recommended()
         self.dummy_hash = self.hasher.hash(secrets.token_urlsafe(32))
 
-    def register(self, email: str, password: str, name: str = "") -> UUID:
+    def register(
+        self, email: str, password: str, name: str = "", client: str | None = None
+    ) -> UUID:
+        email = email.strip().casefold()
+        origin = client_digest(client)
+        with self.db.transaction(self.db.auth) as session:
+            advisory_lock(session, f"signup:{origin}")
+            if attempts(session, "signup", origin, SIGNUP_WINDOW) >= SIGNUP_LIMIT:
+                raise AppError("RATE_LIMITED", "Try creating an account again later.", 429)
+            session.add(
+                LoginAttempt(kind="signup", identity_hash=digest(email), client_hash=origin)
+            )
         try:
             with self.db.transaction(self.db.auth) as session:
                 user = User(
-                    email=email.strip().casefold(),
+                    email=email,
                     password_hash=self.hasher.hash(password),
                     name=name.strip(),
                 )
@@ -49,8 +100,9 @@ class AuthService:
                 "ACCOUNT_CONFLICT", "An account cannot be created with these details.", 409
             ) from exc
 
-    def login(self, email: str, password: str) -> tuple[str, str]:
-        identity = hashlib.sha256(email.strip().casefold().encode()).hexdigest()
+    def login(self, email: str, password: str, client: str | None = None) -> tuple[str, str]:
+        email = email.strip().casefold()
+        identity, origin = digest(email), client_digest(client)
         error: AppError | None = None
         tokens: tuple[str, str] | None = None
         with self.db.transaction(self.db.auth) as session:
@@ -59,26 +111,35 @@ class AuthService:
             session.execute(
                 delete(LoginAttempt).where(LoginAttempt.created_at < now - timedelta(days=1))
             )
-            count = (
-                session.scalar(
-                    select(func.count())
-                    .select_from(LoginAttempt)
-                    .where(
-                        LoginAttempt.identity_hash == identity,
-                        LoginAttempt.created_at > now - timedelta(minutes=15),
-                    )
+            pair, from_client, for_email = session.execute(
+                select(
+                    func.count().filter(
+                        LoginAttempt.identity_hash == identity, LoginAttempt.client_hash == origin
+                    ),
+                    func.count().filter(LoginAttempt.client_hash == origin),
+                    func.count().filter(LoginAttempt.identity_hash == identity),
+                ).where(
+                    LoginAttempt.kind == "login",
+                    LoginAttempt.created_at > now - LOGIN_WINDOW,
+                    or_(LoginAttempt.identity_hash == identity, LoginAttempt.client_hash == origin),
                 )
-                or 0
-            )
-            if count >= self.settings.login_attempt_limit:
+            ).one()
+            if (
+                pair >= self.settings.login_attempt_limit
+                or from_client >= CLIENT_LOGIN_LIMIT
+                or for_email >= EMAIL_LOGIN_LIMIT
+            ):
                 error = AppError("RATE_LIMITED", "Try signing in again later.", 429)
             else:
-                session.add(LoginAttempt(identity_hash=identity))
-                user = session.scalar(select(User).where(User.email == email.strip().casefold()))
+                user = session.scalar(select(User).where(User.email == email))
                 stored = user.password_hash if user and user.password_hash else self.dummy_hash
                 valid = self.verify_password(password, stored)
                 if not user or not user.password_hash or not valid:
+                    session.add(LoginAttempt(identity_hash=identity, client_hash=origin))
                     error = AppError("INVALID_CREDENTIALS", "Email or password is incorrect.", 401)
+                elif not user.email_verified:
+                    # Only a correct password reveals the account; the code step follows.
+                    error = AppError("EMAIL_UNVERIFIED", "Enter the code we emailed you.", 403)
                 else:
                     if not stored.startswith("$"):
                         user.password_hash = self.hasher.hash(password)
@@ -122,7 +183,7 @@ class AuthService:
         refresh = secrets.token_urlsafe(48)
         record = AuthSession(
             user_id=user_id,
-            token_hash=hashlib.sha256(refresh.encode()).hexdigest(),
+            token_hash=digest(refresh),
             expires_at=now + timedelta(seconds=REFRESH_SECONDS),
         )
         session.add(record)
@@ -137,21 +198,37 @@ class AuthService:
             {"sub": str(record.user_id), "sid": str(record.id)},
         )
 
+    def successor(self, token: str) -> str:
+        key = signing_key(self.settings).encode()
+        mac = hmac.digest(key, b"refresh:" + token.encode(), "sha256")
+        return urlsafe_b64encode(mac).rstrip(b"=").decode()
+
     def refresh(self, token: str) -> tuple[str, str]:
+        presented, rotated = digest(token), self.successor(token)
+        now = utcnow()
         with self.db.transaction(self.db.auth) as session:
             record = session.scalar(
                 select(AuthSession)
                 .where(
-                    AuthSession.token_hash == hashlib.sha256(token.encode()).hexdigest(),
+                    or_(
+                        AuthSession.token_hash == presented,
+                        and_(
+                            AuthSession.previous_token_hash == presented,
+                            AuthSession.rotated_at > now - REFRESH_GRACE,
+                        ),
+                    ),
                     AuthSession.revoked_at.is_(None),
-                    AuthSession.expires_at > utcnow(),
+                    AuthSession.expires_at > now,
                 )
                 .with_for_update()
             )
             if not record:
                 raise AppError("UNAUTHENTICATED", "Sign in to continue.", 401)
-            rotated = secrets.token_urlsafe(48)
-            record.token_hash = hashlib.sha256(rotated.encode()).hexdigest()
+            # Rotation is derived from the presented token, so parallel refreshes that lost the
+            # race still receive the same new pair instead of signing the user out.
+            if record.token_hash == presented:
+                record.previous_token_hash, record.rotated_at = presented, now
+                record.token_hash = digest(rotated)
             return self.access_token(record), rotated
 
     def authenticate(self, token: str) -> Principal:
