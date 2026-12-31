@@ -15,19 +15,23 @@ from psycopg import conninfo, sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import SecretStr
+from sim.fixtures import OUTLOOK_METADATA_BYTES, FakeComposio
 from test_phase2_unit import employment, facts
 
 from recruitment.common.models.contracts import Page
 from recruitment.common.models.pagination import PageQuery
 from recruitment.common.services.database import LocalAssets, SharedDatabase
 from recruitment.common.services.sarvam import SarvamDocuments
+from recruitment.common.services.sqlalchemy_database import Database
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.ats.schemas.pipeline import PipelineQuery
 from recruitment.modules.ats.services.insights import snapshot
 from recruitment.modules.ats.services.pipeline import application_details, pipeline
+from recruitment.modules.auth.services.auth import Principal
 from recruitment.modules.bulk_intake.models.archive import document, impact
 from recruitment.modules.bulk_intake.models.catalog import cv_revision, list_cvs
+from recruitment.modules.bulk_intake.models.records import enqueue
 from recruitment.modules.bulk_intake.models.summary import intake_metrics
 from recruitment.modules.bulk_intake.schemas.archive import DeleteConfirmation
 from recruitment.modules.bulk_intake.schemas.batch import (
@@ -44,6 +48,7 @@ from recruitment.modules.bulk_intake.services.details import save_details
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.bulk_intake.services.job_tracing import trace_job, trace_recruiter_action
 from recruitment.modules.bulk_intake.services.worker import JobWorker
+from recruitment.modules.company.services.tenancy import TenancyService
 from recruitment.modules.cv_matching.adapters.embeddings import (
     EMBEDDING_VERSION,
     NATIVE_DIMENSIONS,
@@ -94,7 +99,7 @@ from recruitment.modules.screening.schemas.outreach import BookScreening
 from recruitment.modules.screening.schemas.question_sets import QuestionSetInput
 from recruitment.modules.screening.services import screening_mail_jobs
 from recruitment.modules.screening.services.booking import book, preview
-from recruitment.modules.screening.services.booking_tokens import booking_token
+from recruitment.modules.screening.services.booking_tokens import IST, booking_token
 from recruitment.modules.screening.services.conversation_context import ConversationSummary
 from recruitment.modules.screening.services.outreach import (
     active_mailbox,
@@ -227,6 +232,7 @@ def database():
         connection.execute((ROOT / "database/frontdesk/009_remove_better_auth.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/011_question_bank_revision.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/012_hr_review.sql").read_text())
+        connection.execute((ROOT / "database/frontdesk/014_intake_reliability.sql").read_text())
         connection.execute("CREATE SCHEMA IF NOT EXISTS ats_checkpoints")
         connection.execute("GRANT USAGE ON SCHEMA ats_checkpoints TO frontdesk_recruitment")
         with psycopg.connect(
@@ -2568,3 +2574,417 @@ def test_catalogue_retrieval_and_grading_limits(database, tmp_path):
         assert target in {jd for _, jd, _ in finalists}
         finalist_count += len(finalists)
     assert finalist_count == 500
+
+
+class CleanScanner:
+    def scan(self, content):
+        assert content
+
+
+class CVFacts(Documents):
+    """Return the facts registered for each uploaded CV body."""
+
+    sarvam = None
+
+    def __init__(self):
+        self.cvs = {}
+
+    def read(self, content, mime_type, kind):
+        name, cv_email = self.cvs[content]
+        document = facts(
+            name=name,
+            email=cv_email,
+            phone="+91 98765 43210",
+            employment=[employment("2021-01", "2024-01")],
+        )
+        return document, [Page(number=1, text=f"{name}\n{cv_email}\nBuilt REST APIs")]
+
+
+class MailIntake:
+    """Drive email intake through the Composio HTTP stand-in.
+
+    Without a model, CVs return registered facts and every email classifies as an application.
+    """
+
+    def __init__(self, database, tmp_path, monkeypatch, provider="gmail", sarvam=None):
+        from recruitment.modules.document_processing.services.processor import DocumentProcessor
+        from recruitment.modules.email.services import intake_graph
+
+        self.database, self.owner, self.provider = database, tenant(), provider
+        self.settings = Settings.model_construct(
+            composio_mode="live", composio_api_key=SecretStr("fictional-composio-key")
+        )
+        self.mail = FakeComposio("hr@example.com")
+        self.mail.install(monkeypatch)
+        save_mailbox(
+            database,
+            self.owner,
+            "hr@example.com",
+            f"ca_{uuid4().hex}",
+            user_id(self.owner),
+            provider,
+        )
+        with database.transaction() as connection:
+            self.mailbox = active_mailbox(connection, self.owner.tenant_id)["id"]
+        if sarvam is None:
+            self.documents = CVFacts()
+            monkeypatch.setattr(intake_graph, "classify_email", lambda *_: "application")
+        else:
+            self.documents = DocumentProcessor(sarvam, CleanScanner(), None)
+        self.worker = JobWorker(
+            database,
+            LocalAssets(tmp_path),
+            self.documents,
+            Embeddings(),
+            Matcher(database, sarvam or Decisions(None, 1), Embeddings()),
+            settings=self.settings,
+        )
+
+    def deliver(self, sender, subject, body, files):
+        message = uuid4().hex
+        getattr(self.mail, f"deliver_{self.provider}")(message, sender, subject, body, files)
+        with self.database.transaction() as connection:
+            enqueue(
+                connection,
+                self.owner.tenant_id,
+                "process_email",
+                f"{self.provider}:{self.mailbox}:{message}",
+                {
+                    "action": "record_screening_reply",
+                    "mailbox": str(self.mailbox),
+                    "provider_message": message,
+                },
+            )
+        return message
+
+    def send(self, sender, name, cv_email):
+        content = uuid4().bytes
+        self.documents.cvs[content] = (name, cv_email)
+        return self.deliver(sender, "Application", "", {"cv.pdf": content})
+
+    def drain(self):
+        while self.worker.run_once(self.owner.tenant_id):
+            pass
+
+    def receive(self, sender, name, cv_email):
+        message = self.send(sender, name, cv_email)
+        self.drain()
+        return self.asset(message)
+
+    def asset(self, message):
+        with self.database.transaction() as connection:
+            return connection.execute(
+                """SELECT a.id,a.byte_length,a.metadata FROM frontdesk.assets a
+                   JOIN frontdesk.email_messages m
+                     ON (m.tenant_id,m.id)=(a.tenant_id,a.source_message_id)
+                   WHERE m.tenant_id=%s AND m.provider_message_id=%s""",
+                (self.owner.tenant_id, message),
+            ).fetchone()
+
+    def candidates(self):
+        with self.database.transaction() as connection:
+            return connection.execute(
+                """SELECT id,email,email_verified_at,retention_expires_at
+                   FROM frontdesk.candidates WHERE tenant_id=%s ORDER BY created_at,id""",
+                (self.owner.tenant_id,),
+            ).fetchall()
+
+    def aliases(self, revision):
+        with self.database.transaction() as connection:
+            return connection.execute(
+                """SELECT extracted_data->'contact_aliases' AS aliases
+                   FROM frontdesk.resume_revisions WHERE tenant_id=%s AND id=%s""",
+                (self.owner.tenant_id, revision),
+            ).fetchone()["aliases"]
+
+
+def test_emailed_cv_from_another_sender_waits_for_hr_identity_decision(
+    database, tmp_path, monkeypatch
+):
+    from recruitment.modules.bulk_intake.services.mail_review import incoming_emails
+
+    intake = MailIntake(database, tmp_path, monkeypatch)
+    hr = CandidateIntake(database)
+    applied = intake.receive("asha@example.com", "Asha Rao", "asha@example.com")
+    assert applied["metadata"]["status"] == "ready"
+    [asha] = intake.candidates()
+
+    def review(sender):
+        asset = intake.receive(sender, "Asha Rao", "asha@example.com")
+        assert asset["metadata"]["status"] == "identity_review"
+        assert asset["metadata"]["sender_email"] == sender
+        assert asset["metadata"]["matched_email"] == intake.candidates()[0]["email"]
+        conflicts = incoming_emails(intake.owner, database)["conflicts"]
+        assert asset["id"] in {item["id"] for item in conflicts}
+        return asset["id"]
+
+    kept = review("agency@example.com")
+    assert [row["email"] for row in intake.candidates()] == ["asha@example.com"]
+    revision = hr.confirm(
+        intake.owner.tenant_id, kept, ConfirmIdentity(name="Asha Rao", decision="keep_existing")
+    )
+    assert [row["email"] for row in intake.candidates()] == ["asha@example.com"]
+    assert "agency@example.com" in intake.aliases(revision)
+    known = intake.receive("agency@example.com", "Asha Rao", "asha@example.com")
+    assert known["metadata"]["status"] == "ready"
+    assert known["metadata"]["identity"]["email"] == "asha@example.com"
+
+    switched = review("asha.new@example.com")
+    revision = hr.confirm(
+        intake.owner.tenant_id,
+        switched,
+        ConfirmIdentity(name="Asha Rao", decision="switch_to_sender"),
+    )
+    [current] = intake.candidates()
+    assert (current["id"], current["email"]) == (asha["id"], "asha.new@example.com")
+    assert current["email_verified_at"] is None
+    assert "asha@example.com" in intake.aliases(revision)
+
+    separate = review("someone@example.com")
+    new = ConfirmIdentity(name="Other Person", decision="new_candidate")
+    hr.confirm(intake.owner.tenant_id, separate, new)
+    assert [row["email"] for row in intake.candidates()] == [
+        "asha.new@example.com",
+        "someone@example.com",
+    ]
+
+
+def test_expired_candidate_reapplying_by_email_is_revived(database, tmp_path, monkeypatch):
+    intake = MailIntake(database, tmp_path, monkeypatch)
+    intake.receive("ravi@example.com", "Ravi Kumar", "ravi@example.com")
+    [ravi] = intake.candidates()
+    with database.transaction() as connection:
+        connection.execute(
+            """UPDATE frontdesk.candidates SET retention_expires_at=now()-interval '1 day'
+               WHERE tenant_id=%s AND id=%s""",
+            (intake.owner.tenant_id, ravi["id"]),
+        )
+    again = intake.receive("ravi@example.com", "Ravi Kumar", "ravi@example.com")
+    assert again["metadata"]["status"] == "ready"
+    [revived] = intake.candidates()
+    assert revived["id"] == ravi["id"]
+    assert revived["retention_expires_at"] > datetime.now(UTC)
+
+
+def test_terminal_email_processing_failure_shows_in_miscellaneous(database, tmp_path, monkeypatch):
+    from recruitment.core.errors import ProviderError
+    from recruitment.modules.bulk_intake.services.mail_review import incoming_emails, reprocess
+    from recruitment.modules.email.services import intake_graph
+
+    intake = MailIntake(database, tmp_path, monkeypatch)
+
+    def unavailable(*_):
+        raise ProviderError("SARVAM_UNAVAILABLE", retryable=True)
+
+    monkeypatch.setattr(intake_graph, "classify_email", unavailable)
+    message = intake.send("meera@example.com", "Meera Iyer", "meera@example.com")
+    for _ in range(6):
+        assert intake.worker.run_once(intake.owner.tenant_id)
+        with database.transaction() as connection:
+            saved = connection.execute(
+                """SELECT kind,template_data FROM frontdesk.email_messages
+                   WHERE tenant_id=%s AND provider_message_id=%s""",
+                (intake.owner.tenant_id, message),
+            ).fetchone()
+            job = connection.execute(
+                """UPDATE frontdesk.workflow_jobs SET run_at=now()
+                   WHERE tenant_id=%s AND job_type='process_email'
+                   RETURNING status,attempt_count,max_attempts""",
+                (intake.owner.tenant_id,),
+            ).fetchone()
+        if job["status"] == "queued":
+            assert saved["kind"] == "intake_pending"
+            assert not incoming_emails(intake.owner, database)["items"]
+    assert (job["status"], job["attempt_count"], job["max_attempts"]) == ("failed", 6, 6)
+    [failed] = incoming_emails(intake.owner, database)["items"]
+    assert failed["intent"] == "failed"
+    reprocess(failed["id"], intake.owner, database)
+    intake.drain()
+    assert not incoming_emails(intake.owner, database)["items"]
+    assert [row["email"] for row in intake.candidates()] == ["meera@example.com"]
+
+
+def test_outlook_attachment_with_metadata_size_is_accepted(database, tmp_path, monkeypatch):
+    intake = MailIntake(database, tmp_path, monkeypatch, provider="outlook")
+    message = intake.send("li@example.com", "Li Wei", "li@example.com")
+    [attachment] = intake.mail.outlook[message]["attachments"]
+    intake.drain()
+    asset = intake.asset(message)
+    assert asset["metadata"]["status"] == "ready"
+    assert asset["byte_length"] == attachment["size"] - OUTLOOK_METADATA_BYTES
+
+
+def test_removed_mailbox_connector_keeps_intake_running_and_alerts_hr(
+    database, tmp_path, monkeypatch
+):
+    intake = MailIntake(database, tmp_path, monkeypatch)
+    owner = intake.owner
+    admin_member = remove_connector(database, owner)
+    with database.transaction() as connection:
+        alerts = connection.execute(
+            "SELECT label FROM frontdesk.hr_alerts WHERE tenant_id=%s", (owner.tenant_id,)
+        ).fetchall()
+    assert alerts == [{"label": "Mailbox connected by a removed member — reconnect"}]
+    asset = intake.receive("nina@example.com", "Nina Das", "nina@example.com")
+    assert asset["metadata"]["status"] == "ready"
+    assert asset["metadata"]["member_id"] == str(admin_member)
+
+
+def remove_connector(database, owner):
+    """Remove the member who connected the mailbox, leaving a second admin in the workspace."""
+    admin = replace(owner, user_id=uuid4(), email=f"{uuid4()}@example.com", member_id=uuid4())
+    with database.transaction() as connection:
+        admin_member = ensure_member(connection, admin)
+    auth = Database(
+        Settings.model_construct(
+            auth_database_url=SecretStr(os.environ["RECRUITMENT_AUTH_DATABASE_URL"])
+        )
+    )
+    try:
+        TenancyService(auth).remove_member(
+            Principal(admin.user_id, uuid4()), owner.tenant_id, owner.user_id
+        )
+    finally:
+        auth.dispose()
+    return admin_member
+
+
+def shortlisted_application(database, tmp_path, owner):
+    """Create one accepted application with a published question bank."""
+    storage = LocalAssets(tmp_path)
+    intake = BulkIntake(database, storage)
+    matcher = Matcher(database, Decisions(None, 1), Embeddings())
+    worker = JobWorker(database, storage, Documents(), Embeddings(), matcher)
+
+    def upload(kind):
+        batch = intake.create(
+            owner, CreateBatch(id=uuid4(), kind=kind, files=[FileInput(name=f"{kind}.pdf", size=4)])
+        )
+        file = UUID(batch["files"][0]["id"])
+        intake.upload(owner, batch["id"], file, b"test")
+        while worker.run_once(owner.tenant_id):
+            pass
+        return file, intake.details(owner.tenant_id, file)
+
+    _, jd = upload("jd")
+    opening = UUID(jd["opening_id"])
+    JobIndex(database).publish(owner.tenant_id, opening, UUID(jd["revision_id"]))
+    file, _ = upload("cv")
+    cv = CandidateIntake(database).confirm(
+        owner.tenant_id, file, ConfirmIdentity(name="Fictional CV", email="fictional@example.com")
+    )
+    while worker.run_once(owner.tenant_id):
+        pass
+    HRReview(database).decide(
+        owner, cv, UUID(jd["revision_id"]), DecideMatch(decision="accept", reason="API work.")
+    )
+    publish_questions(
+        database,
+        owner,
+        QuestionSetInput.model_validate(
+            {
+                "name": "Backend screening",
+                "opening_id": opening,
+                "questions": [
+                    {
+                        "prompt_text": "How did you test the API?",
+                        "category": "technical",
+                        "rubric": [{"description": "Explains test coverage", "points": 100}],
+                    }
+                ],
+            }
+        ),
+    )
+    (application,) = pipeline(database, owner.tenant_id, PipelineQuery())["items"]
+    return application["id"]
+
+
+class RecentBusinessHours(datetime):
+    """The latest weekday at 10:00 IST, so live mail pacing allows sending today."""
+
+    @classmethod
+    def now(cls, tz=None):
+        day = datetime.now(IST)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+        return day.replace(hour=10, minute=0).astimezone(tz)
+
+
+def test_rejected_invite_send_is_retried_and_can_be_resent(database, tmp_path, monkeypatch):
+    from recruitment.modules.ats.schemas.pipeline import ApplicationAction
+    from recruitment.modules.ats.services.pipeline import record_action
+
+    owner = tenant()
+    application = shortlisted_application(database, tmp_path, owner)
+    address = f"hr-{uuid4().hex}@example.com"
+    settings = Settings.model_construct(
+        composio_mode="live",
+        composio_api_key=SecretStr("fictional-composio-key"),
+        screening_link_secret=SecretStr("fictional-screening-test-key" * 2),
+    )
+    mail = FakeComposio(address)
+    mail.install(monkeypatch)
+    mail.send_statuses = [429]
+    monkeypatch.setattr(screening_mail_jobs, "datetime", RecentBusinessHours)
+    save_mailbox(database, owner, address, f"ca_{uuid4().hex}", user_id(owner))
+    screening = release_invite(database, settings, owner, application)["id"]
+    worker = JobWorker(
+        database,
+        LocalAssets(tmp_path),
+        Documents(),
+        Embeddings(),
+        Matcher(database, Decisions(None, 1), Embeddings()),
+        settings=settings,
+    )
+
+    def invite():
+        with database.transaction() as connection:
+            return connection.execute(
+                """SELECT m.id,m.delivery_status,m.provider_error_code,s.booking_token_expires_at
+                   FROM frontdesk.screenings s JOIN frontdesk.email_messages m
+                     ON (m.tenant_id,m.thread_id)=(s.tenant_id,s.email_thread_id)
+                   WHERE s.tenant_id=%s AND s.id=%s AND m.kind='invite'""",
+                (owner.tenant_id, screening),
+            ).fetchone()
+
+    assert worker.run_once(owner.tenant_id)
+    assert (invite()["delivery_status"], invite()["provider_error_code"]) == (
+        "queued",
+        "COMPOSIO_REJECTED",
+    )
+    assert not mail.sent
+    with database.transaction() as connection:
+        connection.execute(
+            """UPDATE frontdesk.workflow_jobs SET run_at=now()
+               WHERE tenant_id=%s AND job_type='send_email' AND status='queued'""",
+            (owner.tenant_id,),
+        )
+    assert worker.run_once(owner.tenant_id)
+    sent = invite()
+    assert sent["delivery_status"] == "sent" and len(mail.sent) == 1
+    secret = settings.screening_link_secret.get_secret_value()
+    token = booking_token(secret, screening, sent["booking_token_expires_at"])
+    assert preview(database, settings, token)["slots"] is not None
+
+    with database.transaction() as connection:
+        connection.execute(
+            """UPDATE frontdesk.email_messages SET delivery_status='unknown'
+               WHERE tenant_id=%s AND id=%s""",
+            (owner.tenant_id, sent["id"]),
+        )
+    resend = ApplicationAction(request_id=uuid4(), action="resend_invite", note="Resent invite.")
+    record_action(database, owner, application, resend, settings)
+    assert invite()["delivery_status"] == "queued"
+    with database.transaction() as connection:
+        assert connection.execute(
+            """SELECT 1 FROM frontdesk.workflow_jobs WHERE tenant_id=%s AND dedupe_key=%s""",
+            (owner.tenant_id, f"phase2:send:{sent['id']}:resend:{resend.request_id}"),
+        ).fetchone()
+    with pytest.raises(AppError, match="no failed invite"):
+        record_action(
+            database,
+            owner,
+            application,
+            resend.model_copy(update={"request_id": uuid4()}),
+            settings,
+        )

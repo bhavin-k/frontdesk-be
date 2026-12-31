@@ -71,3 +71,6 @@ data
 config.bat
 node_modules/
 .agents/
+
+# Simulation harness and scenarios
+!/tests/sim/

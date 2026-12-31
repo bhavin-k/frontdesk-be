@@ -69,7 +69,10 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
-markers = ["integration: requires the dedicated PostgreSQL test database"]
+markers = [
+    "integration: requires the dedicated PostgreSQL test database",
+    "live_llm: makes real Sarvam calls; runs only with FRONTDESK_LIVE_LLM=1",
+]
 filterwarnings = ["error", "ignore:.*builtin type.*:DeprecationWarning"]
 
 [dependency-groups]
