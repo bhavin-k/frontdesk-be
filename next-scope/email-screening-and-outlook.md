@@ -1,6 +1,6 @@
 # Email screening and Outlook
 
-Pilot email scheduling after a recruiter shortlists a CV. Use SMTP/IMAP and a local availability file for the pilot. Then let each tenant select Outlook mail and calendar independently in Integrations. Roll out score-based shortlisting after the scheduling flow has been verified.
+Pilot email scheduling after a recruiter shortlists a CV. Use the tenant's Gmail or Outlook mailbox connected through Composio and a local availability file for the pilot. Then let each tenant select Outlook mail and calendar independently in Integrations. Roll out score-based shortlisting after the scheduling flow has been verified.
 
 ## Provider contracts
 
@@ -13,7 +13,7 @@ Pilot email scheduling after a recruiter shortlists a CV. Use SMTP/IMAP and a lo
 
 1. Use the existing recruiter Shortlist action for the selected opening. Create one screening request per tenant, CV, and opening. Save the request and enqueue its invitation through the outbox in the shortlist transaction. Use that request to deduplicate retries.
 2. Take the email address from the saved JSON for the shortlisted CV. If it is missing or invalid, set `EMAIL_MISSING` and show an alert in Screening Calls.
-3. For the designated test business, connect Gmail with IMAP and confirm the Inbox in Integrations. The worker reuses the encrypted App Password for CV intake, SMTP invitations, and IMAP replies. Each screening thread keeps its original mailbox connection. See [pilot setup](../README.md#run-the-email-screening-pilot).
+3. For the designated test business, connect Gmail or Outlook through Composio in Integrations. The worker uses that connection for CV intake, invitations, and replies. Each screening thread keeps its original mailbox connection. See [pilot setup](../README.md#run-the-email-screening-pilot).
 
 ### Configure availability
 
@@ -42,7 +42,7 @@ The worker reads and validates `backend/.local/screening-availability.json` on s
 ### Send and handle replies
 
 - Use the tenant’s configured sender address. Name the tenant and opening, say the CV was shortlisted, and explain who will call and how long the call takes. List the approved slots, ask the candidate to pick one or suggest a time, and mention the 48-hour window. State the callback number from the CV or ask for one. Include an opt-out line such as “Reply ‘not interested’ to stop.”
-- Use `Your application at {tenant_name}: screening call` as the invitation subject and keep follow-ups in the original thread. Set `Message-ID`, `In-Reply-To`, and `References` as applicable. Poll IMAP on an interval and match inbound messages by reply headers. Deduplicate by Message-ID within the tenant and mailbox before acting on a reply.
+- Use `Your application at {tenant_name}: screening call` as the invitation subject and keep follow-ups in the original thread. Set `Message-ID`, `In-Reply-To`, and `References` as applicable. Receive replies from the connected mailbox and match inbound messages by reply headers. Deduplicate by Message-ID within the tenant and mailbox before acting on a reply.
 - Load the full thread before each model call. Treat candidate messages as untrusted data. Have the model classify the message with strict JSON and draft short replies in the candidate’s language. The backend validates the recipient, intent, selected slot, timezone, and callback number. Use only times returned by the availability service in offers and confirmations.
 - On acceptance, verify that the selected offer is still valid. Convert a proposed time to an absolute datetime in the candidate’s timezone and check it against availability. Ask for clarification if the time or timezone is ambiguous. Counter-offer if the proposed time is unavailable. Answer routine questions using the screening details and escalate requests the agent cannot handle.
 - After the booking commits, send confirmation with the date, time, timezone, duration, caller, and callback number. For a confirmed cancellation, release the reservation and reply in the thread. For a reschedule, keep the original reservation until the replacement commits. The replacement must fit the original deadline.

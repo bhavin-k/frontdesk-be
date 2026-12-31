@@ -121,7 +121,6 @@ def main() -> None:
     for field in list(settings):
         if field.startswith(
             (
-                "RECRUITMENT_SMTP_",
                 "RECRUITMENT_GMAIL_",
                 "RECRUITMENT_MICROSOFT_",
                 "RECRUITMENT_IMAP_",
