@@ -707,3 +707,28 @@ def test_gmail_old_screening_reply_keeps_headers_without_visible_tag(monkeypatch
     assert captured["threadId"] == "original"
     assert "a8637050" not in mime.get_body().get_content()
     assert candidate_subject("Project [abcdef12]") == "Project [abcdef12]"
+
+
+def test_screening_phone_must_be_an_indian_mobile():
+    from recruitment.modules.screening.services.information import indian_phone, mask_phone
+
+    assert indian_phone("+91 98765 43210") == "+919876543210"
+    assert indian_phone("+91 22 2650 0000") == ""
+    assert indian_phone("+1 415 555 2671") == ""
+    assert mask_phone("+919876543210") == "+91 98•••••210"
+
+
+def test_missed_call_email_names_the_masked_number_and_attempt_times():
+    from recruitment.modules.screening.services.screening_mail_jobs import missed_call_body
+
+    start = datetime(2026, 12, 31, 9, 30, tzinfo=UTC)
+    calls = [
+        {"to_phone_e164": "+919876543210", "outcome": "no_answer", "called_at": start + step}
+        for step in (timedelta(minutes=minutes) for minutes in (0, 5, 10, 15))
+    ]
+    body = missed_call_body(calls)
+    assert "+91 98•••••210 4 times between 3:00 PM and 3:15 PM IST on 31 Dec" in body
+    assert "Wrong number? You can change it when you pick a new time." in body
+    assert "once at 3:00 PM IST" in missed_call_body(calls[:1])
+    callback = missed_call_body([{**calls[0], "outcome": "callback_requested"}])
+    assert "wasn't a good time" in callback and "98•••••210" not in callback

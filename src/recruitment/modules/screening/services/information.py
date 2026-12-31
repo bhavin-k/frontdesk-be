@@ -3,6 +3,7 @@
 import re
 from uuid import UUID
 
+import phonenumbers
 from psycopg.types.json import Jsonb
 
 from recruitment.common.models.database import Connection, Row
@@ -13,7 +14,7 @@ from recruitment.modules.screening.schemas.information import InformationAnswers
 
 FIELD_REQUESTS: dict[InformationField, str] = {
     "full_name": "Your full name",
-    "phone": "Your Indian phone number with the +91 country code",
+    "phone": "Your Indian mobile number with the +91 country code",
     "current_city": "Your current city",
     "current_state": "Your current state or region",
     "notice_period": "Your notice period or earliest available start date",
@@ -23,14 +24,26 @@ FIELD_REQUESTS: dict[InformationField, str] = {
 }
 MAX_INFORMATION_FOLLOW_UPS = 3
 MAX_SOURCE_CHARS = 12_000
+MOBILE_TYPES = frozenset(
+    {phonenumbers.PhoneNumberType.MOBILE, phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE}
+)
 QUOTED_REPLY = re.compile(
     r"(?mi)^(?:\s*>|On [^\r\n]+ wrote:\s*$|From:\s|---+ ?Original Message|-- $)"
 )
 
 
 def indian_phone(value: str | None) -> str:
+    """Return the E.164 form of an Indian mobile number; the screening call needs a mobile."""
     phone = normalize_phone(value or "")
-    return phone if re.fullmatch(r"\+91[0-9]{10}", phone) else ""
+    if not re.fullmatch(r"\+91[0-9]{10}", phone):
+        return ""
+    return phone if phonenumbers.number_type(phonenumbers.parse(phone)) in MOBILE_TYPES else ""
+
+
+def mask_phone(phone: str) -> str:
+    """Show enough of a +91 number for the candidate to recognise it: +91 98•••••210."""
+    digits = phone.removeprefix("+91")
+    return f"+91 {digits[:2]}{'•' * 5}{digits[-3:]}"
 
 
 def requested_details(candidate: Row) -> list[InformationField]:

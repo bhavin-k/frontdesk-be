@@ -18,6 +18,7 @@ from recruitment.modules.screening.services.booking_tokens import (
 from recruitment.modules.screening.services.information import (
     MAX_INFORMATION_FOLLOW_UPS,
     extract_answers,
+    mask_phone,
     open_information_handoff,
     request_body,
     save_answers,
@@ -67,6 +68,34 @@ def follow_up_allowed(connection: Connection, tenant: UUID, thread: Row, kind: s
     ).fetchone()
     return kind.partition(":")[2] == (str(link["id"]) if link else "") and (
         thread["booking_token_expires_at"] > datetime.now(UTC)
+    )
+
+
+def clock_time(moment: datetime) -> str:
+    return moment.astimezone(IST).strftime("%I:%M %p").lstrip("0")
+
+
+def missed_call_body(calls: list[Row]) -> str:
+    """Name the masked number and attempt times so a candidate can spot a wrong number."""
+    if not calls:
+        return "We missed you. Choose a new time if you would like to continue."
+    if calls[-1]["outcome"] == "callback_requested":
+        return (
+            "Hello,\n\nThanks for letting us know it wasn't a good time to talk. "
+            "Please choose a new time for your phone screening."
+        )
+    first, last = calls[0]["called_at"], calls[-1]["called_at"]
+    day = first.astimezone(IST).strftime("%d %b").lstrip("0")
+    when = (
+        f"once at {clock_time(first)} IST on {day}"
+        if len(calls) == 1
+        else f"{len(calls)} times between {clock_time(first)} and {clock_time(last)} IST on {day}"
+    )
+    return (
+        f"Hello,\n\nWe tried calling you on {mask_phone(calls[-1]['to_phone_e164'])} {when}, "
+        "but couldn't reach you. If you'd still like to continue, please choose a new time "
+        "for your phone screening.\n\n"
+        "Wrong number? You can change it when you pick a new time."
     )
 
 
@@ -641,6 +670,18 @@ class ScreeningMailJobs:
                     (tenant, thread["email_thread_id"], rebook_kind),
                 ).fetchone():
                     return
+                dialled = (
+                    connection.execute(
+                        """SELECT to_phone_e164,outcome,coalesce(dialed_at,ended_at) AS called_at
+                           FROM frontdesk.call_attempts
+                           WHERE tenant_id=%s AND screening_id=%s AND booking_id=%s
+                             AND status='ended'
+                           ORDER BY called_at,id""",
+                        (tenant, screening, UUID(kind.split(":", 1)[1])),
+                    ).fetchall()
+                    if ":" in kind
+                    else []
+                )
                 expiry = datetime.now(UTC) + INVITE_LIFETIME
                 token = booking_token(secret(self.settings), screening, expiry)
                 connection.execute(
@@ -649,13 +690,7 @@ class ScreeningMailJobs:
                        WHERE tenant_id=%s AND id=%s AND status='awaiting_rebooking'""",
                     (token_hash(token), expiry, tenant, screening),
                 )
-                enqueue_message(
-                    connection,
-                    tenant,
-                    thread,
-                    rebook_kind,
-                    "We missed you. Choose a new time if you would like to continue.",
-                )
+                enqueue_message(connection, tenant, thread, rebook_kind, missed_call_body(dialled))
                 return
             if not thread or thread["status"] != "invited":
                 return

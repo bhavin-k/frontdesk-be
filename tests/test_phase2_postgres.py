@@ -234,6 +234,7 @@ def database():
         connection.execute((ROOT / "database/frontdesk/012_hr_review.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/014_intake_reliability.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/015_auth_tokens.sql").read_text())
+        connection.execute((ROOT / "database/frontdesk/016_dial_outcomes.sql").read_text())
         connection.execute("CREATE SCHEMA IF NOT EXISTS ats_checkpoints")
         connection.execute("GRANT USAGE ON SCHEMA ats_checkpoints TO frontdesk_recruitment")
         with psycopg.connect(
@@ -2989,3 +2990,132 @@ def test_rejected_invite_send_is_retried_and_can_be_resent(database, tmp_path, m
             resend.model_copy(update={"request_id": uuid4()}),
             settings,
         )
+
+
+def missed_four_calls(database, tmp_path, monkeypatch):
+    """Book a screening, record four unanswered calls and return the missed-call email."""
+    owner = tenant()
+    application = shortlisted_application(database, tmp_path, owner)
+    address = f"hr-{uuid4().hex}@example.com"
+    settings = Settings.model_construct(
+        composio_mode="live",
+        composio_api_key=SecretStr("fictional-composio-key"),
+        screening_link_secret=SecretStr("fictional-screening-test-key" * 2),
+    )
+    FakeComposio(address).install(monkeypatch)
+    monkeypatch.setattr(screening_mail_jobs, "datetime", RecentBusinessHours)
+    save_mailbox(database, owner, address, f"ca_{uuid4().hex}", user_id(owner))
+    screening = release_invite(database, settings, owner, application)["id"]
+    worker = JobWorker(
+        database,
+        LocalAssets(tmp_path),
+        Documents(),
+        Embeddings(),
+        Matcher(database, Decisions(None, 1), Embeddings()),
+        settings=settings,
+    )
+    assert worker.run_once(owner.tenant_id)
+    with database.transaction() as connection:
+        expiry = connection.execute(
+            "SELECT booking_token_expires_at FROM frontdesk.screenings WHERE id=%s", (screening,)
+        ).fetchone()["booking_token_expires_at"]
+    token = booking_token(settings.screening_link_secret.get_secret_value(), screening, expiry)
+    start = preview(database, settings, token)["slots"][0]
+    with pytest.raises(AppError, match="Indian mobile"):
+        book(
+            database,
+            settings,
+            token,
+            BookScreening(starts_at=start, phone="+912226500000", consent=True),
+        )
+    book(
+        database,
+        settings,
+        token,
+        BookScreening(starts_at=start, phone="+919876543210", consent=True),
+    )
+    with database.transaction() as connection:
+        booking = connection.execute(
+            """SELECT id,starts_at FROM frontdesk.screening_bookings
+               WHERE screening_id=%s AND status='booked'""",
+            (screening,),
+        ).fetchone()
+        for number in range(4):
+            connection.execute(
+                """INSERT INTO frontdesk.call_attempts (tenant_id,screening_id,booking_id,dial_key,
+                          attempt_kind,attempt_number,to_phone_e164,status,outcome,dialed_at,
+                          ended_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,'+919876543210','ended','no_answer',%s,%s)""",
+                (
+                    owner.tenant_id,
+                    screening,
+                    booking["id"],
+                    f"call-{number}:{booking['id']}",
+                    "no_answer_retry" if number else "initial",
+                    number or 1,
+                    booking["starts_at"] + timedelta(minutes=5 * number),
+                    booking["starts_at"] + timedelta(minutes=5 * number, seconds=40),
+                ),
+            )
+        connection.execute(
+            "UPDATE frontdesk.screening_bookings SET status='no_answer' WHERE id=%s",
+            (booking["id"],),
+        )
+        connection.execute(
+            "UPDATE frontdesk.screenings SET status='awaiting_rebooking' WHERE id=%s",
+            (screening,),
+        )
+    worker.mail.timer(owner.tenant_id, screening, f"call_missed:{booking['id']}")
+    times = tuple(
+        (booking["starts_at"] + timedelta(minutes=minutes))
+        .astimezone(IST)
+        .strftime("%I:%M %p")
+        .lstrip("0")
+        for minutes in (0, 15)
+    )
+    with database.transaction() as connection:
+        body = connection.execute(
+            """SELECT body_text FROM frontdesk.email_messages
+               WHERE tenant_id=%s AND kind=%s""",
+            (owner.tenant_id, f"rebook:{booking['id']}"),
+        ).fetchone()["body_text"]
+    return owner, application, settings, screening, booking, times, body
+
+
+def test_missed_calls_email_names_the_number_and_resume_regrades(database, tmp_path, monkeypatch):
+    from recruitment.modules.ats.schemas.pipeline import ApplicationAction
+    from recruitment.modules.ats.services.pipeline import record_action
+
+    owner, application, settings, screening, booking, (first, last), body = missed_four_calls(
+        database, tmp_path, monkeypatch
+    )
+    assert f"+91 98•••••210 4 times between {first} and {last} IST" in body
+    assert "Wrong number? You can change it when you pick a new time." in body
+
+    with database.transaction() as connection:
+        connection.execute(
+            """UPDATE frontdesk.call_attempts SET outcome='disconnected',answered_at=ended_at
+               WHERE booking_id=%s AND attempt_number=3""",
+            (booking["id"],),
+        )
+        connection.execute(
+            """UPDATE frontdesk.screenings SET status='needs_recruiter',handoff_reason='other',
+                      handoff_status='open',grading_status='ready',grading_revision=1,
+                      graded_at=now(),finalized_at=now()
+               WHERE id=%s""",
+            (screening,),
+        )
+    resume = ApplicationAction(request_id=uuid4(), action="reschedule", note="Resume the call.")
+    record_action(database, owner, application, resume, settings)
+    with database.transaction() as connection:
+        resumed = connection.execute(
+            """SELECT status,finalized_at,grading_status,reschedule_count
+               FROM frontdesk.screenings WHERE id=%s""",
+            (screening,),
+        ).fetchone()
+    assert resumed == {
+        "status": "awaiting_rebooking",
+        "finalized_at": None,
+        "grading_status": "pending",
+        "reschedule_count": 1,
+    }

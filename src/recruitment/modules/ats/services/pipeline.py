@@ -507,7 +507,8 @@ def reschedule(connection: Connection, tenant: UUID, application: UUID, request:
     )
     connection.execute(
         """UPDATE frontdesk.screenings SET status='awaiting_rebooking',
-                  reschedule_count=reschedule_count+1,updated_at=now()
+                  reschedule_count=reschedule_count+1,updated_at=now(),
+                  finalized_at=NULL,grading_status='pending'
            WHERE tenant_id=%s AND id=%s""",
         (tenant, screening_id),
     )

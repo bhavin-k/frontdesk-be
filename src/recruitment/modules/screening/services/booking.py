@@ -259,7 +259,7 @@ def book(database: SharedDatabase, settings: Settings, token: str, payload: Book
     start = payload.starts_at
     if not phone or start.tzinfo is None:
         raise AppError(
-            "BOOKING_DETAILS", "Choose a slot and enter a valid Indian phone number.", 422
+            "BOOKING_DETAILS", "Choose a slot and enter a valid Indian mobile number.", 422
         )
     with database.transaction() as connection:
         item = resolve(connection, settings, token)
