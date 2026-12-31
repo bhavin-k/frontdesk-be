@@ -20,7 +20,7 @@ Use Settings → Integrations to connect Gmail or Outlook through Composio. Regi
 
 ### Production checklist
 
-Set these in the production `.env.docker`, then run `docker compose --env-file .env.docker up -d` to recreate the API, workers and voice agent:
+Start from `.env.docker.production.example` in each repository: copy it to `.env.docker`, replace the `example.com` origins, fill the provider secrets it lists, then run `uv run python scripts/configure_docker.py` to generate the database passwords and the signing, screening link and proxy secrets. Then run `docker compose --env-file .env.docker up -d` to recreate the API, workers and voice agent. It covers:
 
 - `FRONTDESK_ENVIRONMENT=production`
 - `FRONTDESK_COMPOSIO_MODE=live`, `COMPOSIO_API_KEY` and `COMPOSIO_WEBHOOK_SECRET`

@@ -17,7 +17,7 @@ REQUIRED_IGNORES = {
 }
 LIFECYCLE_SCRIPTS = {"preinstall", "install", "postinstall", "prepare", "prepublish"}
 PRELOADED_NODE_FILE = re.compile(r"^\s*node\s+[^\s&|;-][^\s&|;]*\s*&&")
-ALLOWED_ENV_FILES = {".env.example", ".env.docker.example"}
+ALLOWED_ENV_FILES = {".env.example", ".env.docker.example", ".env.docker.production.example"}
 SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".mypy_cache", ".ruff_cache"}
 CODE_SUFFIXES = {
     ".py",
