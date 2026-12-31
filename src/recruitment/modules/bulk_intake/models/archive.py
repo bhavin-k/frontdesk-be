@@ -92,8 +92,7 @@ def impact(connection: Connection, tenant: UUID, item: ArchiveDocument) -> Row:
             ) AS has_screenings,
             EXISTS (SELECT 1 FROM frontdesk.assets a WHERE a.tenant_id=%s AND a.id=ANY(%s)
               AND (a.bucket<>'phase2' OR a.storage_backend<>'local'
-                   OR NOT (a.metadata ? 'phase2_batch') OR a.source_message_id IS NOT NULL
-                   OR a.kind<>%s
+                   OR NOT (a.metadata ? 'phase2_batch') OR a.kind<>%s
                    OR EXISTS (SELECT 1 FROM frontdesk.resume_revisions r
                               WHERE (r.tenant_id,r.source_asset_id)=(a.tenant_id,a.id)
                                 AND NOT (r.id=ANY(%s)))
