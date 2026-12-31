@@ -43,7 +43,7 @@ def mailbox_status(hr: HR, feature: Feature) -> Row:
     with feature.database.transaction() as connection:
         rows = connection.execute(
             """SELECT id,provider,mailbox_address AS address,status,is_primary,
-                      provider='outlook' AND provider_sync_cursor IS NOT NULL AS is_shared
+                      shared AS is_shared
                FROM frontdesk.mailbox_connections WHERE tenant_id=%s
                  AND status IN ('active','reconnect_required')
                  AND composio_connected_account_id NOT LIKE 'fake:%%'

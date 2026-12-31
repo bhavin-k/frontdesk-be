@@ -313,6 +313,8 @@ class JobWorker:
                 UUID(payload["booking"]),
                 payload["label"],
             )
+        elif self.mail and action == "notify_mailbox_reconnect":
+            self.mail.notify_reconnect(tenant, UUID(payload["mailbox"]), UUID(payload["member"]))
         elif self.mail and action == "poll_outlook":
             sync(self.database, self.mail.settings, tenant, UUID(payload["mailbox"]))
         elif self.mail and action == "poll_gmail":

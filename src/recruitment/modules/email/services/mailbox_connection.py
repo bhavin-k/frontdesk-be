@@ -13,6 +13,7 @@ from recruitment.core.errors import AppError, ProviderError
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.email.adapters.composio import TEST_MAILBOX_ADDRESS, mailer
 from recruitment.modules.email.adapters.outlook import initial_cursor, shared_root
+from recruitment.modules.email.services import mailbox_health
 
 LINK_TTL_SECONDS = 900
 CALLBACK_LOCK_SECONDS = 90
@@ -118,10 +119,23 @@ def finish(
                     f"{shared_root(shared_address)}/mailFolders/inbox?$select=id",
                 )
                 address = shared_address
-                cursor = initial_cursor(address, datetime.now(UTC))
+            if provider == "outlook":
+                # Outlook is polled, so mail that arrives while it is disconnected is not lost.
+                mailbox_root = shared_root(address) if shared_address else "/me"
+                cursor = initial_cursor(mailbox_root, datetime.now(UTC))
             elif settings.composio_webhook_secret:
                 trigger = adapter.subscribe_to_inbox(account, provider)
-            save_mailbox(database, hr, address, account, connected_user, provider, trigger, cursor)
+            save_mailbox(
+                database,
+                hr,
+                address,
+                account,
+                connected_user,
+                provider,
+                trigger,
+                cursor,
+                shared=bool(shared_address),
+            )
             store.delete(key)
     except LockError:
         raise AppError(
@@ -141,6 +155,8 @@ def save_mailbox(
     provider: str = "gmail",
     trigger: str | None = None,
     cursor: str | None = None,
+    *,
+    shared: bool = False,
 ) -> None:
     with database.transaction() as connection:
         actor = ensure_member(connection, hr)
@@ -160,21 +176,27 @@ def save_mailbox(
         is_primary = not primary or (
             primary["provider"] == provider and primary["mailbox_address"] == address
         )
-        connection.execute(
+        saved = connection.execute(
             """INSERT INTO frontdesk.mailbox_connections (
                    tenant_id,connected_by_member_id,provider,mailbox_address,composio_user_id,
                    composio_connected_account_id,composio_trigger_id,provider_sync_cursor,
-                   status,is_primary,verified_at
-               ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'active',%s,now())
+                   status,is_primary,verified_at,shared
+               ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'active',%s,now(),%s)
                ON CONFLICT (tenant_id,provider,mailbox_address) DO UPDATE SET
                   connected_by_member_id=EXCLUDED.connected_by_member_id,
                   composio_user_id=EXCLUDED.composio_user_id,
                   composio_connected_account_id=EXCLUDED.composio_connected_account_id,
                   composio_trigger_id=EXCLUDED.composio_trigger_id,
-                  provider_sync_cursor=CASE WHEN EXCLUDED.provider_sync_cursor IS NULL THEN NULL
+                  -- Keeping the old cursor reads the mail that arrived while disconnected.
+                  provider_sync_cursor=CASE
+                      WHEN EXCLUDED.provider_sync_cursor IS NULL THEN NULL
+                      WHEN mailbox_connections.shared<>EXCLUDED.shared
+                          THEN EXCLUDED.provider_sync_cursor
                       ELSE coalesce(mailbox_connections.provider_sync_cursor,
                                     EXCLUDED.provider_sync_cursor) END,
-                  status='active',is_primary=EXCLUDED.is_primary,verified_at=now(),updated_at=now()""",
+                  shared=EXCLUDED.shared,auth_failed_since=NULL,
+                  status='active',is_primary=EXCLUDED.is_primary,verified_at=now(),updated_at=now()
+               RETURNING id""",
             (
                 hr.tenant_id,
                 actor,
@@ -185,8 +207,11 @@ def save_mailbox(
                 trigger,
                 cursor,
                 is_primary,
+                shared,
             ),
-        )
+        ).fetchone()
+        if saved:
+            mailbox_health.resolve_alerts(connection, hr.tenant_id, saved["id"])
 
 
 def select_primary(database: SharedDatabase, hr: ActorIdentity, mailbox: UUID) -> Row:
@@ -227,6 +252,7 @@ def disconnect(
         ).fetchone()
         if not row:
             raise AppError("MAILBOX_UNAVAILABLE", "This mailbox is unavailable.", 404)
+        mailbox_health.resolve_alerts(connection, hr.tenant_id, mailbox)
         connection.execute(
             """UPDATE frontdesk.mailbox_connections SET is_primary=true WHERE tenant_id=%s AND id=(
                    SELECT id FROM frontdesk.mailbox_connections

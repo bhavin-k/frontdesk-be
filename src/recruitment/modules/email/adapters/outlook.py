@@ -16,17 +16,17 @@ def shared_root(mailbox_address: str) -> str:
 
 
 def root(mailbox: Row) -> str:
-    return shared_root(mailbox["mailbox_address"]) if mailbox.get("provider_sync_cursor") else "/me"
+    return shared_root(mailbox["mailbox_address"]) if mailbox.get("shared") else "/me"
 
 
-def initial_cursor(mailbox_address: str, since: datetime) -> str:
+def initial_cursor(mailbox_root: str, since: datetime) -> str:
     query = urlencode(
         {
             "$select": "id",
             "$filter": f"receivedDateTime ge {since.isoformat().replace('+00:00', 'Z')}",
         }
     )
-    return f"{shared_root(mailbox_address)}/mailFolders/inbox/messages/delta?{query}"
+    return f"{mailbox_root}/mailFolders/inbox/messages/delta?{query}"
 
 
 def cursor_path(link: str) -> str:
@@ -34,7 +34,7 @@ def cursor_path(link: str) -> str:
     if (
         parsed.scheme != "https"
         or parsed.netloc != "graph.microsoft.com"
-        or not parsed.path.startswith("/v1.0/users/")
+        or not parsed.path.startswith(("/v1.0/users/", "/v1.0/me/"))
         or not parsed.path.endswith("/messages/delta")
     ):
         raise ProviderError("OUTLOOK_SYNC_CURSOR")
@@ -96,7 +96,7 @@ def send(adapter: ComposioMailbox, mailbox: Row, message: Row, body: str) -> Row
             {"id": DELIVERY_PROPERTY, "value": str(message["id"])},
         ],
     }
-    if mailbox.get("provider_sync_cursor"):
+    if mailbox.get("shared"):
         payload["from"] = {"emailAddress": {"address": mailbox["mailbox_address"]}}
     parent = message.get("provider_parent_id")
     messages = f"{root(mailbox)}/messages"

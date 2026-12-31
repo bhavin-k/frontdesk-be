@@ -267,6 +267,7 @@ def database():
         connection.execute((ROOT / "database/frontdesk/016_dial_outcomes.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/018_privacy.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/019_least_privilege.sql").read_text())
+        connection.execute((ROOT / "database/frontdesk/020_mailbox_health.sql").read_text())
         connection.execute("CREATE SCHEMA IF NOT EXISTS ats_checkpoints")
         connection.execute("GRANT USAGE ON SCHEMA ats_checkpoints TO frontdesk_recruitment")
         with psycopg.connect(

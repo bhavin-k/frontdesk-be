@@ -192,8 +192,8 @@ class TenancyService:
                 member.active = False
                 # Intake keeps running as the workspace, but HR should reconnect the mailbox.
                 session.execute(
-                    text("""INSERT INTO frontdesk.hr_alerts(tenant_id,label)
-                         SELECT tenant_id,'Mailbox connected by a removed member — reconnect'
+                    text("""INSERT INTO frontdesk.hr_alerts(tenant_id,label,mailbox_id)
+                         SELECT tenant_id,'Mailbox connected by a removed member — reconnect',id
                          FROM frontdesk.mailbox_connections
                          WHERE tenant_id=:tenant AND connected_by_member_id=:member
                            AND status='active'"""),

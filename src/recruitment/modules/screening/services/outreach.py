@@ -259,7 +259,7 @@ def candidate_thread(connection: Connection, tenant: UUID, screening: UUID) -> R
                             AND ca.screening_id=s.id AND ca.outcome='disconnected')
                         AS disconnected,
                   box.mailbox_address,box.provider,box.status AS mailbox_status,
-                  box.composio_user_id,box.provider_sync_cursor,
+                  box.composio_user_id,box.shared,
                   box.composio_connected_account_id,a.stage AS application_stage,
                   a.automation_paused_at,o.status AS opening_status
            FROM frontdesk.screenings s JOIN frontdesk.email_threads t

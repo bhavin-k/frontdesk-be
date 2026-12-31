@@ -21,6 +21,10 @@ TEST_MAILBOX_ADDRESS = "screening-test@frontdesk.invalid"
 # A 4xx means the provider did nothing, so a send can be repeated; other failures may have sent.
 REJECTED = "COMPOSIO_REJECTED"
 RETRY_LATER = {408, 429}
+# Gmail and Graph also answer 403 for temporary rate limits, so these alone prove nothing.
+AUTH_REJECTED = {401, 403}
+# Composio said the connection is fine, yet the mail provider refused it.
+AUTH_UNCONFIRMED = "MAILBOX_AUTH_UNCONFIRMED"
 # Caps Composio calls per process so scaled-up email workers stay inside its rate limit.
 MAX_CONCURRENT_REQUESTS = 4
 REQUEST_SLOTS = BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
@@ -65,8 +69,12 @@ class ComposioMailbox:
                         "The Composio project key needs write access to email triggers.",
                         409,
                     )
-                if response.status_code in {401, 403}:
-                    raise AppError("MAILBOX_RECONNECT", "Reconnect the recruiting inbox.", 409)
+                if response.status_code in AUTH_REJECTED:
+                    raise AppError(
+                        "COMPOSIO_NOT_AUTHORIZED",
+                        "Ask an administrator to check the Composio API key.",
+                        503,
+                    )
                 if 400 <= response.status_code < 500:
                     raise ProviderError(REJECTED, retryable=response.status_code in RETRY_LATER)
                 response.raise_for_status()
@@ -93,22 +101,30 @@ class ComposioMailbox:
                     "type": "header",
                 }
             ]
-        envelope = self.request(
-            "POST",
-            "/tools/execute/proxy",
-            {
-                "connected_account_id": mailbox["composio_connected_account_id"],
-                "user_id": mailbox["composio_user_id"],
-                "endpoint": endpoint,
-                "method": method,
-                "body": body,
-                "parameters": parameters,
-            },
-        )
+        try:
+            envelope = self.request(
+                "POST",
+                "/tools/execute/proxy",
+                {
+                    "connected_account_id": mailbox["composio_connected_account_id"],
+                    "user_id": mailbox["composio_user_id"],
+                    "endpoint": endpoint,
+                    "method": method,
+                    "body": body,
+                    "parameters": parameters,
+                },
+            )
+        except ProviderError as error:
+            # Composio refuses to run tools for an expired connection.
+            if error.code == REJECTED and not error.retryable and not self.connected(mailbox):
+                raise reconnect() from None
+            raise
         status = envelope.get("status")
         data = envelope.get("data")
-        if status in {401, 403}:
-            raise AppError("MAILBOX_RECONNECT", "Reconnect the recruiting inbox.", 409)
+        if status in AUTH_REJECTED:
+            if not self.connected(mailbox):
+                raise reconnect()
+            raise ProviderError(AUTH_UNCONFIRMED, retryable=True)
         if status == 410 and endpoint.startswith(OUTLOOK) and "/messages/delta" in endpoint:
             raise AppError("OUTLOOK_SYNC_EXPIRED", "The Outlook sync cursor expired.", 409)
         if status in {202, 204} and not isinstance(data, dict):
@@ -120,6 +136,21 @@ class ComposioMailbox:
                 "COMPOSIO_UPSTREAM", retryable=bool(isinstance(status, int) and status >= 500)
             )
         return data
+
+    def connected(self, mailbox: Row) -> bool:
+        """Ask Composio whether the mailbox's connection still works."""
+        account_id = mailbox["composio_connected_account_id"]
+        try:
+            account = self.request("GET", "/connected_accounts/" + quote(account_id, safe=""))
+        except ProviderError as error:
+            if error.code == REJECTED and not error.retryable:
+                return False
+            raise
+        return (
+            account.get("id") == account_id
+            and account.get("status") == "ACTIVE"
+            and not account.get("is_disabled")
+        )
 
     def connect_link(
         self, user_id: str, callback: str, provider: str = "gmail", auth_config: str = ""
@@ -254,6 +285,10 @@ class ComposioMailbox:
         response = self.gmail(mailbox, "GET", f"/messages?q={key}&maxResults=2")
         matches = response.get("messages", [])
         return matches[0] if len(matches) == 1 else None
+
+
+def reconnect() -> AppError:
+    return AppError("MAILBOX_RECONNECT", "Reconnect the recruiting inbox.", 409)
 
 
 def valid_connect_url(value: str) -> bool:

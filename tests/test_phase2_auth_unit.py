@@ -101,8 +101,9 @@ class FakeComposio:
         if path.startswith("/connected_accounts/"):
             key = path.rpartition("/")[2]
             user, kit, _ = self.accounts[key]
+            status = "EXPIRED" if key in self.revoked else "ACTIVE"
             return httpx.Response(
-                200, json={"id": key, "user_id": user, "status": "ACTIVE", "toolkit": {"slug": kit}}
+                200, json={"id": key, "user_id": user, "status": status, "toolkit": {"slug": kit}}
             )
         call = json.loads(request.content)
         key = call["connected_account_id"]
@@ -127,14 +128,13 @@ def live_mail(
         settings(
             composio_mode="live", composio_api_key=SecretStr("fictional"), main_email=MAIN_EMAIL
         ),
-        None,
+        lambda: set(tenant_accounts),
     )
-    mail.tenant_account_ids = lambda: set(tenant_accounts)
     return mail, fake
 
 
 def test_platform_mail_fake_mode_captures_instead_of_sending():
-    mail = PlatformMail(settings(composio_mode="fake"), None)
+    mail = PlatformMail(settings(composio_mode="fake"), set)
     mail.send("candidate@example.com", "Your code", "Your Frontdesk verification code is 123456.")
     assert list(mail.outbox) == [
         {
@@ -204,7 +204,7 @@ def test_platform_mail_caches_and_finds_the_mailbox_again_when_revoked(monkeypat
 
 
 def test_platform_mail_does_not_resolve_in_fake_mode():
-    mail = PlatformMail(settings(composio_mode="fake", main_email=MAIN_EMAIL), None)
+    mail = PlatformMail(settings(composio_mode="fake", main_email=MAIN_EMAIL), set)
     mail.send("a@example.com", "Reset", "body")
     assert mail.cached is None
 

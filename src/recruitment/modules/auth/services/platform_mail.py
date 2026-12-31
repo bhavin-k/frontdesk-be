@@ -2,6 +2,7 @@
 
 import logging
 from collections import deque
+from collections.abc import Callable
 from email.utils import make_msgid
 from threading import Lock
 from uuid import uuid4
@@ -9,6 +10,7 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from recruitment.common.models.database import Row
+from recruitment.common.services.database import SharedDatabase
 from recruitment.common.services.sqlalchemy_database import Database
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
@@ -21,8 +23,9 @@ PROVIDERS = ("gmail", "outlook")
 
 
 class PlatformMail:
-    def __init__(self, settings: Settings, db: Database) -> None:
-        self.settings, self.db = settings, db
+    def __init__(self, settings: Settings, tenant_account_ids: Callable[[], set[str]]) -> None:
+        self.settings = settings
+        self.tenant_account_ids = tenant_account_ids
         self.adapter = mailer(settings)
         # Fake mode keeps recent messages so local runs and tests can follow the links.
         self.outbox: deque[Row] = deque(maxlen=FAKE_OUTBOX_SIZE)
@@ -103,17 +106,6 @@ class PlatformMail:
                 }
         raise self.not_connected()
 
-    def tenant_account_ids(self) -> set[str]:
-        with self.db.transaction(self.db.auth) as session:
-            return set(
-                session.scalars(
-                    text(
-                        "SELECT composio_connected_account_id FROM frontdesk.mailbox_connections "
-                        "WHERE composio_connected_account_id IS NOT NULL"
-                    )
-                )
-            )
-
     def not_connected(self) -> AppError:
         return AppError(
             "PLATFORM_MAIL_NOT_CONNECTED",
@@ -121,3 +113,28 @@ class PlatformMail:
             "(Gmail or Outlook auth config, Connected accounts).",
             503,
         )
+
+
+TENANT_ACCOUNTS = (
+    "SELECT composio_connected_account_id FROM frontdesk.mailbox_connections "
+    "WHERE composio_connected_account_id IS NOT NULL"
+)
+
+
+def auth_tenant_accounts(db: Database) -> Callable[[], set[str]]:
+    """Tenant inbox accounts, read with the sign-in role the API runs account email as."""
+
+    def read() -> set[str]:
+        with db.transaction(db.auth) as session:
+            return set(session.scalars(text(TENANT_ACCOUNTS)))
+
+    return read
+
+
+def shared_tenant_accounts(database: SharedDatabase) -> Callable[[], set[str]]:
+    def read() -> set[str]:
+        with database.transaction() as connection:
+            rows = connection.execute(TENANT_ACCOUNTS).fetchall()
+        return {row["composio_connected_account_id"] for row in rows}
+
+    return read

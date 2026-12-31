@@ -546,7 +546,7 @@ def test_outlook_sends_in_original_thread_and_confirms_sent_copy(monkeypatch, sh
     adapter = ComposioMailbox("fictional", fake=False)
     account = {"mailbox_address": "recruiting@example.com", "provider": "outlook"}
     if shared:
-        account["provider_sync_cursor"] = "/users/recruiting@example.com/delta"
+        account["shared"] = True
     calls = []
     responses = iter(
         [

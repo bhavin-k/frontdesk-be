@@ -62,8 +62,10 @@ def queue(database: SharedDatabase, event: Row) -> Row:
         return {"accepted": True}
     with database.transaction() as connection:
         row = connection.execute(
+            # Outlook inboxes with a delta cursor are polled; their webhook IDs differ from it.
             """SELECT id,tenant_id FROM frontdesk.mailbox_connections
-               WHERE composio_connected_account_id=%s AND status='active' AND provider=%s""",
+               WHERE composio_connected_account_id=%s AND status='active' AND provider=%s
+                 AND (provider='gmail' OR provider_sync_cursor IS NULL)""",
             (account, provider),
         ).fetchone()
         if row:

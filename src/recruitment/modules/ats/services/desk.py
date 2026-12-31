@@ -20,12 +20,12 @@ def inbox(database: SharedDatabase, tenant: UUID) -> Row:
     with database.transaction() as db:
         alerts = db.execute(
             """SELECT id,label,application_id,created_at,NULL::uuid AS revision_id,
-                      action,screening_id,resolution,resolved_at
+                      action,screening_id,resolution,resolved_at,mailbox_id
                FROM frontdesk.hr_alerts WHERE tenant_id=%s
                UNION ALL
                SELECT r.id,CASE WHEN r.revision=1 THEN 'New candidate' ELSE 'New CV' END
                     || ' · ' || coalesce(c.full_name,'Candidate'),NULL,r.created_at,r.id,
-                    NULL,NULL,NULL,NULL
+                    NULL,NULL,NULL,NULL,NULL
                FROM frontdesk.resume_revisions r JOIN frontdesk.candidates c
                  ON (r.tenant_id,r.candidate_id)=(c.tenant_id,c.id)
                JOIN frontdesk.assets a ON (a.tenant_id,a.id)=(r.tenant_id,r.source_asset_id)
@@ -73,7 +73,14 @@ def inbox(database: SharedDatabase, tenant: UUID) -> Row:
         ORDER BY f.phone,c.full_name,c.id""",
             (tenant, tenant, tenant, tenant),
         ).fetchall()
-    return {"alerts": alerts, "reviews": reviews}
+        reconnect = db.execute(
+            """SELECT id,provider,mailbox_address AS address FROM frontdesk.mailbox_connections
+               WHERE tenant_id=%s AND status='reconnect_required'
+                 AND NOT starts_with(composio_connected_account_id,'fake:')
+               ORDER BY provider,mailbox_address""",
+            (tenant,),
+        ).fetchall()
+    return {"alerts": alerts, "reviews": reviews, "reconnect": reconnect}
 
 
 def resolve_alert(

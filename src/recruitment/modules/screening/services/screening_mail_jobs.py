@@ -7,9 +7,11 @@ from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.common.services.sarvam import SarvamDocuments
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
+from recruitment.modules.auth.services.platform_mail import PlatformMail, shared_tenant_accounts
 from recruitment.modules.bulk_intake.models.records import JOB_PREFIX, enqueue
 from recruitment.modules.cv_matching.services.matching import facts_for, scrub
-from recruitment.modules.email.adapters.composio import REJECTED, mailer
+from recruitment.modules.email.adapters.composio import AUTH_UNCONFIRMED, REJECTED, mailer
+from recruitment.modules.email.services import mailbox_health
 from recruitment.modules.screening.services.booking_tokens import (
     INVITE_LIFETIME,
     IST,
@@ -158,6 +160,13 @@ def can_send(thread: Row, *, flagged: bool = False) -> bool:
 class ScreeningMailJobs:
     def __init__(self, database: SharedDatabase, settings: Settings) -> None:
         self.database, self.settings = database, settings
+        # The workspace inbox may be the broken one, so its admins hear from the platform.
+        self.platform = PlatformMail(settings, shared_tenant_accounts(database))
+
+    def notify_reconnect(self, tenant: UUID, mailbox: UUID, member: UUID) -> None:
+        mailbox_health.notify_admin(
+            self.database, self.settings, self.platform.send, tenant, mailbox, member
+        )
 
     def prepare_information(
         self, tenant: UUID, screening: UUID, message: UUID, sarvam: SarvamDocuments
@@ -200,11 +209,21 @@ class ScreeningMailJobs:
             )
 
     def unsent(self, tenant: UUID, message: UUID, error: ProviderError) -> None:
-        if error.code == REJECTED:
+        if error.code in {REJECTED, AUTH_UNCONFIRMED}:
             # Nothing reached the mailbox, so the job retry sends again instead of reconciling.
             self.settle(tenant, message, "queued", error.code)
         else:
             self.settle(tenant, message, "unknown", "DELIVERY_UNCONFIRMED")
+
+    def mailbox_lost(self, tenant: UUID, message: UUID, mailbox: Row, *, sent: bool) -> None:
+        """Ask HR to reconnect; the email waits and goes out from the reconnected inbox."""
+        if not sent:
+            self.settle(tenant, message, "queued", "MAILBOX_RECONNECT")
+        with self.database.transaction() as connection:
+            mailbox_health.require_reconnect(
+                connection, tenant, mailbox["mailbox_id"], mailbox["composio_connected_account_id"]
+            )
+        raise MailDeferred(MAIL_MODE_RETRY_SECONDS)
 
     def send_outcome(self, tenant: UUID, application: UUID, message: UUID) -> None:
         with self.database.transaction() as connection:
@@ -212,7 +231,7 @@ class ScreeningMailJobs:
             record = connection.execute(
                 """SELECT m.*,t.provider_thread_id,c.email,c.email_opt_out_at,a.stage,
                           b.status AS mailbox_status,b.provider,b.mailbox_address,
-                          b.composio_connected_account_id,b.composio_user_id,b.provider_sync_cursor
+                          b.composio_connected_account_id,b.composio_user_id,b.shared
                    FROM frontdesk.email_messages m
                    JOIN frontdesk.email_threads t ON (t.tenant_id,t.id)=(m.tenant_id,m.thread_id)
                    JOIN frontdesk.mailbox_connections b
@@ -299,6 +318,8 @@ class ScreeningMailJobs:
                 else adapter.send(record, record, record["body_text"])
             )
         except AppError as error:
+            if error.code == "MAILBOX_RECONNECT":
+                self.mailbox_lost(tenant, message, record, sent=reconcile)
             self.settle(tenant, message, "failed", error.code)
             return
         except ProviderError as error:
@@ -563,14 +584,9 @@ class ScreeningMailJobs:
                     thread, {**record, "provider_thread_id": thread["provider_thread_id"]}, body
                 )
             except AppError as error:
-                self.settle(tenant, message, "failed", error.code)
                 if error.code == "MAILBOX_RECONNECT":
-                    with self.database.transaction() as connection:
-                        connection.execute(
-                            """UPDATE frontdesk.mailbox_connections SET status='reconnect_required'
-                               WHERE tenant_id=%s AND id=%s AND status='active'""",
-                            (tenant, thread["mailbox_id"]),
-                        )
+                    self.mailbox_lost(tenant, message, thread, sent=False)
+                self.settle(tenant, message, "failed", error.code)
                 return
             except ProviderError as error:
                 self.unsent(tenant, message, error)

@@ -8,7 +8,8 @@ from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
 from recruitment.modules.bulk_intake.models.records import enqueue
-from recruitment.modules.email.adapters.composio import mailer
+from recruitment.modules.email.adapters.composio import AUTH_UNCONFIRMED, mailer
+from recruitment.modules.email.services import mailbox_health
 from recruitment.modules.email.services.composio_events import GMAIL_MESSAGE_ID
 from recruitment.modules.email.services.outlook_polling import POLL_SECONDS
 
@@ -82,12 +83,16 @@ def sync(database: SharedDatabase, settings: Settings, tenant: UUID, mailbox: UU
         if error.code != "MAILBOX_RECONNECT":
             raise
         with database.transaction() as connection:
-            connection.execute(
-                """UPDATE frontdesk.mailbox_connections SET status='reconnect_required'
-                   WHERE tenant_id=%s AND id=%s AND composio_connected_account_id=%s""",
-                (tenant, mailbox, account["composio_connected_account_id"]),
+            mailbox_health.require_reconnect(
+                connection, tenant, mailbox, account["composio_connected_account_id"]
             )
         return
+    except ProviderError as error:
+        if error.code == AUTH_UNCONFIRMED:
+            mailbox_health.auth_unconfirmed(
+                database, tenant, mailbox, account["composio_connected_account_id"]
+            )
+        raise
     with database.transaction() as connection:
         lock(connection, f"phase2-tenant:{tenant}")
         updated = connection.execute(
@@ -98,6 +103,7 @@ def sync(database: SharedDatabase, settings: Settings, tenant: UUID, mailbox: UU
             (scanned_until, tenant, mailbox, account["composio_connected_account_id"], previous),
         )
         if updated.rowcount:
+            mailbox_health.healthy(connection, tenant, mailbox)
             for message in sorted(messages):
                 enqueue(
                     connection,
