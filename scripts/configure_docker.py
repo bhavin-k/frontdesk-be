@@ -138,8 +138,10 @@ def main() -> None:
             "RECRUITMENT_DB_DISPATCHER_PASSWORD",
         }:
             del settings[field]
-    settings.setdefault("FRONTDESK_AUTH_SIGNING_KEY", secrets.token_urlsafe(32))
-    settings.setdefault("FRONTDESK_PROXY_SECRET", secrets.token_urlsafe(32))
+    # A copied template leaves these blank, which Compose treats as unset.
+    for field in ("FRONTDESK_AUTH_SIGNING_KEY", "FRONTDESK_PROXY_SECRET"):
+        if not settings.get(field):
+            settings[field] = secrets.token_urlsafe(32)
     settings.pop("FRONTDESK_POSTGRES_PASSWORD_URL", None)
     settings.setdefault("POSTGRES_DB", "frontdesk_voice_dev")
     settings.setdefault("APP_BASE_URL", "http://127.0.0.1:3100")
