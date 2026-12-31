@@ -39,11 +39,19 @@ class IntakeState(TypedDict, total=False):
 
 
 def classify_email(sarvam: SarvamDocuments, message: Row, filenames: list[str]) -> str:
+    body = authored_reply(message["content"])
+    continuing = bool(message.get("continuing_application"))
     source = {
         "subject": message["subject"],
-        "body": authored_reply(message["content"]),
+        "body": body,
         "attachments": filenames,
-        "continuing_application": bool(message.get("continuing_application")),
+        "continuing_application": continuing,
+    }
+    # Langfuse gets the shape of the email, never the applicant's words or file names.
+    telemetry = {
+        "body_chars": len(body),
+        "attachments": len(filenames),
+        "continuing_application": continuing,
     }
 
     def guard(state: IntakeState) -> IntakeState:
@@ -68,7 +76,7 @@ def classify_email(sarvam: SarvamDocuments, message: Row, filenames: list[str]) 
                 "uncertain": "Generic message or attachment with no evidence of a job application.",
             },
         }
-        with observe("email.intake.guard", model="clef", input_fields=source) as observation:
+        with observe("email.intake.guard", model="clef", input_fields=telemetry) as observation:
             response = sarvam.post(
                 "systemone",
                 {
@@ -113,7 +121,7 @@ def classify_email(sarvam: SarvamDocuments, message: Row, filenames: list[str]) 
     graph.add_edge(START, "guard")
     graph.add_conditional_edges("guard", lambda state: "classify" if state["allowed"] else END)
     graph.add_edge("classify", END)
-    with observe("email.intake.classification", input_fields=source) as observation:
+    with observe("email.intake.classification", input_fields=telemetry) as observation:
         result = graph.compile().invoke({})
         annotate(observation, output={"intent": result["intent"]})
     return str(result["intent"])
