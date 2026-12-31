@@ -78,9 +78,7 @@ def test_expired_gmail_alerts_hr_once_and_reconnect_catches_up(database, monkeyp
     banner = inbox(database, owner.tenant_id)["reconnect"]
     assert [row["address"] for row in banner] == [mailbox["mailbox_address"]]
 
-    save_mailbox(
-        database, owner, mailbox["mailbox_address"], f"ca_{uuid4().hex}", user_id(owner)
-    )
+    save_mailbox(database, owner, mailbox["mailbox_address"], f"ca_{uuid4().hex}", user_id(owner))
     box, alerts, _ = state(database, owner, mailbox)
     assert box["status"] == "active"
     # The next poll reads from the last good sync, so mail sent while broken still arrives.
@@ -127,7 +125,9 @@ def test_admin_email_names_the_inbox_and_stops_after_reconnect(database, monkeyp
     def send(to, subject, body):
         sent.append((to, subject, body))
 
-    mailbox_health.notify_admin(database, LIVE, send, owner.tenant_id, mailbox["id"], owner.member_id)
+    mailbox_health.notify_admin(
+        database, LIVE, send, owner.tenant_id, mailbox["id"], owner.member_id
+    )
     [(to, subject, body)] = sent
     assert to == owner.email
     assert subject == "Action needed: reconnect the Gmail inbox"
@@ -136,7 +136,9 @@ def test_admin_email_names_the_inbox_and_stops_after_reconnect(database, monkeyp
 
     disconnect(database, LIVE, owner, mailbox["id"])
     assert all(alert["resolved_at"] for alert in state(database, owner, mailbox)[1])
-    mailbox_health.notify_admin(database, LIVE, send, owner.tenant_id, mailbox["id"], owner.member_id)
+    mailbox_health.notify_admin(
+        database, LIVE, send, owner.tenant_id, mailbox["id"], owner.member_id
+    )
     assert len(sent) == 1
 
 
