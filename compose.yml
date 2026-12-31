@@ -212,6 +212,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 12
+    mem_limit: ${FRONTDESK_API_MEMORY:-1g}
+    memswap_limit: ${FRONTDESK_API_MEMORY:-1g}
+    pids_limit: 512
 
   intake-worker:
     <<: *runtime
@@ -225,6 +228,9 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    mem_limit: ${FRONTDESK_INTAKE_WORKER_MEMORY:-1536m}
+    memswap_limit: ${FRONTDESK_INTAKE_WORKER_MEMORY:-1536m}
+    pids_limit: 512
     healthcheck: *worker-health
     restart: unless-stopped
 
@@ -236,6 +242,9 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    mem_limit: ${FRONTDESK_EMAIL_WORKER_MEMORY:-1g}
+    memswap_limit: ${FRONTDESK_EMAIL_WORKER_MEMORY:-1g}
+    pids_limit: 512
     healthcheck: *worker-health
     restart: unless-stopped
 
@@ -248,6 +257,9 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    mem_limit: ${FRONTDESK_SCHEDULER_MEMORY:-384m}
+    memswap_limit: ${FRONTDESK_SCHEDULER_MEMORY:-384m}
+    pids_limit: 512
     healthcheck: *worker-health
     restart: unless-stopped
 
@@ -302,6 +314,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 12
+    mem_limit: ${FRONTDESK_VOICE_MEMORY:-1536m}
+    memswap_limit: ${FRONTDESK_VOICE_MEMORY:-1536m}
+    pids_limit: 512
     restart: unless-stopped
 
   callback-gateway:
