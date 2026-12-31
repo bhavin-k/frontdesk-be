@@ -29,6 +29,13 @@ from voice_agent.modules.screening_flows import pipeline
 
 logger = logging.getLogger(__name__)
 TIMEOUT_REPLAY_SECONDS = 10
+pytestmark = [
+    pytest.mark.live_llm,
+    pytest.mark.skipif(
+        "VOICE_REPLAY_ATTEMPT" not in os.environ,
+        reason="Set VOICE_REPLAY_ATTEMPT to a stored call attempt in the development database.",
+    ),
+]
 
 
 async def begin(caller: TextCaller) -> None:

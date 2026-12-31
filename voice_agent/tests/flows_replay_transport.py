@@ -74,6 +74,8 @@ class TextCaller:
         async with asyncio.timeout(TURN_TIMEOUT):
             while True:
                 await asyncio.sleep(0.10)
+                if self.session.end_reason is not None:
+                    break
                 if (
                     self.session.turn == turn
                     and not self.session.response_pending
