@@ -1,7 +1,10 @@
 from contextlib import suppress
+from uuid import UUID
 
 import phonenumbers
 from email_validator import EmailNotValidError, validate_email
+
+from recruitment.common.models.database import Connection
 
 
 def normalize_email(value: str) -> str:
@@ -20,3 +23,16 @@ def normalize_phone(value: str, region: str | None = "IN") -> str:
         except phonenumbers.NumberParseException:
             pass
     return ""
+
+
+def extend_retention(connection: Connection, tenant: UUID, candidate: UUID) -> None:
+    """Restart the retention clock for active candidates, reviving expired records."""
+    connection.execute(
+        """UPDATE frontdesk.candidates c SET updated_at=now(),
+                  retention_expires_at=GREATEST(c.retention_expires_at,
+                      now() + t.candidate_retention_days * interval '1 day')
+           FROM frontdesk.tenants t
+           WHERE t.id=c.tenant_id AND c.tenant_id=%s AND c.id=%s
+             AND c.retention_expires_at IS NOT NULL""",
+        (tenant, candidate),
+    )

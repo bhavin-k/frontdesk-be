@@ -254,6 +254,8 @@ class BulkIntake:
                     "candidate_notes",
                     "candidate_note_answers",
                     "secondary_email",
+                    "sender_email",
+                    "matched_email",
                     "duplicate_revision_id",
                     "hr_details",
                 )

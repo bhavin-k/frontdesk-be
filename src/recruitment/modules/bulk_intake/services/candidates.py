@@ -8,7 +8,11 @@ from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.core.errors import AppError
 from recruitment.modules.bulk_intake.models.records import enqueue, read_asset, update_asset
 from recruitment.modules.bulk_intake.schemas.batch import ConfirmIdentity
-from recruitment.modules.candidates.models.profiles import normalize_email, normalize_phone
+from recruitment.modules.candidates.models.profiles import (
+    extend_retention,
+    normalize_email,
+    normalize_phone,
+)
 from recruitment.modules.document_processing.schemas.documents import DocumentFacts
 from recruitment.modules.jd_indexing.services.publication import data_payload
 
@@ -17,7 +21,7 @@ EMAIL = TypeAdapter(EmailStr)
 
 def existing_contact(connection: Connection, tenant: UUID, email: str) -> Row | None:
     return connection.execute(
-        """SELECT id,full_name FROM frontdesk.candidates
+        """SELECT id,full_name,email FROM frontdesk.candidates
            WHERE tenant_id=%s AND email=%s FOR UPDATE""",
         (tenant, email),
     ).fetchone()
@@ -36,6 +40,12 @@ def email_contacts(
     return connection.execute(
         """SELECT c.id,c.full_name,c.email,c.phone_e164,
                   coalesce(c.phone_e164,latest.phone) AS known_phone,
+                  (c.email=%s OR EXISTS (
+                      SELECT 1 FROM frontdesk.resume_revisions r
+                      WHERE (r.tenant_id,r.candidate_id)=(c.tenant_id,c.id)
+                        AND (LOWER(r.extracted_data->>'secondary_email')=%s
+                          OR r.extracted_data->'contact_aliases' ? %s)
+                  )) AS sender_known,
                   (c.email=ANY(%s) OR EXISTS (
                       SELECT 1 FROM frontdesk.resume_revisions r
                       WHERE (r.tenant_id,r.candidate_id)=(c.tenant_id,c.id)
@@ -51,7 +61,7 @@ def email_contacts(
                WHERE (r.tenant_id,r.candidate_id)=(c.tenant_id,c.id)
                ORDER BY r.revision DESC LIMIT 1
            ) latest ON true
-           WHERE c.tenant_id=%s AND (c.retention_expires_at IS NULL OR c.retention_expires_at>now())
+           WHERE c.tenant_id=%s
              AND (c.email=ANY(%s) OR EXISTS (
                  SELECT 1 FROM frontdesk.resume_revisions r
                  WHERE (r.tenant_id,r.candidate_id)=(c.tenant_id,c.id)
@@ -61,8 +71,69 @@ def email_contacts(
              ) OR (%s<>'' AND regexp_replace(
                  coalesce(c.phone_e164,latest.phone,''),'[^0-9]','','g')=ANY(%s)))
            FOR UPDATE OF c""",
-        (emails, emails, emails, emails, tenant, emails, emails, emails, emails, digits, variants),
+        (
+            sender,
+            sender,
+            sender,
+            emails,
+            emails,
+            emails,
+            emails,
+            tenant,
+            emails,
+            emails,
+            emails,
+            emails,
+            digits,
+            variants,
+        ),
     ).fetchall()
+
+
+def route_to_identity_review(
+    connection: Connection,
+    tenant: UUID,
+    file: UUID,
+    metadata: Row,
+    facts: DocumentFacts,
+    source: Row,
+    secondary: str | None,
+    matched: Row | None,
+) -> None:
+    update_asset(
+        connection,
+        tenant,
+        file,
+        **{
+            **metadata,
+            "status": "identity_review",
+            "code": "IDENTITY_CONFLICT",
+            "contact_needed": True,
+            "secondary_email": secondary,
+            "sender_email": source["sender"],
+            "matched_candidate_id": str(matched["id"]) if matched else None,
+            "matched_email": matched["email"] if matched else None,
+            "facts": facts.model_copy(update={"email": source["sender"]}).model_dump(mode="json"),
+        },
+    )
+    connection.execute(
+        """UPDATE frontdesk.email_threads SET intake_status='identity_review',
+                  identity_conflict_note='Review matching email addresses and phone.'
+           WHERE tenant_id=%s AND id=%s""",
+        (tenant, source["thread_id"]),
+    )
+
+
+def matched_candidate(
+    connection: Connection, tenant: UUID, metadata: Row, sender: str
+) -> Row | None:
+    if not metadata.get("matched_candidate_id"):
+        return existing_contact(connection, tenant, sender)
+    return connection.execute(
+        """SELECT id,full_name,email FROM frontdesk.candidates
+           WHERE tenant_id=%s AND id=%s FOR UPDATE""",
+        (tenant, UUID(metadata["matched_candidate_id"])),
+    ).fetchone()
 
 
 def register_cv(
@@ -74,7 +145,7 @@ def register_cv(
     identity: ConfirmIdentity | None = None,
 ) -> UUID | None:
     name = (identity.name if identity else facts.name or "").strip() or None
-    email: str | None = identity.email.casefold() if identity else None
+    email: str | None = identity.email.casefold() if identity and identity.email else None
     if identity is None and facts.email and name:
         try:
             proposed_email = EMAIL.validate_python(facts.email).casefold()
@@ -100,11 +171,41 @@ def register_cv(
         contacts = email_contacts(connection, tenant, email, secondary, phone)
         candidate = contacts[0] if len(contacts) == 1 else None
         if identity:
-            if identity.email.casefold() != email:
+            candidate = matched_candidate(connection, tenant, metadata, email)
+            owner = existing_contact(connection, tenant, email)
+            if identity.decision == "new_candidate":
+                if owner:
+                    raise AppError(
+                        "IDENTITY_CONFLICT",
+                        "The sender's email already belongs to a candidate.",
+                        409,
+                    )
+                candidate = None
+                if secondary and email_contacts(connection, tenant, secondary, None, ""):
+                    secondary = None
+            elif not candidate:
                 raise AppError(
-                    "IDENTITY_CONFLICT", "Use the sender's email as the primary contact.", 409
+                    "IDENTITY_CONFLICT", "No single existing candidate matches this CV.", 409
                 )
-            candidate = existing_contact(connection, tenant, email)
+            elif identity.decision == "keep_existing":
+                if candidate["email"] and candidate["email"] != email:
+                    aliases.append(email)
+                    email = candidate["email"]
+            elif candidate["email"] != email:
+                if owner:
+                    raise AppError(
+                        "IDENTITY_CONFLICT",
+                        "The sender's email already belongs to a candidate.",
+                        409,
+                    )
+                if candidate["email"]:
+                    aliases.append(candidate["email"])
+                connection.execute(
+                    """UPDATE frontdesk.candidates
+                       SET email=%s,email_verified_at=NULL,updated_at=now()
+                       WHERE tenant_id=%s AND id=%s""",
+                    (email, tenant, candidate["id"]),
+                )
         elif contacts:
             known_phone = normalize_phone(candidate["known_phone"] or "") if candidate else ""
             name_agrees = bool(
@@ -120,52 +221,36 @@ def register_cv(
                 or (phone and known_phone and not phone_agrees)
                 or (candidate["full_name"] and name and not name_agrees and not phone_agrees)
                 or (candidate["email"] != email and not (phone_agrees or name_agrees))
+                # Only HR may attach a CV from an unknown address to an existing candidate.
+                or (
+                    candidate["email"]
+                    and candidate["email"] != email
+                    and not candidate["sender_known"]
+                )
             )
             if conflict:
-                update_asset(
-                    connection,
-                    tenant,
-                    file,
-                    **{
-                        **metadata,
-                        "status": "identity_review",
-                        "code": "IDENTITY_CONFLICT",
-                        "contact_needed": True,
-                        "secondary_email": secondary,
-                        "facts": facts.model_copy(update={"email": email}).model_dump(mode="json"),
-                    },
-                )
-                connection.execute(
-                    """UPDATE frontdesk.email_threads SET intake_status='identity_review',
-                              identity_conflict_note='Review matching email addresses and phone.'
-                       WHERE tenant_id=%s AND id=%s""",
-                    (tenant, source["thread_id"]),
+                route_to_identity_review(
+                    connection, tenant, file, metadata, facts, source, secondary, candidate
                 )
                 return None
-        if candidate and candidate.get("email") != email:
-            previous = candidate.get("email")
-            if previous:
-                aliases.append(previous)
-                connection.execute(
-                    """UPDATE frontdesk.candidates
-                       SET email=%s,email_verified_at=NULL,updated_at=now()
-                       WHERE tenant_id=%s AND id=%s""",
-                    (email, tenant, candidate["id"]),
-                )
+            if candidate and candidate["email"] and candidate["email"] != email:
+                email = candidate["email"]
         if secondary:
             aliases.append(secondary)
     else:
         candidate = existing_contact(connection, tenant, email) if email else None
         if email and not candidate:
             contacts = [
-                contact for contact in email_contacts(connection, tenant, email, None, phone)
+                contact
+                for contact in email_contacts(connection, tenant, email, None, phone)
                 if contact["email_match"]
             ]
             if len(contacts) == 1 and contacts[0]["email"] != email:
                 contact = contacts[0]
                 known_phone = normalize_phone(contact["known_phone"] or "")
                 if (not phone or not known_phone or phone == known_phone) and (
-                    not contact["full_name"] or not name
+                    not contact["full_name"]
+                    or not name
                     or contact["full_name"].casefold() == name.casefold()
                 ):
                     candidate = contact
@@ -185,14 +270,11 @@ def register_cv(
     if candidate:
         candidate_id = candidate["id"]
         connection.execute(
-            """UPDATE frontdesk.candidates
-               SET full_name=coalesce(full_name,%s), updated_at=now(),
-                   retention_expires_at=GREATEST(retention_expires_at,
-                       now() + (SELECT candidate_retention_days FROM frontdesk.tenants
-                                WHERE id=%s) * interval '1 day')
+            """UPDATE frontdesk.candidates SET full_name=coalesce(full_name,%s), updated_at=now()
                WHERE tenant_id=%s AND id=%s""",
-            (name, tenant, tenant, candidate_id),
+            (name, tenant, candidate_id),
         )
+        extend_retention(connection, tenant, candidate_id)
         if source:
             duplicate = connection.execute(
                 """SELECT r.id FROM frontdesk.resume_revisions r
@@ -306,9 +388,12 @@ class CandidateIntake:
                 raise AppError("DOCUMENT_ARCHIVED", "This CV has been archived.", 409)
             if asset["kind"] != "cv":
                 raise AppError("WRONG_DOCUMENT_TYPE", "Select a CV file.")
-            name, email = identity.name.strip(), identity.email.casefold()
+            name = identity.name.strip()
             revision_id = metadata.get("revision_id")
             if revision_id:
+                if not identity.email:
+                    raise AppError("CONTACT_NEEDED", "Enter the candidate's email.", 422)
+                email = identity.email.casefold()
                 revision = UUID(revision_id)
                 if metadata.get("identity") == {"name": name, "email": email}:
                     return revision

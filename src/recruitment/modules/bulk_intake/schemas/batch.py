@@ -1,3 +1,4 @@
+from typing import Literal
 from uuid import UUID
 
 from pydantic import EmailStr, Field, field_validator, model_validator
@@ -35,7 +36,15 @@ class CreateBatch(Contract):
 
 class ConfirmIdentity(Contract):
     name: str = Field(min_length=1, max_length=200, pattern=r"\S")
-    email: EmailStr
+    email: EmailStr | None = None
+    # Emailed CVs that match an existing candidate from another address need an HR decision.
+    decision: Literal["keep_existing", "switch_to_sender", "new_candidate"] | None = None
+
+    @model_validator(mode="after")
+    def validate_choice(self) -> "ConfirmIdentity":
+        if (self.email is None) == (self.decision is None):
+            raise ValueError("Enter an email or choose how to handle the sender's address.")
+        return self
 
 
 class CandidateDetails(Contract):
