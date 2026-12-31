@@ -298,10 +298,10 @@ def carrier_outcome(attempt: Attempt, status: str) -> Outcome:
     """Normalize the small set of carrier statuses used by standalone screening."""
     if status in {"busy"}:
         return "busy"
-    if status in {"failed", "cancel", "cancelled", "canceled"}:
-        return "failed"
     if status in {"voicemail", "machine"}:
         return "voicemail"
     if status in {"timeout", "no_answer", "no-answer"}:
         return "no_answer"
+    # Indian carriers report a declined ring as "failed" (Internal Error From Carrier), so a
+    # carrier failure is an unreached call to retry, never a reason to cancel the screening.
     return "disconnected" if attempt.answered_at else "no_answer"

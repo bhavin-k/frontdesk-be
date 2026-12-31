@@ -282,6 +282,26 @@ def test_machine_detection_ends_the_call_as_voicemail(
 
 
 @pytest.mark.integration
+def test_declined_ring_is_retried_not_cancelled(shared_database: SharedDatabase) -> None:
+    async def exercise() -> None:
+        booking = await ats_booking(shared_database)
+        attempts = booking.attempts()
+        attempt = await attempts.get(booking.attempt)
+        assert attempt and await attempts.reserve(attempt)
+        assert await attempts.bind(attempt, str(uuid4()), answered=False)
+        ringing = await attempts.get(booking.attempt)
+        assert ringing is not None
+        await booking.calls(live_settings(), lambda _: httpx.Response(404)).terminal(
+            ringing, "failed"
+        )
+        state = await booking.state()
+        assert state["attempts"] == [("ended", "no_answer"), ("queued", None)]
+        assert state["status"] == "booked" and state["alerts"] == []
+
+    run(exercise())
+
+
+@pytest.mark.integration
 def test_sweeper_closes_calls_whose_hangup_was_lost(shared_database: SharedDatabase) -> None:
     async def exercise() -> None:
         ringing, lost = await ats_booking(shared_database), await ats_booking(shared_database)
