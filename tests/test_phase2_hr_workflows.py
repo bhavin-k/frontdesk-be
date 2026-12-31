@@ -23,6 +23,9 @@ def test_tenant_screening_hours():
     ]
     assert allowed("admin", "PATCH", "screening-hours")
     assert not allowed("manager", "PATCH", "screening-hours")
+    assert allowed("viewer", "GET", "ats/screenings/s")
+    assert not allowed("viewer", "GET", "ats/screenings/s/test-link")
+    assert allowed("recruiter", "GET", "ats/screenings/s/test-link")
     for start, end in [(600, 600), (630, 600), (601, 660), (0, 1470)]:
         with pytest.raises(ValidationError):
             ScreeningHours(start=start, end=end)

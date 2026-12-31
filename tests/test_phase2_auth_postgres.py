@@ -347,3 +347,35 @@ def test_revoke_is_limited_per_address(client, owner):
         "/api/v1/auth/sessions/revoke", json={"token": "u" * 64}, headers=headers(ip)
     )
     assert limited.status_code == 429
+
+
+def bearer(session: dict[str, object]) -> dict[str, str]:
+    return {"authorization": "Bearer " + str(session["access_token"])}
+
+
+def test_viewers_cannot_change_screenings_or_open_test_links(client, app):
+    _, admin = verified_user(client, app)
+    _, viewer = verified_user(client, app)
+    tenant = client.post("/api/v1/tenants", json={"name": "Fictional"}, headers=bearer(admin))
+    tenant_id = tenant.json()["id"]
+    viewer_id = client.get("/api/v1/auth/sessions/current", headers=bearer(viewer)).json()["id"]
+    base = f"/api/v1/tenants/{tenant_id}"
+    assert (
+        client.post(
+            base + "/members", json={"user_id": viewer_id}, headers=bearer(admin)
+        ).status_code
+        == 201
+    )
+    role = client.patch(
+        f"{base}/members/{viewer_id}", json={"role": "viewer"}, headers=bearer(admin)
+    )
+    assert role.json()["role"] == "viewer"
+    screening = uuid4()
+    for method, path, body in [
+        ("POST", f"/ats/alerts/{uuid4()}", {"decision": "confirm"}),
+        ("POST", f"/ats/screenings/{screening}/withdraw-consent", None),
+        ("GET", f"/ats/screenings/{screening}/test-link", None),
+    ]:
+        response = client.request(method, base + path, json=body, headers=bearer(viewer))
+        assert response.status_code == 403, path
+        assert response.json()["error"]["code"] == "FORBIDDEN"
