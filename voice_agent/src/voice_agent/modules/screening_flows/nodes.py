@@ -230,16 +230,24 @@ def tool_parameters(contract: type[Contract]) -> tuple[dict[str, Any], list[str]
 
 
 NODE_INSTRUCTIONS: dict[Node, str] = {
-    Node.IDENTITY: "Confirm who answered. Use confirm_identity only on a clear identity reply.",
+    Node.IDENTITY: (
+        "Confirm who answered. Use confirm_identity only on an explicit answer to the identity "
+        "question; a bare hello or silence confirms nothing. For a voicemail or automated "
+        "greeting, use repeat_opening. If the caller says they can't talk now, use "
+        "leave_before_start with candidate_unavailable."
+    ),
     Node.CONSENT: (
         "Wait for clear agreement to the consent prompt. A bare 'why?' after the disclosure "
         "asks why the audio or transcript is kept. Use explain_screening_process for that, "
-        "describe_screening for question format or timing, and answer_company_question for company."
+        "describe_screening for question format or timing, and answer_company_question for "
+        "company. If they say they can't talk now, use leave_before_start with "
+        "candidate_unavailable."
     ),
     Node.GENERAL: (
         "Use describe_screening for question types and timing, and explain_screening_process for "
         "consent or transcript questions. Answer company questions with an approved fact. "
-        "Use fact_number 0 if no fact answers it. When the caller is ready, return_to_consent."
+        "Use fact_number 0 if no fact answers it. When the caller is ready, return_to_consent. "
+        "If they say they can't talk now, use leave_before_start with candidate_unavailable."
     ),
     Node.QUESTION: (
         "The active question and candidate evidence are in service progress. For an answer, "
@@ -270,6 +278,7 @@ TOOL_SCHEMAS: dict[str, tuple[type[Contract], str]] = {
     "confirm_identity": (
         IdentityCheck,
         "Use immediately when the caller confirms their identity, e.g. 'Yes, this is Asha.' "
+        "Never use it for a voicemail or automated greeting, or when they say they can't talk now. "
         "Thank them once. If you add an invitation for questions, keep it separate and short. "
         "Identity is now confirmed, so do not ask them to verify again.",
     ),
@@ -280,7 +289,8 @@ TOOL_SCHEMAS: dict[str, tuple[type[Contract], str]] = {
     ),
     "repeat_opening": (
         Contract,
-        "Repeat only if the caller requests it or opening_prompt_delivered is false. "
+        "Repeat only if the caller requests it, opening_prompt_delivered is false, or a voicemail "
+        "or automated greeting answered instead of a person. "
         "A clear yes or no to the completed prompt needs the appropriate decision tool.",
     ),
     "describe_screening": (
@@ -319,9 +329,10 @@ TOOL_SCHEMAS: dict[str, tuple[type[Contract], str]] = {
     ),
     "leave_before_start": (
         OpeningExit,
-        "Use candidate_unavailable when they ask to reschedule, cannot take the interview, "
-        "or want another time. Use declined for refusal of consent or wrong_person if they say "
-        "the named candidate did not answer. The service gives the reason and rebooking advice.",
+        "Use candidate_unavailable the first time they ask to reschedule, say they can't talk now, "
+        "or want another time, even if they also confirmed who they are. Use declined for refusal "
+        "of consent or wrong_person if they say the named candidate did not answer. The service "
+        "gives the reason and rebooking advice.",
     ),
     "leave_screening": (
         ScreeningExit,
