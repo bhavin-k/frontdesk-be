@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from math import ceil
 from uuid import UUID
 
 from recruitment.common.models.database import Connection, Row
@@ -6,7 +7,7 @@ from recruitment.common.services.database import SharedDatabase, lock
 from recruitment.common.services.sarvam import SarvamDocuments
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
-from recruitment.modules.bulk_intake.models.records import enqueue
+from recruitment.modules.bulk_intake.models.records import JOB_PREFIX, enqueue
 from recruitment.modules.cv_matching.services.matching import facts_for, scrub
 from recruitment.modules.email.adapters.composio import REJECTED, mailer
 from recruitment.modules.screening.services.booking_tokens import (
@@ -44,6 +45,35 @@ BOOKING_EMAIL_PREFIXES = (
     "details_complete:",
     "rebook:",
 )
+TOKEN_EMAIL_PREFIXES = ("details_complete:", "rebook:", "reply_reschedule:", "phone_change:")
+EXPIRABLE = ("invited", "awaiting_rebooking")
+
+
+def issues_token(kind: str) -> bool:
+    return kind == "invite" or kind.startswith(TOKEN_EMAIL_PREFIXES)
+
+
+def schedule_expiry(
+    connection: Connection, tenant: UUID, screening: UUID, expiry: datetime
+) -> None:
+    """Expire the screening when this booking link lapses.
+
+    The key names the expiry, so a reissued link gets its own timer instead of being dropped.
+    """
+    kind = f"invite_expiry:{int(expiry.timestamp())}"
+    key = f"{kind}:{screening}"
+    enqueue(
+        connection,
+        tenant,
+        "screening_follow_up",
+        key,
+        {"action": "screening_timer", "screening": str(screening), "kind": kind},
+    )
+    connection.execute(
+        """UPDATE frontdesk.workflow_jobs SET run_at=%s
+           WHERE tenant_id=%s AND dedupe_key=%s AND status='queued'""",
+        (expiry, tenant, f"{JOB_PREFIX}{key}"),
+    )
 
 
 def follow_up_allowed(connection: Connection, tenant: UUID, thread: Row, kind: str) -> bool:
@@ -465,12 +495,8 @@ class ScreeningMailJobs:
                     raise MailDeferred(3600)
                 if day_count and (day_count["too_recent"] or day_count["in_flight"]):
                     raise MailDeferred(60)
-            if not reconcile and (
-                kind == "invite"
-                or kind.startswith(
-                    ("details_complete:", "rebook:", "reply_reschedule:", "phone_change:")
-                )
-            ):
+            with_link = booking_email and (not ask_for_details or kind.startswith("phone_change:"))
+            if not reconcile and issues_token(kind):
                 expiry = datetime.now(UTC) + INVITE_LIFETIME
                 connection.execute(
                     """UPDATE frontdesk.screenings SET booking_token_hash=%s,
@@ -530,7 +556,7 @@ class ScreeningMailJobs:
                 self.settle(tenant, message, "unknown", "DELIVERY_UNCONFIRMED")
                 raise ProviderError("DELIVERY_UNCONFIRMED", retryable=True)
         else:
-            if booking_email and (not ask_for_details or kind.startswith("phone_change:")):
+            if with_link:
                 body += "\n\n" + booking_url(self.settings, thread)
             try:
                 result = adapter.send(
@@ -575,12 +601,12 @@ class ScreeningMailJobs:
                        WHERE tenant_id=%s AND id=%s AND follow_up_count<%s""",
                     (tenant, screening, MAX_INFORMATION_FOLLOW_UPS),
                 )
+            if with_link and issues_token(kind):
+                schedule_expiry(connection, tenant, screening, thread["booking_token_expires_at"])
             timers: tuple[tuple[str, int], ...] = (
                 ("followup1", 24),
                 ("followup2", 48),
             )
-            if not ask_for_details:
-                timers += (("invite_expiry", 168),)
             if kind.startswith("details_complete:"):
                 timers = tuple((f"{name}:{message}", hours) for name, hours in timers)
             if kind == "invite" or kind.startswith("details_complete:"):
@@ -690,17 +716,26 @@ class ScreeningMailJobs:
                        WHERE tenant_id=%s AND id=%s AND status='awaiting_rebooking'""",
                     (token_hash(token), expiry, tenant, screening),
                 )
+                schedule_expiry(connection, tenant, screening, expiry)
                 enqueue_message(connection, tenant, thread, rebook_kind, missed_call_body(dialled))
                 return
-            if not thread or thread["status"] != "invited":
-                return
             if kind == "invite_expiry" or kind.startswith("invite_expiry:"):
+                if not thread or thread["status"] not in EXPIRABLE:
+                    return
+                expires = thread["booking_token_expires_at"]
+                if expires is None:
+                    return
+                if expires > datetime.now(UTC):
+                    # The link was reissued after this timer was set, so wait for the new expiry.
+                    raise MailDeferred(ceil((expires - datetime.now(UTC)).total_seconds()))
                 connection.execute(
                     """UPDATE frontdesk.screenings SET status='expired',updated_at=now()
-                       WHERE tenant_id=%s AND id=%s AND status='invited'
-                         AND booking_token_expires_at<=now()""",
-                    (tenant, screening),
+                       WHERE tenant_id=%s AND id=%s AND status=ANY(%s)
+                         AND booking_token_expires_at<=%s""",
+                    (tenant, screening, list(EXPIRABLE), datetime.now(UTC)),
                 )
+                return
+            if not thread or thread["status"] != "invited":
                 return
             if not can_send(thread):
                 return
