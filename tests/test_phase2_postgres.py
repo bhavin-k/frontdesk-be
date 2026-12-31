@@ -270,6 +270,23 @@ def test_shared_schema_has_no_legacy_recruitment_tables(database):
     }
 
 
+def test_rerun_migrations_keep_unchanged_constraints(database):
+    names = [
+        "applications_stage_check",
+        "workflow_jobs_job_type_check",
+        "job_openings_screening_question_set",
+        "tenant_members_role_check",
+    ]
+    query = "SELECT conname,oid FROM pg_constraint WHERE conname = ANY(%s) ORDER BY conname"
+    with psycopg.connect(os.environ["FRONTDESK_PHASE2_TEST_OWNER"], autocommit=True) as owner:
+        before = owner.execute(query, (names,)).fetchall()
+        for filename in ("005_ats.sql", "009_remove_better_auth.sql"):
+            owner.execute((ROOT / "database/frontdesk" / filename).read_text())
+        assert len(before) == 4
+        # A replaced constraint gets a new oid, so equal oids mean no table was locked and scanned.
+        assert owner.execute(query, (names,)).fetchall() == before
+
+
 @pytest.mark.parametrize(
     "statement",
     [

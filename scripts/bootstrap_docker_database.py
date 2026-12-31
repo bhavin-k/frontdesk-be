@@ -20,6 +20,12 @@ def migration_url() -> str:
     return f"postgresql+psycopg://frontdesk_owner:{password}@frontdesk-postgres/{database}"
 
 
+def limit_waits(connection: psycopg.Connection) -> None:
+    """Fail a re-run on a live database instead of queueing: a waiting DDL lock blocks traffic."""
+    connection.execute("SET lock_timeout = '10s'")
+    connection.execute("SET statement_timeout = '5min'")
+
+
 def ensure_runtime_role(connection: psycopg.Connection, name: str, password: str) -> None:
     if connection.execute("SELECT FROM pg_roles WHERE rolname = %s", (name,)).fetchone() is None:
         connection.execute(
@@ -40,6 +46,7 @@ def main() -> None:
     }
     with psycopg.connect(owner_url, autocommit=True, connect_timeout=5) as connection:
         connection.execute("SELECT pg_advisory_lock(13068, 2)")
+        limit_waits(connection)
         namespace = connection.execute("SELECT to_regnamespace('frontdesk')").fetchone()
         if namespace == (None,):
             connection.execute(
@@ -85,6 +92,7 @@ def main() -> None:
             row_factory=dict_row,
             options="-c search_path=ats_checkpoints,public",
         ) as checkpointer:
+            limit_waits(checkpointer)
             PostgresSaver(checkpointer).setup()
             checkpointer.execute(
                 """GRANT SELECT, INSERT, UPDATE, DELETE ON ats_checkpoints.checkpoints,
