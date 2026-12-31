@@ -11,7 +11,26 @@ permissions:
 jobs:
   guard:
     runs-on: ubuntu-latest
+    env:
+      GUARD: scripts/check_no_autorun.py
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: change
+      # A pull request must not weaken the guard that checks it, so the base branch's copy runs.
+      # The workflow itself still comes from the pull request: CODEOWNERS covers /.github/ and
+      # branch protection must require code owner review for that to hold.
+      - name: Check out the guard from the base branch
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          sparse-checkout: ${{ env.GUARD }}
+          sparse-checkout-cone-mode: false
       - name: No auto-run tasks, loaders or committed secrets
-        run: python3 scripts/check_no_autorun.py
+        run: |
+          guard="change/$GUARD"
+          # A base branch that predates the guard runs the pull request's own copy.
+          if [ -f "base/$GUARD" ]; then guard="base/$GUARD"; fi
+          python3 "$guard" change
