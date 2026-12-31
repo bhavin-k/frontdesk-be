@@ -1,7 +1,9 @@
 """Dial policy, carrier errors, voicemail, retries, stale calls and regrading (Plivo mocked)."""
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
@@ -20,19 +22,27 @@ from ats_calls import (
 from conftest import SharedDatabase
 from pydantic import ValidationError
 
-from voice_agent.adapters.jobs import GRADE_JOBS, Jobs
+from voice_agent.adapters.jobs import DIAL_JOBS, GRADE_JOBS, Jobs
 from voice_agent.adapters.plivo import DialRejected, DialRetryable, Plivo
 from voice_agent.adapters.screenings import Screenings
 from voice_agent.core.config import Settings, india_mobile
 from voice_agent.modules.screening.call_service import (
+    CALL_NOT_STARTED,
     CARRIER_REJECTED,
     CARRIER_UNAVAILABLE,
     NOT_ALLOWED,
     NOT_MOBILE,
     STATUS_UNKNOWN,
 )
-from voice_agent.modules.screening.contracts import Job, QuestionProgress, TranscriptTurn
+from voice_agent.modules.screening.contracts import (
+    GradeProposal,
+    Job,
+    ProposedGrades,
+    QuestionProgress,
+    TranscriptTurn,
+)
 from voice_agent.modules.screening.grading import grade
+from voice_agent.modules.screening.worker import Worker
 
 OTHER_MOBILE = "+919876543211"
 LANDLINE = "+912226500000"
@@ -411,5 +421,120 @@ def test_resumed_screening_is_regraded(shared_database: SharedDatabase) -> None:
         await grade_next(booking)
         state = await booking.state()
         assert state["grading_status"] == "ready" and state["grading_revision"] == 2
+
+    run(exercise())
+
+
+@pytest.mark.integration
+def test_dial_job_out_of_retries_goes_to_a_recruiter(shared_database: SharedDatabase) -> None:
+    async def exercise() -> None:
+        def broken(request: httpx.Request) -> httpx.Response:
+            raise RuntimeError("carrier client failure")
+
+        for dialed in (False, True):
+            booking = await ats_booking(shared_database)
+            calls = booking.calls(live_settings(), broken)
+            if not dialed:
+                calls.voice.read = AsyncMock(side_effect=RuntimeError("settings unavailable"))
+            jobs = Jobs(booking.db, ats_enabled=True)
+            [row] = await booking.rows(
+                """UPDATE workflow_jobs SET run_at=now(),max_attempts=1 WHERE tenant_id=%s
+                   AND job_type='dial_attempt' RETURNING id""",
+                booking.tenant,
+            )
+            job = await jobs.claim(DIAL_JOBS, booking.tenant, row["id"])
+            assert job is not None
+            await Worker(jobs, calls, Screenings(booking.db), AsyncMock()).execute(job, None)
+            state = await booking.state()
+            assert state["attempts"] == [("ended", "failed")]
+            assert state["status"] == "needs_recruiter" and state["booking"] == "no_answer"
+            assert state["handoff_reason"] == ("delivery_unknown" if dialed else "other")
+            assert state["alerts"] == [STATUS_UNKNOWN if dialed else CALL_NOT_STARTED]
+
+    run(exercise())
+
+
+@pytest.mark.integration
+def test_declined_or_withdrawn_calls_keep_no_transcript(shared_database: SharedDatabase) -> None:
+    async def exercise() -> None:
+        started = datetime.now(UTC).isoformat()
+        for outcome, reason, screening_started, kept in (
+            ("consent_withdrawn", "consent_withdrawn", started, False),
+            ("declined", "declined", None, False),
+            ("declined", "candidate_ended", started, True),
+        ):
+            booking = await ats_booking(shared_database)
+            await booking.answered()
+            await answer(booking, booking.attempt, 1, "I added an index.")
+            attempt = await booking.attempts().get(booking.attempt)
+            assert attempt is not None
+            await booking.attempts().finish(
+                attempt,
+                outcome,
+                closure={"reason": reason, "screening_started_at": screening_started},
+            )
+            turns = await booking.rows(
+                "SELECT 1 FROM call_transcript_turns WHERE attempt_id=%s", booking.attempt
+            )
+            assert bool(turns) is kept, outcome
+
+    run(exercise())
+
+
+@pytest.mark.integration
+def test_unassessed_answers_hold_the_screening_for_review(shared_database: SharedDatabase) -> None:
+    async def exercise() -> None:
+        booking = await ats_booking(shared_database)
+        await booking.answered()
+        await answer(booking, booking.attempt, 1, "I added an index and measured p95 latency.")
+        await answer(booking, booking.attempt, 2, "Yes, I can work from Mumbai.")
+        attempt = await booking.attempts().get(booking.attempt)
+        assert attempt is not None
+        await booking.attempts().finish(
+            attempt, "completed", closure={"screening_started_at": datetime.now(UTC).isoformat()}
+        )
+
+        class SkipsTheFirstQuestion:
+            async def propose(self, _model: str, _prompt: str, data: Any, **_: Any) -> Any:
+                return ProposedGrades(
+                    grades=[
+                        GradeProposal(
+                            position=item["question"]["position"],
+                            status="answered",
+                            awards=[c["points"] for c in item["question"]["rubric"]],
+                            reason="Clear, specific answer.",
+                            evidence_turns=item["allowed_evidence_turns"],
+                            answer_value=True,
+                            answer_date=None,
+                        )
+                        for item in data["answers"]
+                        if item["question"]["position"] != 1
+                    ]
+                ), {}
+
+        jobs = Jobs(booking.db, ats_enabled=True)
+        [queued] = await booking.rows(
+            """SELECT id FROM workflow_jobs WHERE tenant_id=%s AND job_type='grade_screening'""",
+            booking.tenant,
+        )
+        job = await jobs.claim(GRADE_JOBS, booking.tenant, queued["id"])
+        assert job is not None
+
+        async def grader(_provider: str) -> SkipsTheFirstQuestion:
+            return SkipsTheFirstQuestion()
+
+        await grade(Screenings(booking.db), job, booking.screening, grader)
+        [screening] = await booking.rows(
+            """SELECT grading_status,overall_score,scored_count FROM screenings WHERE id=%s""",
+            booking.screening,
+        )
+        assert screening == {
+            "grading_status": "needs_review",
+            "overall_score": Decimal("100.00"),
+            "scored_count": 1,
+        }
+        # A later failed regrade does not hide the published result.
+        await Screenings(booking.db).grading_failed(job, booking.screening)
+        assert (await booking.state())["grading_status"] == "needs_review"
 
     run(exercise())

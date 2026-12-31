@@ -29,7 +29,13 @@ from voice_agent.adapters.sarvam import Sarvam
 from voice_agent.adapters.sarvam_live import SarvamScreeningLLMService
 from voice_agent.adapters.screenings import Screenings
 from voice_agent.modules.screening.closing import close_reason_text
-from voice_agent.modules.screening.contracts import Attempt, CloseReason, Outcome
+from voice_agent.modules.screening.contracts import (
+    Attempt,
+    CloseReason,
+    OpeningConfirmation,
+    Outcome,
+    ProposedGrades,
+)
 from voice_agent.modules.screening.grading import GradeOutputError, grade
 from voice_agent.modules.screening.session import ScreeningSession
 from voice_agent.modules.screening_flows import pipeline
@@ -56,6 +62,10 @@ READY = Persona(
         "Confirm you are Asha, agree to the screening and to keeping a transcript, and answer "
         "every question fully and honestly. When asked whether you want to add anything, say no."
     ),
+)
+NOT_NOW_OPENINGS = (
+    ["Yes, this is Asha, but I'm driving right now and can't talk."],
+    ["Yes, this is Asha.", "Sorry, I can't do this now. Can we do it another time?"],
 )
 BUSY = Persona(
     name="Asha Test",
@@ -180,7 +190,7 @@ async def hang_up(
 
 
 async def grade_with_sarvam(
-    booking: Booking, sarvam: Sarvam, answered: set[int]
+    booking: Booking, sarvam: Sarvam, answered: set[int], grader: Any = None
 ) -> list[dict[str, Any]]:
     """Grade the queued revision with real Sarvam, as the worker does, and check the answers."""
     jobs = Jobs(booking.db, ats_enabled=True)
@@ -192,8 +202,8 @@ async def grade_with_sarvam(
     job = await jobs.claim(GRADE_JOBS, booking.tenant, queued["id"])
     assert job is not None
 
-    async def select(_provider: str) -> Sarvam:
-        return sarvam
+    async def select(_provider: str) -> Any:
+        return grader or sarvam
 
     for tries_left in reversed(range(job.max_attempts)):
         try:
@@ -204,7 +214,6 @@ async def grade_with_sarvam(
             if not tries_left:
                 raise
     assert await jobs.finish(job)
-    assert (await booking.state())["grading_status"] == "ready"
     items = await booking.rows(
         """SELECT position,category,score,answer_status FROM screening_items
            WHERE screening_id=%s AND position=ANY(%s) ORDER BY position""",
@@ -212,10 +221,13 @@ async def grade_with_sarvam(
         sorted(answered),
     )
     assert len(items) == len(answered), items
-    # A grade that fails validation twice is held for HR review rather than guessed.
+    # A grade that still fails validation after repair is held for HR review, never guessed.
     assert all(
         (item["score"] or 0) > 0 or item["answer_status"] == "needs_review" for item in items
     ), items
+    held = any(item["answer_status"] == "needs_review" for item in items)
+    status = (await booking.state())["grading_status"]
+    assert status == ("needs_review" if held else "ready"), (status, items)
     return items
 
 
@@ -299,6 +311,16 @@ def test_sim_3_voicemail_is_retried_and_never_graded(
 ) -> None:
     async def exercise(sarvam: Sarvam) -> None:
         monkeypatch.setattr(pipeline, "IDLE_SECONDS", SIM_IDLE_SECONDS)
+        gates: list[str] = []
+        confirm = ScreeningSession.confirm_opening
+
+        def record_gate(session: ScreeningSession, decision: OpeningConfirmation) -> bool:
+            passed = confirm(session, decision)
+            if passed:
+                gates.append(decision.gate)
+            return passed
+
+        monkeypatch.setattr(ScreeningSession, "confirm_opening", record_gate)
         booking = await ats_booking(shared_database)
         async with text_call(booking, booking.attempt, llm.key, monkeypatch) as (
             attempt,
@@ -306,9 +328,13 @@ def test_sim_3_voicemail_is_retried_and_never_graded(
             running,
         ):
             await caller.hear()
-            await caller.say(VOICEMAIL_GREETING, wait_for_speech=False)
+            said = [await caller.say(VOICEMAIL_GREETING, wait_for_speech=False)]
             outcome = await asyncio.wait_for(running, SILENT_CALL_SECONDS)
+        said.extend(drain(caller))
         assert caller.session.screening_started_at is None
+        # A voicemail greeting is not an answer to the identity question.
+        assert gates == [], said
+        assert not any("confirming" in line.casefold() for line in said), said
         assert outcome == "timeout", caller.session.end_reason
         await hang_up(booking, attempt, caller.session, outcome)
         state = await booking.state()
@@ -325,6 +351,36 @@ def test_sim_3_voicemail_is_retried_and_never_graded(
         assert state["attempts"][2:] == [("queued", None)] and state["grades"] == []
 
     simulate(request, llm, "Voice sim 3: voicemail greeting, then machine detection", exercise)
+
+
+def test_sim_4_first_not_now_ends_the_call(
+    shared_database: SharedDatabase,
+    llm: LiveLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    async def exercise(sarvam: Sarvam) -> None:
+        monkeypatch.setattr(pipeline, "IDLE_SECONDS", SIM_IDLE_SECONDS)
+        for lines in NOT_NOW_OPENINGS:
+            booking = await ats_booking(shared_database)
+            async with text_call(booking, booking.attempt, llm.key, monkeypatch) as (
+                attempt,
+                caller,
+                running,
+            ):
+                call = [("agent", await caller.hear())]
+                for line in lines:
+                    call.append(("candidate", line))
+                    reply = await caller.say(line, wait_for_speech=False)
+                    call.extend(("agent", text) for text in [reply, *drain(caller)] if text)
+                outcome = await asyncio.wait_for(running, SILENT_CALL_SECONDS)
+            # Any later prompt would be an idle check, so the first "not now" must end the call.
+            assert outcome == "callback_requested", (caller.session.end_reason, call)
+            assert caller.session.screening_started_at is None
+            await hang_up(booking, attempt, caller.session, outcome)
+            assert (await booking.state())["status"] == "awaiting_rebooking"
+
+    simulate(request, llm, "Voice sim 4: the first 'not now' ends the call", exercise)
 
 
 def test_sim_5_interrupted_screening_resumes_and_is_regraded(
@@ -359,3 +415,40 @@ def test_sim_5_interrupted_screening_resumes_and_is_regraded(
         assert (await booking.state())["grading_revision"] == 2
 
     simulate(request, llm, "Voice sim 5: dropped call resumed by HR, regraded", exercise)
+
+
+def test_sim_6_grader_failure_is_held_for_review_not_scored_zero(
+    shared_database: SharedDatabase,
+    llm: LiveLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    async def exercise(sarvam: Sarvam) -> None:
+        booking = await ats_booking(shared_database)
+        await screen_to_the_end(booking, booking.attempt, sarvam, llm.key, monkeypatch)
+        repairs: list[int] = []
+
+        class FaultyGrader:
+            """The batch reply is invalid JSON and question 2 never comes back."""
+
+            async def propose(self, model: str, prompt: str, data: Any, **options: Any) -> Any:
+                if len(data["answers"]) > 1:
+                    ProposedGrades.model_validate_json("{")
+                position = data["answers"][0]["question"]["position"]
+                repairs.append(position)
+                if position == 2:
+                    return ProposedGrades(grades=[]), {}
+                return await sarvam.propose(model, prompt, data, **options)
+
+        items = await grade_with_sarvam(booking, sarvam, {1, 2}, FaultyGrader())
+        assert sorted(repairs).count(2) == 2, repairs
+        [screening] = await booking.rows(
+            "SELECT grading_status,overall_score FROM screenings WHERE id=%s", booking.screening
+        )
+        technical, general = items
+        assert general["answer_status"] == "needs_review" and general["score"] is None
+        assert screening["grading_status"] == "needs_review"
+        # The unassessed answer is not averaged in as zero.
+        assert screening["overall_score"] == technical["score"], (screening, items)
+
+    simulate(request, llm, "Voice sim 6: grader failure held for review, not 0", exercise)
