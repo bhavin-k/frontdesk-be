@@ -5,7 +5,7 @@ from uuid import UUID, uuid5
 from langgraph.graph import END, START, StateGraph
 from psycopg.types.json import Jsonb
 
-from recruitment.common.models.database import Row
+from recruitment.common.models.database import Connection, Row
 from recruitment.common.services.database import LocalAssets, SharedDatabase, lock
 from recruitment.common.services.observability import annotate, observe
 from recruitment.common.services.sarvam import SarvamDocuments, data_part, probability
@@ -119,6 +119,31 @@ def classify_email(sarvam: SarvamDocuments, message: Row, filenames: list[str]) 
     return str(result["intent"])
 
 
+def mailbox_actor(connection: Connection, tenant: UUID, mailbox_id: UUID) -> Row | None:
+    """Load an active mailbox with the member its automated intake is recorded under.
+
+    Intake works for the workspace, but batches and their audit rows name a real member. That
+    is the member who connected the mailbox, or once they leave, the longest-standing active
+    admin (any active member if there is none). Removing the connector also raises an HR alert
+    to reconnect, so intake keeps running while the hand-over stays visible.
+    """
+    return connection.execute(
+        """SELECT m.*,t.name AS tenant_name,t.timezone,u.id AS user_id,u.name AS user_name,
+                  u.email AS user_email,tm.role,tm.id AS member_id
+           FROM frontdesk.mailbox_connections m
+           JOIN frontdesk.tenants t ON t.id=m.tenant_id
+           JOIN LATERAL (
+               SELECT id,user_id,role FROM frontdesk.tenant_members
+               WHERE tenant_id=m.tenant_id AND active
+               ORDER BY id=m.connected_by_member_id DESC,role='admin' DESC,created_at,id
+               LIMIT 1
+           ) tm ON true
+           JOIN frontdesk.users u ON u.id=tm.user_id
+           WHERE m.tenant_id=%s AND m.id=%s AND m.status='active'""",
+        (tenant, mailbox_id),
+    ).fetchone()
+
+
 def process_incoming(
     database: SharedDatabase,
     storage: LocalAssets,
@@ -134,23 +159,7 @@ def process_incoming(
         logger.info("email.intake.skipped reason=%s message=%s", reason, provider_id)
 
     with database.transaction() as connection:
-        # shortcut: intake acts as the connector, or the longest-standing active admin once the
-        # connector is removed; a dedicated system actor needs nullable audit actors.
-        mailbox = connection.execute(
-            """SELECT m.*,t.name AS tenant_name,t.timezone,u.id AS user_id,u.name AS user_name,
-                      u.email AS user_email,tm.role,tm.id AS member_id
-               FROM frontdesk.mailbox_connections m
-               JOIN frontdesk.tenants t ON t.id=m.tenant_id
-               JOIN LATERAL (
-                   SELECT id,user_id,role FROM frontdesk.tenant_members
-                   WHERE tenant_id=m.tenant_id AND active
-                   ORDER BY id=m.connected_by_member_id DESC,role='admin' DESC,created_at,id
-                   LIMIT 1
-               ) tm ON true
-               JOIN frontdesk.users u ON u.id=tm.user_id
-               WHERE m.tenant_id=%s AND m.id=%s AND m.status='active'""",
-            (tenant, mailbox_id),
-        ).fetchone()
+        mailbox = mailbox_actor(connection, tenant, mailbox_id)
     if not mailbox:
         if review_job:
             raise AppError("MAILBOX_UNAVAILABLE", "Reconnect the recruiting mailbox.", 409)
