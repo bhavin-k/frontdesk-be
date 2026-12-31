@@ -1,5 +1,14 @@
 BEGIN;
 
+-- Accounts that existed before email codes were introduced keep signing in without a code.
+-- Migrations re-run on every start, so this only fires on the first run, before auth_tokens exists.
+DO $$
+BEGIN
+    IF to_regclass('frontdesk.auth_tokens') IS NULL THEN
+        UPDATE frontdesk.users SET email_verified = true WHERE NOT email_verified;
+    END IF;
+END $$;
+
 -- Signup email codes and password reset links. Only an HMAC (codes) or SHA-256 (reset links)
 -- is stored; each is single use, expires, and a code allows a few wrong guesses.
 CREATE TABLE IF NOT EXISTS frontdesk.auth_tokens (
