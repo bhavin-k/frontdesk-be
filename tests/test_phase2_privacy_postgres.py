@@ -14,6 +14,7 @@ from test_phase2_postgres import (
     Embeddings,
     MailIntake,
     RecentBusinessHours,
+    TenantWorker,
     shortlisted_application,
     tenant,
 )
@@ -28,7 +29,6 @@ from recruitment.modules.ats.services.desk import inbox, resolve_alert
 from recruitment.modules.bulk_intake.models.archive import document, impact
 from recruitment.modules.bulk_intake.schemas.archive import DeleteConfirmation
 from recruitment.modules.bulk_intake.services.archive import archive, request_deletion
-from recruitment.modules.bulk_intake.services.worker import JobWorker
 from recruitment.modules.cv_matching.services.matching import Matcher
 from recruitment.modules.email.services.mailbox_connection import save_mailbox, user_id
 from recruitment.modules.retention.services.purge import RetentionPurge, redact_candidate
@@ -83,7 +83,7 @@ class Invited:
 
         self.screening = release_invite(database, self.settings, self.owner, self.application)["id"]
         self.storage = LocalAssets(tmp_path)
-        self.worker = JobWorker(
+        self.worker = TenantWorker(
             database,
             self.storage,
             Documents(),

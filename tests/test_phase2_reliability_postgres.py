@@ -9,6 +9,7 @@ from test_phase2_postgres import (
     Documents,
     Embeddings,
     RecentBusinessHours,
+    TenantWorker,
     database,
     missed_four_calls,
     tenant,
@@ -19,7 +20,6 @@ from recruitment.core.errors import AppError, ProviderError
 from recruitment.modules.bulk_intake.schemas.batch import ConfirmIdentity, CreateBatch, FileInput
 from recruitment.modules.bulk_intake.services.batches import BulkIntake
 from recruitment.modules.bulk_intake.services.candidates import CandidateIntake
-from recruitment.modules.bulk_intake.services.worker import JobWorker
 from recruitment.modules.cv_matching.schemas.assessment import MatchGrade
 from recruitment.modules.cv_matching.services.matching import Matcher
 from recruitment.modules.cv_matching.services.rematch import request_rematch
@@ -62,7 +62,7 @@ def drain(database, worker, owner):
 def failed_grade(database, tmp_path, owner, model, documents=None):
     storage = LocalAssets(tmp_path)
     intake = BulkIntake(database, storage)
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         storage,
         documents or Documents(),
@@ -227,7 +227,7 @@ def test_sent_rebook_link_schedules_its_own_expiry(database, tmp_path, monkeypat
         )
     # Send an hour later so the reissued link has a different expiry from the first one.
     monkeypatch.setattr(screening_mail_jobs, "datetime", HourLater)
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         LocalAssets(tmp_path),
         Documents(),

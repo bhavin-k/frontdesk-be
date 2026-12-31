@@ -47,7 +47,7 @@ from recruitment.modules.bulk_intake.services.candidates import CandidateIntake
 from recruitment.modules.bulk_intake.services.details import save_details
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, ensure_member
 from recruitment.modules.bulk_intake.services.job_tracing import trace_job, trace_recruiter_action
-from recruitment.modules.bulk_intake.services.worker import JobWorker
+from recruitment.modules.bulk_intake.services.worker import JOB_TYPES, JobWorker
 from recruitment.modules.company.services.tenancy import TenancyService
 from recruitment.modules.cv_matching.adapters.embeddings import (
     EMBEDDING_VERSION,
@@ -118,6 +118,35 @@ from recruitment.modules.workflow.adapters.streams import StreamDispatch
 ROOT = Path(__file__).resolve().parents[1]
 NO_LINKS = DeleteConfirmation(confirmed=True, matches=0, applications=0)
 pytestmark = pytest.mark.integration
+
+
+# Tenants the current test created; the test database also holds other tests' and runs' jobs.
+TEST_TENANTS: set[UUID] = set()
+
+
+class TenantWorker(JobWorker):
+    """Claim only the given tenant's due jobs, or the current test's tenants' without one.
+
+    JobWorker filters by tenant only together with a job id, so it would also run other tests'
+    jobs, such as a booking reminder that comes due at some time of day.
+    """
+
+    def claim(self, tenant=None, job=None):
+        if job is None:
+            with self.database.transaction() as connection:
+                due = connection.execute(
+                    """SELECT tenant_id,id FROM frontdesk.workflow_jobs
+                       WHERE tenant_id=ANY(%s) AND dedupe_key LIKE 'phase2:%%'
+                         AND job_type=ANY(%s) AND attempt_count<max_attempts
+                         AND ((status='queued' AND run_at<=now())
+                              OR (status='leased' AND leased_until<=now()))
+                       ORDER BY run_at,id LIMIT 1""",
+                    ([tenant] if tenant else list(TEST_TENANTS), list(JOB_TYPES)),
+                ).fetchone()
+            if due is None:
+                return None
+            tenant, job = due["tenant_id"], due["id"]
+        return super().claim(tenant, job)
 
 
 class Documents:
@@ -218,6 +247,7 @@ def database():
         for dsn in (owner, worker)
     ):
         raise RuntimeError("Phase 2 tests require their dedicated database.")
+    TEST_TENANTS.clear()
     with psycopg.connect(owner, autocommit=True) as connection:
         present = connection.execute("SELECT to_regnamespace('frontdesk')").fetchone()
         if present == (None,):
@@ -303,6 +333,7 @@ def test_recruitment_role_reads_only_the_identity_columns_it_uses(database, stat
 
 def signed_up(identity):
     """Create the workspace, user and membership that sign-up stores for a real identity."""
+    TEST_TENANTS.add(identity.tenant_id)
     with psycopg.connect(os.environ["FRONTDESK_PHASE2_TEST_OWNER"], autocommit=True) as owner:
         owner.execute(
             """INSERT INTO frontdesk.tenants (id,name,slug,timezone) VALUES (%s,%s,%s,%s)
@@ -345,7 +376,7 @@ def test_opening_close_and_reopen_preserve_revision_history(database, tmp_path):
     owner, other = tenant(), tenant()
     opening = uuid4()
     index = JobIndex(database)
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         LocalAssets(tmp_path),
         Documents(),
@@ -432,7 +463,7 @@ def test_upload_trace_links_to_document_job(database, tmp_path):
     file = UUID(batch["files"][0]["id"])
     exporter = InMemorySpanExporter()
     client = Langfuse(public_key="pk-upload-test", secret_key="sk-test", span_exporter=exporter)
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         storage,
         Documents(),
@@ -465,7 +496,7 @@ def test_bulk_pipeline_uses_locked_schema_and_scopes_every_pair(database, tmp_pa
     intake = BulkIntake(database, storage)
     reviews = HRReview(database)
     model = ContradictoryRoleDecisions(None, 1)
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         storage,
         Documents(),
@@ -831,7 +862,7 @@ def test_permanent_deletion_is_archive_only_and_removes_unused_content(
     )
     file = UUID(batch["files"][0]["id"])
     intake.upload(owner, batch["id"], file, b"test")
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         storage,
         Documents(),
@@ -905,7 +936,7 @@ def test_expired_job_is_reclaimed_by_a_restarted_worker(database, tmp_path):
     )
     file = UUID(batch["files"][0]["id"])
     intake.upload(actor, batch["id"], file, b"test")
-    first = JobWorker(
+    first = TenantWorker(
         database,
         storage,
         Documents(),
@@ -920,7 +951,7 @@ def test_expired_job_is_reclaimed_by_a_restarted_worker(database, tmp_path):
                WHERE tenant_id=%s AND id=%s""",
             (actor.tenant_id, lease.id),
         )
-    restarted = JobWorker(
+    restarted = TenantWorker(
         database,
         storage,
         Documents(),
@@ -1045,7 +1076,7 @@ def test_ats_moves_from_upload_through_invite_and_booking(
     storage = LocalAssets(tmp_path)
     intake = BulkIntake(database, storage)
     model = ScreeningDecisions(None, 1)
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         storage,
         ScreeningDocuments(),
@@ -1952,7 +1983,7 @@ def test_email_intake_uses_sender_and_deduplicates_before_outreach(database, tmp
             return document, pages
 
     model = Decisions(None, 10)
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         storage,
         EmailDocuments(),
@@ -2241,7 +2272,7 @@ def test_email_body_profile_joins_the_bulk_pipeline(database, tmp_path, monkeypa
 
     model = EmailModel(None, 1)
     processor = DocumentProcessor(model, Scanner(), Converter())
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         storage,
         processor,
@@ -2390,7 +2421,7 @@ def test_candidate_missing_details_create_new_revision_and_enqueue_matching(data
     owner, other = tenant(), tenant()
     storage = LocalAssets(tmp_path)
     intake = BulkIntake(database, storage)
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         storage,
         Documents(),
@@ -2694,7 +2725,7 @@ class MailIntake:
             monkeypatch.setattr(intake_graph, "classify_email", lambda *_: "application")
         else:
             self.documents = DocumentProcessor(sarvam, CleanScanner(), None)
-        self.worker = JobWorker(
+        self.worker = TenantWorker(
             database,
             LocalAssets(tmp_path),
             self.documents,
@@ -2919,7 +2950,7 @@ def shortlisted_application(database, tmp_path, owner):
     storage = LocalAssets(tmp_path)
     intake = BulkIntake(database, storage)
     matcher = Matcher(database, Decisions(None, 1), Embeddings())
-    worker = JobWorker(database, storage, Documents(), Embeddings(), matcher)
+    worker = TenantWorker(database, storage, Documents(), Embeddings(), matcher)
 
     def upload(kind):
         batch = intake.create(
@@ -2993,7 +3024,7 @@ def test_rejected_invite_send_is_retried_and_can_be_resent(database, tmp_path, m
     monkeypatch.setattr(screening_mail_jobs, "datetime", RecentBusinessHours)
     save_mailbox(database, owner, address, f"ca_{uuid4().hex}", user_id(owner))
     screening = release_invite(database, settings, owner, application)["id"]
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         LocalAssets(tmp_path),
         Documents(),
@@ -3069,7 +3100,7 @@ def missed_four_calls(database, tmp_path, monkeypatch):
     monkeypatch.setattr(screening_mail_jobs, "datetime", RecentBusinessHours)
     save_mailbox(database, owner, address, f"ca_{uuid4().hex}", user_id(owner))
     screening = release_invite(database, settings, owner, application)["id"]
-    worker = JobWorker(
+    worker = TenantWorker(
         database,
         LocalAssets(tmp_path),
         Documents(),

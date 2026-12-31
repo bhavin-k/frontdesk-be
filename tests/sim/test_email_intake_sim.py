@@ -14,6 +14,7 @@ from pydantic import SecretStr
 from test_phase2_postgres import (
     MailIntake,
     RecentBusinessHours,
+    TenantWorker,
     remove_connector,
     shortlisted_application,
     tenant,
@@ -27,7 +28,6 @@ from recruitment.core.errors import ProviderError
 from recruitment.modules.bulk_intake.schemas.batch import ConfirmIdentity
 from recruitment.modules.bulk_intake.services.candidates import CandidateIntake
 from recruitment.modules.bulk_intake.services.mail_review import incoming_emails, reprocess
-from recruitment.modules.bulk_intake.services.worker import JobWorker
 from recruitment.modules.cv_matching.services.matching import Matcher
 from recruitment.modules.email.services.mailbox_connection import save_mailbox, user_id
 from recruitment.modules.screening.services import screening_mail_jobs
@@ -277,7 +277,7 @@ def test_rate_limited_invite_send_is_retried_and_unblocks_booking(
         monkeypatch.setattr(screening_mail_jobs, "datetime", RecentBusinessHours)
         save_mailbox(database, owner, address, f"ca_{uuid4().hex}", user_id(owner))
         screening = release_invite(database, settings, owner, application)["id"]
-        worker = JobWorker(
+        worker = TenantWorker(
             database,
             LocalAssets(tmp_path),
             None,
