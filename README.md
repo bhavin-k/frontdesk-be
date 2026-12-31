@@ -86,7 +86,7 @@ Upgrading from `phase2-worker` and `screening-email-worker`: run `docker compose
 
 ## Database
 
-The single local PostgreSQL database contains 26 application tables in `frontdesk` and four LangGraph checkpoint tables in `ats_checkpoints`. The `public` namespace contains PostgreSQL extension objects.
+The single local PostgreSQL database contains 29 application tables in `frontdesk` and four LangGraph checkpoint tables in `ats_checkpoints`. The `public` namespace contains PostgreSQL extension objects.
 
 On upgrade, the migration service migrates registered users, workspace memberships, retention settings and active authentication sessions into `frontdesk`. It removes the earlier recruitment tables after checking for unreconciled CVs, applications and job openings. Back up existing databases before upgrading. The existing local volume and document directory remain in use.
 
