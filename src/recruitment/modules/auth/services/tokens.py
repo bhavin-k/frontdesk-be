@@ -1,4 +1,4 @@
-"""Signed access tokens and short-lived Google authorization state."""
+"""Signed access tokens."""
 
 from datetime import timedelta
 from typing import Any
@@ -11,7 +11,6 @@ from recruitment.core.time import utcnow
 
 ACCESS_SECONDS = 900
 REFRESH_SECONDS = 7 * 24 * 3600
-GOOGLE_STATE_SECONDS = 600
 ISSUER = "frontdesk"
 
 

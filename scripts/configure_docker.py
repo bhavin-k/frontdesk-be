@@ -184,15 +184,9 @@ def main() -> None:
 
     frontend_path = frontend / ".env.docker"
     frontend_settings = read_env(frontend_path)
-    google_fields = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET")
-    copy_options(settings, frontend_settings, google_fields)
-    copy_options(settings, read_env(frontend / ".env"), google_fields)
-    for field in (*google_fields, "BETTER_AUTH_SECRET", "RECRUITMENT_AUTH_DATABASE_URL"):
+    for field in ("BETTER_AUTH_SECRET", "RECRUITMENT_AUTH_DATABASE_URL"):
         frontend_settings.pop(field, None)
     frontend_settings["APP_BASE_URL"] = settings["APP_BASE_URL"]
-    frontend_settings["FRONTDESK_GOOGLE_SIGN_IN"] = (
-        "true" if all(settings.get(key) for key in google_fields) else "false"
-    )
     copy_options(
         frontend_settings, settings, ("FRONTDESK_DOCKER_NETWORK", "FRONTDESK_PROVIDER_MODE")
     )

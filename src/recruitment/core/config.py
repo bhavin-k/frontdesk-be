@@ -43,8 +43,6 @@ class Settings(BaseSettings):
     local_docker: bool = False
     auth_database_url: SecretStr
     auth_signing_key: SecretStr | None = None
-    google_client_id: str = ""
-    google_client_secret: SecretStr = SecretStr("")
     provider_mode: Literal["real", "fake"] = "real"
     usage_rates_inr: dict[str, ModelRate] = Field(default_factory=dict, max_length=100)
     usage_monthly_budget_inr: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)

@@ -16,7 +16,7 @@ docker compose --env-file .env.docker up -d --build --wait
 
 Open the frontend on port 3100. Backend readiness is available at `http://127.0.0.1:8000/health/ready` and voice readiness at `http://127.0.0.1:8080/readyz`.
 
-Use Settings → Integrations to connect Gmail or Outlook through Composio. Registration and Google sign-in use Frontdesk's own authentication. See [operations](docs/phase2-operations.md) for live callbacks and Langfuse settings.
+Use Settings → Integrations to connect Gmail or Outlook through Composio. Registration and sign-in use Frontdesk's own email and password authentication. See [operations](docs/phase2-operations.md) for live callbacks and Langfuse settings.
 
 ### Production checklist
 
