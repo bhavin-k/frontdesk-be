@@ -114,9 +114,13 @@ def test_burst_scales_pools_keeps_dialing_prompt_and_cools_down(
         wait_for(lambda: statuses(database, everything) == {"succeeded": 60}, timeout=10)
         assert busiest["intake"] == 4
         wait_for(lambda: all(pool.threads == 1 for pool in pools.values()), timeout=20)
-        messages = [record.getMessage() for record in caplog.records]
-        assert any(m.startswith("pool.scale_up queue=intake threads=4 ") for m in messages)
-        assert "pool.cool_down queue=intake threads=1" in messages
+
+        def messages():
+            return [record.getMessage() for record in caplog.records]
+
+        # A retiring thread logs just after it leaves the pool.
+        wait_for(lambda: "pool.cool_down queue=intake threads=1" in messages(), timeout=5)
+        assert any(m.startswith("pool.scale_up queue=intake threads=4 ") for m in messages())
         outcome = "PASS"
     finally:
         stop.set()
