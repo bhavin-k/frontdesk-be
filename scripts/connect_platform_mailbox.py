@@ -1,7 +1,7 @@
 """Show which Composio connected account sends account email for FRONTDESK_MAIN_EMAIL.
 
 Connect the mailbox in the Composio dashboard first (Gmail or Outlook auth config, Connected
-accounts, Connect account, user id frontdesk-platform), then run inside the API container:
+accounts, Connect account; any user id), then run inside the API container:
 
     docker compose run --rm frontdesk-api python scripts/connect_platform_mailbox.py check
 """

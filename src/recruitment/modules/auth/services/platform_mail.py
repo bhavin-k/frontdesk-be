@@ -118,6 +118,6 @@ class PlatformMail:
         return AppError(
             "PLATFORM_MAIL_NOT_CONNECTED",
             f"Connect {self.settings.main_email or 'the main email'} in Composio first "
-            f"(Gmail or Outlook auth config, user id {PLATFORM_USER}).",
+            "(Gmail or Outlook auth config, Connected accounts).",
             503,
         )

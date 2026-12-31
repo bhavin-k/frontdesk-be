@@ -29,7 +29,7 @@ Set these in the production `.env.docker`, then run `docker compose --env-file .
 - `VOICE_AGENT_MODE=live` with the Plivo settings, `FRONTDESK_ATS_DIAL_ENABLED=true` and `VOICE_AGENT_DIAL_POLICY=any` so the agent dials every confirmed Indian mobile (`allowlist` dials only `VOICE_AGENT_TEST_NUMBERS`). The callback gateway must route `/plivo/machine/<attempt>` for voicemail detection.
 - `FRONTDESK_MAIN_EMAIL`, the platform mailbox that sends signup codes and password reset links. Connect it once in the Composio dashboard:
   1. Open the Gmail auth config (or the Outlook one) and go to **Connected accounts**.
-  2. Choose **Connect account**, enter the user id `frontdesk-platform` and sign in with the platform mailbox.
+  2. Choose **Connect account** and sign in with the platform mailbox. Any user id works; the mailbox is found by its address.
   3. Set `FRONTDESK_MAIN_EMAIL=<that address>` in `.env.docker` and recreate the API with `docker compose --env-file .env.docker up -d frontdesk-api`.
 
   The API finds the active connected account whose address matches, never a workspace's own inbox, and prefers user id `frontdesk-platform` when several match. `docker compose run --rm frontdesk-api python scripts/connect_platform_mailbox.py check` prints the account it will use.

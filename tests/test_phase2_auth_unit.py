@@ -182,7 +182,7 @@ def test_platform_mail_explains_how_to_connect_a_missing_mailbox(monkeypatch):
     mail, _ = live_mail(monkeypatch, {"ca_other": ("someone", "gmail", "other@company.example")})
     with pytest.raises(AppError, match=f"Connect {MAIN_EMAIL} in Composio first") as error:
         mail.send("a@example.com", "Reset", "body")
-    assert "user id frontdesk-platform" in error.value.message
+    assert "Connected accounts" in error.value.message
 
 
 def test_platform_mail_caches_and_finds_the_mailbox_again_when_revoked(monkeypatch):
