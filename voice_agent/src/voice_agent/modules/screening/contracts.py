@@ -227,14 +227,6 @@ class FollowUp(Contract):
     prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
 
 
-class EndCall(Contract):
-    """Arguments accepted by the close tool."""
-
-    reason: CloseReason
-    recruiter_confirmed: StrictBool = False
-    stop_confirmed: StrictBool = False
-
-
 class TranscriptTurn(Contract):
     """A timestamped final utterance for the call record."""
 

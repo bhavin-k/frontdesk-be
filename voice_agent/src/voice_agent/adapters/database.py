@@ -51,17 +51,6 @@ class Database:
             ).fetchone()
         return bool(row and row["ready"])
 
-    async def seeded(self) -> bool:
-        """Check for the explicit test tenant before enabling work."""
-        async with self.transaction() as connection:
-            row = await (
-                await connection.execute(
-                    "SELECT 1 FROM tenants WHERE slug = %s",
-                    (FIXTURE_TENANT_SLUG,),
-                )
-            ).fetchone()
-        return row is not None
-
 
 async def initialize_database(settings: Settings, schema_path: Path) -> None:
     """Apply the locked baseline once, verify it, then grant scoped runtime access."""
