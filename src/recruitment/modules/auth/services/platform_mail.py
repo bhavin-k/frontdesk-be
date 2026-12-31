@@ -3,31 +3,51 @@
 import logging
 from collections import deque
 from email.utils import make_msgid
+from threading import Lock
 from uuid import uuid4
 
+from sqlalchemy import text
+
 from recruitment.common.models.database import Row
+from recruitment.common.services.sqlalchemy_database import Database
 from recruitment.core.config import Settings
-from recruitment.core.errors import AppError
-from recruitment.modules.email.adapters.composio import mailer
+from recruitment.core.errors import AppError, ProviderError
+from recruitment.modules.email.adapters.composio import REJECTED, mailer
 
 logger = logging.getLogger(__name__)
 FAKE_OUTBOX_SIZE = 50
+PLATFORM_USER = "frontdesk-platform"
+PROVIDERS = ("gmail", "outlook")
 
 
 class PlatformMail:
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
+    def __init__(self, settings: Settings, db: Database) -> None:
+        self.settings, self.db = settings, db
         self.adapter = mailer(settings)
         # Fake mode keeps recent messages so local runs and tests can follow the links.
         self.outbox: deque[Row] = deque(maxlen=FAKE_OUTBOX_SIZE)
-        self.sender: str | None = None
+        self.cached: Row | None = None
+        self.lock = Lock()
 
     def send(self, to: str, subject: str, body: str) -> None:
         if self.adapter.fake:
             self.outbox.append({"to": to, "subject": subject, "body": body})
             logger.info("platform_mail.fake to=%s subject=%s\n%s", to, subject, body)
             return
-        mailbox, message_id = self.mailbox(), uuid4()
+        mailbox = self.mailbox()
+        try:
+            self.deliver(mailbox, to, subject, body)
+        except (AppError, ProviderError) as exc:
+            # Both mean nothing was sent, so the mailbox may be gone; find it again once.
+            if exc.code not in {"MAILBOX_RECONNECT", REJECTED} or getattr(exc, "retryable", False):
+                raise
+            with self.lock:
+                if self.cached is mailbox:
+                    self.cached = None
+            self.deliver(self.mailbox(), to, subject, body)
+
+    def deliver(self, mailbox: Row, to: str, subject: str, body: str) -> None:
+        message_id = uuid4()
         self.adapter.send(
             mailbox,
             {
@@ -43,19 +63,61 @@ class PlatformMail:
         )
 
     def mailbox(self) -> Row:
-        settings = self.settings
-        account, user = settings.platform_composio_account_id, settings.platform_composio_user_id
-        if not account or not user:
-            raise AppError(
-                "PLATFORM_MAIL_NOT_CONFIGURED", "Account email is temporarily unavailable.", 503
+        with self.lock:
+            if self.cached is None:
+                self.cached = self.resolve()
+            return self.cached
+
+    def resolve(self) -> Row:
+        """Find the connected account whose mailbox is main_email, other than tenant inboxes."""
+        wanted = self.settings.main_email.strip().casefold()
+        if not wanted:
+            raise self.not_connected()
+        tenant_accounts = self.tenant_account_ids()
+        candidates = [
+            {**account, "provider": provider}
+            for provider in PROVIDERS
+            for account in self.adapter.connected_accounts(provider)
+            if account["id"] not in tenant_accounts
+        ]
+        # Checked first, so the platform user wins when several accounts share the address.
+        candidates.sort(key=lambda account: account["user_id"] != PLATFORM_USER)
+        for account in candidates:
+            try:
+                address = self.adapter.verified_address(
+                    account["id"], account["user_id"], account["provider"]
+                )
+            except AppError:
+                continue
+            except ProviderError as exc:
+                if exc.retryable:
+                    raise
+                continue
+            if address == wanted:
+                logger.info("platform_mail.mailbox account=%s", account["id"])
+                return {
+                    "provider": account["provider"],
+                    "mailbox_address": address,
+                    "composio_connected_account_id": account["id"],
+                    "composio_user_id": account["user_id"],
+                }
+        raise self.not_connected()
+
+    def tenant_account_ids(self) -> set[str]:
+        with self.db.transaction(self.db.auth) as session:
+            return set(
+                session.scalars(
+                    text(
+                        "SELECT composio_connected_account_id FROM frontdesk.mailbox_connections "
+                        "WHERE composio_connected_account_id IS NOT NULL"
+                    )
+                )
             )
-        provider = settings.platform_composio_provider
-        if self.sender is None:
-            # One lookup per process also proves the connection is still active.
-            self.sender = self.adapter.verified_address(account, user, provider)
-        return {
-            "provider": provider,
-            "mailbox_address": self.sender,
-            "composio_connected_account_id": account,
-            "composio_user_id": user,
-        }
+
+    def not_connected(self) -> AppError:
+        return AppError(
+            "PLATFORM_MAIL_NOT_CONNECTED",
+            f"Connect {self.settings.main_email or 'the main email'} in Composio first "
+            f"(Gmail or Outlook auth config, user id {PLATFORM_USER}).",
+            503,
+        )

@@ -92,9 +92,8 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
     providers = providers or Providers.from_settings(settings)
     tenancy = TenancyService(db)
     authentication = AuthService(db, settings)
-    services = Container(
-        authentication, tenancy, AccountService(authentication, PlatformMail(settings))
-    )
+    platform_mail = PlatformMail(settings, db)
+    services = Container(authentication, tenancy, AccountService(authentication, platform_mail))
     phase2 = Phase2.configured(settings, providers.scanner, providers.converter)
 
     @asynccontextmanager
@@ -108,6 +107,9 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
                 "Restricted database connections prepared in %.3fs",
                 app.state.database_warmup_seconds,
             )
+            if settings.environment == "production":
+                # Fail fast instead of on the first signup when the mailbox is not connected.
+                await run_in_threadpool(platform_mail.mailbox)
             if phase2.database.enabled:
                 telemetry = connect(
                     settings.langfuse_public_key,

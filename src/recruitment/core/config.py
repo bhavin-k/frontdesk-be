@@ -1,5 +1,6 @@
 from decimal import Decimal
 from pathlib import Path
+from re import fullmatch
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -67,10 +68,8 @@ class Settings(BaseSettings):
     composio_webhook_secret: SecretStr | None = None
     composio_outlook_auth_config_id: str = ""
     composio_outlook_shared_auth_config_id: str = ""
-    # The one platform-owned mailbox that sends account email (verification, password reset).
-    platform_composio_account_id: str = ""
-    platform_composio_user_id: str = ""
-    platform_composio_provider: Literal["gmail", "outlook"] = "gmail"
+    # Address of the platform-owned Composio mailbox that sends signup codes and reset links.
+    main_email: str = ""
     # Shared with the web app; only requests carrying it may state the browser's address.
     proxy_secret: SecretStr | None = None
     screening_link_secret: SecretStr | None = None
@@ -163,10 +162,10 @@ class Settings(BaseSettings):
             self.composio_api_key and self.composio_webhook_secret
         ):
             raise ValueError("Production requires the Composio API key and webhook secret.")
-        if self.environment == "production" and not (
-            self.platform_composio_account_id and self.platform_composio_user_id
+        if self.environment == "production" and not fullmatch(
+            r"[^\s@]+@[^\s@]+\.[^\s@]+", self.main_email
         ):
-            raise ValueError("Production requires the platform Composio mailbox for account email.")
+            raise ValueError("Production requires the main email address for account email.")
         if self.environment == "production" and not (
             self.proxy_secret and len(self.proxy_secret.get_secret_value()) >= 32
         ):

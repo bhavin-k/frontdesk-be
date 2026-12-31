@@ -13,8 +13,7 @@ PRODUCTION = {
     "composio_api_key": "fictional-composio-key",
     "composio_webhook_secret": "fictional-webhook-secret",
     "public_app_url": "https://frontdesk.example.com",
-    "platform_composio_account_id": "ca_fictional",
-    "platform_composio_user_id": "frontdesk-platform",
+    "main_email": "accounts@frontdesk.example.com",
     "proxy_secret": "fictional-proxy-secret-0123456789abcdef",
 }
 
@@ -45,8 +44,8 @@ def test_production_accepts_live_configured_providers():
         ({"composio_webhook_secret": None}, "webhook secret"),
         ({"public_app_url": "http://frontdesk.example.com"}, "requires HTTPS"),
         ({"public_app_url": "http://localhost:3100"}, "requires HTTPS"),
-        ({"platform_composio_account_id": ""}, "platform Composio mailbox"),
-        ({"platform_composio_user_id": ""}, "platform Composio mailbox"),
+        ({"main_email": ""}, "main email address"),
+        ({"main_email": "accounts"}, "main email address"),
         ({"proxy_secret": None}, "proxy secret"),
         ({"proxy_secret": "short"}, "proxy secret"),
     ],

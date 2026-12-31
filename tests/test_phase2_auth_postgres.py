@@ -297,3 +297,8 @@ def test_parallel_refreshes_share_one_rotation(client, app, owner):
     assert refresh(0).status_code == 401
     current = client.post("/api/v1/auth/sessions/refresh", json={"token": rotated.pop()})
     assert current.status_code == 200
+
+
+def test_auth_role_can_read_tenant_mailbox_account_ids(app):
+    # The platform mailbox lookup excludes these; the auth role reads only this column.
+    assert isinstance(app.state.container.accounts.mail.tenant_account_ids(), set)

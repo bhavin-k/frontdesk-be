@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS frontdesk.auth_tokens (
 );
 CREATE INDEX IF NOT EXISTS ix_auth_tokens_user ON frontdesk.auth_tokens(user_id, kind, created_at);
 GRANT SELECT, INSERT, UPDATE, DELETE ON frontdesk.auth_tokens TO recruitment_auth;
+-- The platform mailbox is found by address and must never be a tenant's connected inbox.
+GRANT SELECT (composio_connected_account_id) ON frontdesk.mailbox_connections TO recruitment_auth;
 
 -- Concurrent refreshes may present the previous token for a short grace window.
 ALTER TABLE frontdesk.auth_sessions

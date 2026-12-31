@@ -4,7 +4,7 @@ from base64 import urlsafe_b64encode
 from email.message import EmailMessage
 from re import fullmatch
 from threading import BoundedSemaphore
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 
@@ -24,6 +24,7 @@ RETRY_LATER = {408, 429}
 # Caps Composio calls per process so scaled-up email workers stay inside its rate limit.
 MAX_CONCURRENT_REQUESTS = 4
 REQUEST_SLOTS = BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+ACCOUNTS_PAGE_SIZE = 100
 
 
 def mailer(settings: Settings) -> "ComposioMailbox":
@@ -144,6 +145,28 @@ class ComposioMailbox:
         if not isinstance(url, str) or not valid_connect_url(url):
             raise ProviderError("COMPOSIO_LINK_RESPONSE")
         return account_id, url
+
+    def connected_accounts(self, toolkit: str) -> list[Row]:
+        """Active connected accounts of one toolkit, across every Composio user of the project."""
+        accounts: list[Row] = []
+        query = {"toolkit_slugs": toolkit, "statuses": "ACTIVE", "limit": ACCOUNTS_PAGE_SIZE}
+        while True:
+            page = self.request("GET", "/connected_accounts?" + urlencode(query))
+            items, cursor = page.get("items"), page.get("next_cursor")
+            if not isinstance(items, list):
+                raise ProviderError("COMPOSIO_RESPONSE")
+            accounts += [
+                {"id": item["id"], "user_id": item["user_id"]}
+                for item in items
+                if isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and isinstance(item.get("user_id"), str)
+                and item.get("status") == "ACTIVE"
+                and not item.get("is_disabled")
+            ]
+            if not isinstance(cursor, str) or not cursor or cursor == query.get("cursor"):
+                return accounts
+            query["cursor"] = cursor
 
     def verified_address(self, account_id: str, user_id: str, provider: str = "gmail") -> str:
         account = self.request("GET", "/connected_accounts/" + quote(account_id, safe=""))
