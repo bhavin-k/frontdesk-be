@@ -473,9 +473,18 @@ async def exercise(tmp_path: Path) -> None:
         assert await attempts.reserve(attempt)
         assert await attempts.bind(attempt, str(uuid4()), answered=True)
         recording = RecordingAsset(tmp_path / f"{attempt_id}.wav", 100, b"\x00" * 32)
+        recording.path.write_bytes(b"RIFF")
+        await restarted.screenings.transcript(
+            attempt,
+            TranscriptTurn(
+                sequence_no=1, speaker="candidate", spoken_at=datetime.now(UTC), turn_text="No."
+            ),
+        )
+        # Declining before the screening starts keeps neither the audio nor the transcript.
         await attempts.finish(attempt, "declined", recording=recording)
         result = await restarted.screenings.result(screening)
-        assert Path(result["attempts"][0]["recording_file"]).name == recording.path.name
+        assert result["attempts"][0]["recording_file"] is None
+        assert not recording.path.exists() and result["transcript"] == []
         assert not await restarted.one(GRADE_JOBS)
         assert await restarted.one(DIAL_JOBS)
 

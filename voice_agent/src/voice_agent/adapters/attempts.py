@@ -41,6 +41,11 @@ ATTEMPT_FIELDS = """a.id, a.tenant_id, a.screening_id, a.booking_id, a.to_phone_
     a.ended_at, a.attempt_kind"""
 
 
+def keeps_no_capture(outcome: Outcome, screening_started: bool) -> bool:
+    """A refusal before the screening or a consent withdrawal keeps no audio or transcript."""
+    return outcome == "consent_withdrawn" or (outcome == "declined" and not screening_started)
+
+
 class Attempts:
     """Keep recoverable outbound call state in PostgreSQL."""
 
@@ -348,6 +353,10 @@ class Attempts:
             CloseReason.LANGUAGE_UNAVAILABLE.value,
         }:
             handoff = "other"
+        discard = keeps_no_capture(outcome, bool(closure and closure.get("screening_started_at")))
+        if discard and recording:
+            recording.path.unlink(missing_ok=True)
+            recording = None
         if partial:
             closure = {**(closure or {}), "partial_answer": partial.model_dump(mode="json")}
         screening_status = (
@@ -381,6 +390,11 @@ class Attempts:
             ).fetchone()
             if row is None:
                 return
+            if discard:
+                await conn.execute(
+                    "DELETE FROM call_transcript_turns WHERE (tenant_id, attempt_id) = (%s, %s)",
+                    (attempt.tenant_id, attempt.id),
+                )
             if alert and self.ats_enabled:
                 await conn.execute(
                     """INSERT INTO hr_alerts (tenant_id, label, application_id)

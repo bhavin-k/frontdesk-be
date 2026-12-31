@@ -11,6 +11,7 @@ from fastapi import WebSocket
 from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
+from voice_agent.adapters.attempts import keeps_no_capture
 from voice_agent.adapters.recordings import LocalRecording, RecordingAsset
 from voice_agent.core.config import TTS_MODEL
 from voice_agent.core.observability import Observation, annotate, screening_session, workflow
@@ -202,7 +203,7 @@ class FlowsCallService(CallService):
                 tts_key=tts_key.get_secret_value(),
                 stt_key=stt_key.get_secret_value(),
             )
-            if recording and outcome != "consent_withdrawn":
+            if recording and not keeps_no_capture(outcome, bool(session.screening_started_at)):
                 try:
                     asset = await recording.save(attempt.id)
                 except OSError:
