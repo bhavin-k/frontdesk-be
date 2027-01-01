@@ -54,8 +54,9 @@ def create_draft(
             and minimum != facts.minimum_months
         ):
             conflicts.append(
-                f"The form lists {minimum} months of experience and the document lists "
-                f"{facts.minimum_months}. Check the required experience before publishing."
+                "The form and the document disagree on minimum experience: "
+                f"{minimum / 12:.3g} and {facts.minimum_months / 12:.3g} years. "
+                "Check the required experience before publishing."
             )
         facts = facts.model_copy(
             update={
