@@ -362,10 +362,11 @@ def test_candidate_withdraws_call_consent_with_the_booking_link(database, tmp_pa
     )
     assert consent_state(database, invited.settings, unbooked) == {"consent": "none"}
     token, attempt = completed_call(invited, recordings)
+    forged = token[:-1] + ("1" if token.endswith("0") else "0")
     with pytest.raises(AppError, match="invalid"):
-        withdraw_by_candidate(database, invited.settings, token[:-1] + "0")
+        withdraw_by_candidate(database, invited.settings, forged)
     with pytest.raises(AppError, match="invalid"):
-        consent_state(database, invited.settings, token[:-1] + "0")
+        consent_state(database, invited.settings, forged)
     # The finished call no longer books, but the link still reports that consent can be withdrawn.
     with pytest.raises(AppError, match="invalid"):
         preview(database, invited.settings, token)
