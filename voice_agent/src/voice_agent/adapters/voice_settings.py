@@ -119,7 +119,7 @@ class VoiceSettings:
         if encrypted is None:
             return fallback
         try:
-            return SecretStr(self._cipher().decrypt(encrypted.encode()).decode())
+            return SecretStr(self.cipher().decrypt(encrypted.encode()).decode())
         except InvalidToken as error:
             raise ValueError("The stored provider key could not be decrypted.") from error
 
@@ -133,12 +133,13 @@ class VoiceSettings:
         field = "credential" if provider == "sarvam" else f"{provider}_credential"
         await self._merge(
             {
-                field: self._cipher().encrypt(raw).decode(),
+                field: self.cipher().encrypt(raw).decode(),
                 f"{field}_sha256": sha256(raw).hexdigest(),
             }
         )
 
-    def _cipher(self) -> Fernet:
+    def cipher(self) -> Fernet:
+        """Encrypt stored provider keys with the deployment's key."""
         key = self.settings.credential_key
         if key is None:
             raise ValueError("Set VOICE_AGENT_CREDENTIAL_KEY before storing a provider key.")

@@ -147,6 +147,11 @@ class FlowsCallService(CallService):
             stored = await self.voice.read()
             session = await self.new_session(attempt)
             config = session.snapshot.config
+            if self.company_voice:
+                config, tts_key = await self.company_voice.for_call(attempt.tenant_id, config)
+                session.snapshot = session.snapshot.model_copy(update={"config": config})
+            else:
+                tts_key = self.voice.key(stored, config.tts_provider)
             annotate(
                 observation,
                 input_fields={
@@ -177,7 +182,6 @@ class FlowsCallService(CallService):
             )
             rp_key = self.voice.key(stored, config.rp_provider)
             stt_key = self.voice.key(stored, config.stt_provider)
-            tts_key = self.voice.key(stored, config.tts_provider)
             if rp_key is None or stt_key is None or tts_key is None:
                 failure_reason = "provider_credentials_missing"
                 await websocket.close(code=1011)

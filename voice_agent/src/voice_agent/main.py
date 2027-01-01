@@ -17,6 +17,7 @@ from psycopg import Error as DatabaseError
 from pydantic import SecretStr
 
 from voice_agent.adapters.attempts import Attempts
+from voice_agent.adapters.company_voice import CompanyVoice
 from voice_agent.adapters.database import Database
 from voice_agent.adapters.jobs import DIAL_JOBS, GRADE_JOBS, Jobs
 from voice_agent.adapters.openai_text import OpenAIText
@@ -26,6 +27,7 @@ from voice_agent.adapters.screenings import Screenings
 from voice_agent.adapters.streams import DIAL_STREAM, GRADE_STREAM, ScreeningDispatch
 from voice_agent.adapters.voice_settings import VoiceSettings
 from voice_agent.api.calls import routes as call_routes
+from voice_agent.api.company_voice import routes as company_voice_routes
 from voice_agent.api.models import routes as model_routes
 from voice_agent.api.plivo import routes as plivo_routes
 from voice_agent.core.config import MAX_CALL_SECONDS, ProviderName, Settings
@@ -54,7 +56,9 @@ def build_worker(
     attempts = Attempts(
         database, ats_enabled=settings.ats_enabled, max_dial_attempts=settings.max_dial_attempts
     )
-    calls = FlowsCallService(settings, attempts, screenings, plivo, voice)
+    # Only the shared Frontdesk database has company voice settings.
+    company = CompanyVoice(database, settings, client, voice) if settings.ats_enabled else None
+    calls = FlowsCallService(settings, attempts, screenings, plivo, voice, company)
     calls.telemetry = telemetry
 
     async def grader(provider: ProviderName) -> Sarvam | OpenAIText | None:
@@ -146,6 +150,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(plivo_routes(settings, worker.calls))
     app.include_router(call_routes(settings, worker.calls.attempts))
     app.include_router(model_routes(settings, worker.calls.voice, client))
+    app.include_router(
+        company_voice_routes(settings, CompanyVoice(db, settings, client, worker.calls.voice))
+    )
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, error: RequestValidationError) -> JSONResponse:

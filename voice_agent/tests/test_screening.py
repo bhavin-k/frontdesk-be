@@ -23,6 +23,7 @@ from voice_agent.adapters.screenings import QuestionGrade, Screenings
 from voice_agent.core.config import OPENING_ALLOWANCE_SECONDS, RP_MODEL
 from voice_agent.modules.screening import session as screening_session
 from voice_agent.modules.screening import timing
+from voice_agent.modules.screening.closing import flows_goodbye
 from voice_agent.modules.screening.contracts import (
     AnswerEvidence,
     Attempt,
@@ -51,6 +52,8 @@ from voice_agent.modules.screening.scoring import ScreeningScores, calculate_sco
 from voice_agent.modules.screening.session import Phase, SaveFailure, ScreeningSession
 from voice_agent.modules.screening.timing import ScreeningClock
 from voice_agent.modules.screening_flows.frames import has_speech
+from voice_agent.modules.screening_flows.nodes import ExplainProcess
+from voice_agent.modules.screening_flows.process import explain_process
 from voice_agent.prompts.loader import versions
 
 
@@ -394,7 +397,7 @@ def test_text_grade_uses_cited_transcript_when_extraction_is_missing(
         (
             CloseReason.WRONG_PERSON,
             "hi-IN",
-            "ओह, लगता है मैं किसी और से बात कर रही हूँ। आपके समय के लिए धन्यवाद, नमस्ते।",
+            "ओह, लगता है मैं किसी और से बात कर रहा हूँ। आपके समय के लिए धन्यवाद, नमस्ते।",
         ),
     ],
 )
@@ -410,6 +413,29 @@ def test_opening_goodbye_acknowledges_the_close_reason(
     assert interview.request_close(reason)
     assert not interview.request_close(CloseReason.RECRUITER)
     assert interview.goodbye() == expected
+
+
+@pytest.mark.parametrize(
+    ("voice", "spoken", "other"),
+    [
+        ("shubh_enhi_companion", "रहा हूँ", "रही हूँ"),
+        ("ishita_enhi_customer", "रही हूँ", "रहा हूँ"),
+        ("kalpit_enhi_customer", "रही हूँ", "रहा हूँ"),
+    ],
+)
+def test_hindi_lines_match_the_gender_of_the_voice(
+    interview: ScreeningSession, voice: str, spoken: str, other: str
+) -> None:
+    config = interview.snapshot.config.model_copy(update={"voice": voice})
+    interview.snapshot = interview.snapshot.model_copy(update={"config": config})
+    interview.language = "hi-IN"
+    lines = [explain_process(interview, ExplainProcess(topic="identity"))]
+    for reason in CloseReason:
+        interview.end_reason = reason
+        lines += [interview.goodbye(), flows_goodbye(interview, None)]
+
+    assert sum(spoken in line for line in lines) >= 9
+    assert not any(other in line or "{" in line for line in lines)
 
 
 async def test_recruiter_confirmation_requires_a_fully_spoken_prompt(

@@ -268,6 +268,7 @@ def database():
         connection.execute((ROOT / "database/frontdesk/018_privacy.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/019_least_privilege.sql").read_text())
         connection.execute((ROOT / "database/frontdesk/020_mailbox_health.sql").read_text())
+        connection.execute((ROOT / "database/frontdesk/021_voice_settings.sql").read_text())
         connection.execute("CREATE SCHEMA IF NOT EXISTS ats_checkpoints")
         connection.execute("GRANT USAGE ON SCHEMA ats_checkpoints TO frontdesk_recruitment")
         with psycopg.connect(
@@ -296,7 +297,7 @@ def test_shared_schema_has_no_legacy_recruitment_tables(database):
                GROUP BY schemaname"""
         ).fetchall()
     assert {row["schemaname"]: row["total"] for row in rows} == {
-        "frontdesk": 29,
+        "frontdesk": 31,
         "ats_checkpoints": 4,
     }
 

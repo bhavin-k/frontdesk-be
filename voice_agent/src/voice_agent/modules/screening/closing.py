@@ -69,12 +69,13 @@ def flows_goodbye(session: "ScreeningSession", farewell: str | None) -> str:
         case CloseReason.CONSENT_WITHDRAWN:
             if session.snapshot.config.record_audio:
                 return (
-                    "आपके अनुरोध पर मैंने रिकॉर्डिंग रोक दी है और अब कॉल समाप्त कर रही हूँ। धन्यवाद।"
+                    "आपके अनुरोध पर मैंने रिकॉर्डिंग रोक दी है "
+                    f"और अब कॉल समाप्त कर {session.am_doing}। धन्यवाद।"
                     if hindi
                     else "I've stopped the recording. I'll end the call now. Thank you."
                 )
             prefix = (
-                "आपके अनुरोध पर मैं कॉल समाप्त कर रही हूँ।"
+                f"आपके अनुरोध पर मैं कॉल समाप्त कर {session.am_doing}।"
                 if hindi
                 else "I'll end the call as you requested."
             )
@@ -92,14 +93,15 @@ def flows_goodbye(session: "ScreeningSession", farewell: str | None) -> str:
             )
         case CloseReason.UNAVAILABLE:
             return (
-                "अभी समय ठीक नहीं है, इसलिए मैं कॉल समाप्त कर रही हूँ। "
+                f"अभी समय ठीक नहीं है, इसलिए मैं कॉल समाप्त कर {session.am_doing}। "
                 "हम आपको दूसरा समय चुनने के लिए एक लिंक ईमेल करेंगे।"
                 if hindi
                 else "Since now isn't a good time, we'll email you a link to pick another time."
             )
         case CloseReason.RECRUITER:
             return (
-                "मैं स्क्रीनिंग यहीं रोक रही हूँ और एचआर से बात करने का आपका अनुरोध दर्ज कर रही हूँ।"
+                f"मैं स्क्रीनिंग यहीं रोक {session.am_doing} "
+                f"और एचआर से बात करने का आपका अनुरोध दर्ज कर {session.am_doing}।"
                 if hindi
                 else "I'll end the screening here and note that you'd like to speak with HR."
             )

@@ -97,6 +97,8 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr | None = None
     cartesia_api_key: SecretStr | None = None
     sarvam_voice: str = Field(default="shubh_enhi_ads", min_length=1, max_length=40)
+    # Providers a company may choose; add openai or cartesia after a real test call with each.
+    voice_providers: str = "sarvam"
     acknowledgement_dir: Path = SERVICE_ROOT / "var" / "acknowledgements"
 
     @model_validator(mode="after")
@@ -142,6 +144,10 @@ class Settings(BaseSettings):
             for number in self.test_numbers.split(",")
             if number.strip()
         }
+
+    def offered_voice_providers(self) -> set[str]:
+        """Read the speech providers companies can choose from."""
+        return {name.strip() for name in self.voice_providers.split(",") if name.strip()}
 
     def secret_database_url(self, *, owner: bool = False) -> str:
         """Resolve a DSN and limit the standalone service to its local database."""

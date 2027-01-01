@@ -20,12 +20,12 @@ def inbox(database: SharedDatabase, tenant: UUID) -> Row:
     with database.transaction() as db:
         alerts = db.execute(
             """SELECT id,label,application_id,created_at,NULL::uuid AS revision_id,
-                      action,screening_id,resolution,resolved_at,mailbox_id
+                      action,screening_id,resolution,resolved_at,mailbox_id,voice_provider
                FROM frontdesk.hr_alerts WHERE tenant_id=%s
                UNION ALL
                SELECT r.id,CASE WHEN r.revision=1 THEN 'New candidate' ELSE 'New CV' END
                     || ' · ' || coalesce(c.full_name,'Candidate'),NULL,r.created_at,r.id,
-                    NULL,NULL,NULL,NULL,NULL
+                    NULL,NULL,NULL,NULL,NULL,NULL
                FROM frontdesk.resume_revisions r JOIN frontdesk.candidates c
                  ON (r.tenant_id,r.candidate_id)=(c.tenant_id,c.id)
                JOIN frontdesk.assets a ON (a.tenant_id,a.id)=(r.tenant_id,r.source_asset_id)

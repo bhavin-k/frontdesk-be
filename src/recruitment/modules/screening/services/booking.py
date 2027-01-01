@@ -41,6 +41,20 @@ VOICE_PROMPTS = {
 }
 VOICE_PROMPT_DIRECTORY = Path("voice_agent/src/voice_agent/prompts")
 SCREENING_REMINDER_LEAD = timedelta(minutes=5)
+# The voice agent's default too (voice_catalogue.py), shown until a company picks a voice.
+DEFAULT_VOICE: Row = {
+    "provider": "sarvam",
+    "model": "bulbul:v4-flash",
+    "voice": "ishita_enhi_customer",
+    "languages": ["en-IN"],
+    "listening_model": "saaras:v4",
+    "thinking_model": "sarvam-105b-conversations",
+}
+# Frontdesk picks the models that score answers, so results stay comparable between companies.
+SCORING_MODELS = {
+    "frp": "sarvam-105b",
+    "grader": "glm5.3",
+}
 
 
 def resolve(connection: Connection, settings: Settings, token: str) -> Row:
@@ -168,6 +182,14 @@ def frozen_voice(connection: Connection, tenant: UUID, screening: UUID) -> Row:
     ).fetchone()
     if not row:
         raise invalid_token()
+    speech = (
+        connection.execute(
+            """SELECT provider,model,voice,languages,listening_model,thinking_model
+               FROM frontdesk.voice_preferences WHERE tenant_id=%s""",
+            (tenant,),
+        ).fetchone()
+        or DEFAULT_VOICE
+    )
     fingerprints = {
         name: sha256(
             (VOICE_PROMPT_DIRECTORY / filename).read_text(encoding="utf-8").encode()
@@ -184,13 +206,14 @@ def frozen_voice(connection: Connection, tenant: UUID, screening: UUID) -> Row:
         ],
         "company_facts": [],
         "recruiter_instructions": "",
-        "voice": "shubh_enhi_ads",
+        "voice": speech["voice"],
+        "tts_provider": speech["provider"],
+        "allowed_languages": speech["languages"],
         "models": {
-            "stt": "saaras:v4",
-            "rp": "sarvam-105b-conversations",
-            "tts": "bulbul:v4-flash",
-            "frp": "sarvam-105b",
-            "grader": "glm5.3",
+            **SCORING_MODELS,
+            "stt": speech["listening_model"],
+            "rp": speech["thinking_model"],
+            "tts": speech["model"],
         },
         "grader_reasoning": "high",
         "duration_seconds": row["duration_seconds"],

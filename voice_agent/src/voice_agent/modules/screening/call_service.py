@@ -18,6 +18,7 @@ from voice_agent.adapters.attempts import (
     TERMINAL_STATUSES,
     Attempts,
 )
+from voice_agent.adapters.company_voice import CompanyVoice
 from voice_agent.adapters.fake_call import run_fake_call
 from voice_agent.adapters.plivo import (
     TERMINAL_CARRIER_STATES,
@@ -57,6 +58,7 @@ class CallService(ABC):
         screenings: Screenings,
         plivo: Plivo | None,
         voice: VoiceSettings,
+        company_voice: CompanyVoice | None = None,
     ) -> None:
         self.settings, self.attempts, self.screenings, self.plivo = (
             settings,
@@ -64,7 +66,7 @@ class CallService(ABC):
             screenings,
             plivo,
         )
-        self.voice = voice
+        self.voice, self.company_voice = voice, company_voice
         self.telemetry: Langfuse | None = None
         self.active: dict[UUID, asyncio.Event] = {}
 
@@ -107,9 +109,11 @@ class CallService(ABC):
             providers = {
                 config.rp_provider,
                 config.stt_provider,
-                config.tts_provider,
                 config.grader_provider,
             }
+            # A company voice without a usable key falls back to the platform voice.
+            if self.company_voice is None:
+                providers.add(config.tts_provider)
             if any(self.voice.key(stored, provider) is None for provider in providers):
                 await self.block(attempt, "provider_key_missing", SETUP_INCOMPLETE)
                 return True
@@ -121,6 +125,8 @@ class CallService(ABC):
         # Plivo rejects calls over the channel limit; its 429 still covers a race past this check.
         if live and await self.attempts.live_calls() >= self.settings.max_concurrent_calls:
             raise LinesBusy()
+        if live and self.company_voice:
+            await self.company_voice.check_before_call(attempt.tenant_id, screening.config)
         if not await self.attempts.reserve(attempt):
             current = await self.attempts.get(attempt.id)
             if current and current.status == "queued":

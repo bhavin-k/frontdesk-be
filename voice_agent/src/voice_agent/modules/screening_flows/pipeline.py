@@ -46,6 +46,7 @@ from voice_agent.adapters.pipecat_services import (
 )
 from voice_agent.adapters.plivo import MEDIA_SAMPLE_RATE
 from voice_agent.adapters.recordings import LocalRecording
+from voice_agent.adapters.voice_catalogue import is_male
 from voice_agent.core.config import FINAL_ANSWER_GRACE_SECONDS, MAX_CALL_SECONDS, STT_MODEL
 from voice_agent.modules.screening.acknowledgement import AcknowledgementTool, Bundle
 from voice_agent.modules.screening.closing import flows_goodbye
@@ -79,6 +80,10 @@ IDLE_SECONDS = 8
 OPENING_QA_PAUSE_SECONDS = 5
 MAX_IDLE_PROMPTS = 3
 TURN_POLL_SECONDS = 0.1
+HINDI_SPEAKER = (
+    "In Hindi, the speaker's voice is {gender}: use {gender} verb forms whenever the speaker "
+    "refers to themselves. This does not apply to the candidate."
+)
 SUMMARY_TRIGGER_TOKENS = 8_000
 SUMMARY_RECENT_MESSAGES = 18
 SUMMARY_MAX_TOKENS = 600
@@ -111,6 +116,9 @@ async def run_flow_call(
     )
     summary_prompt = screening_prompt("summarize_screening", config.prompt_versions)
     translation_prompt = screening_prompt("translate_screening", config.prompt_versions)
+    if "hi-IN" in session.allowed_languages:
+        speaker = HINDI_SPEAKER.format(gender="male" if is_male(config.voice) else "female")
+        prompt, translation_prompt = f"{prompt}\n\n{speaker}", f"{translation_prompt}\n\n{speaker}"
     media = PlivoMedia(stream_id)
     transport = FastAPIWebsocketTransport(
         websocket=socket,

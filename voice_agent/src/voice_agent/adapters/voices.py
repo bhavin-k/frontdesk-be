@@ -78,6 +78,7 @@ class VoiceOption(BaseModel):
     id: str = Field(min_length=1)
     name: str
     language: str | None = None
+    gender: str | None = None
 
 
 class VoicePage(BaseModel):
@@ -133,6 +134,8 @@ async def list_voices(
     key: str,
     limit: int,
     cursor: str | None,
+    *,
+    language: str | None = None,
 ) -> tuple[list[VoiceOption], str | None]:
     """Return live Cartesia voices or the documented built-in speaker lists."""
     if provider != "cartesia":
@@ -146,6 +149,8 @@ async def list_voices(
     params = {"limit": str(limit)}
     if cursor:
         params["starting_after"] = cursor
+    if language:
+        params["language"] = language
     response = await client.get(
         "https://api.cartesia.ai/voices", headers=cartesia_headers(key), params=params
     )

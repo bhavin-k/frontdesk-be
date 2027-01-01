@@ -8,6 +8,7 @@ from enum import StrEnum
 from time import monotonic
 from typing import Literal, Protocol
 
+from voice_agent.adapters.voice_catalogue import is_male
 from voice_agent.core.config import SECONDS_PER_MINUTE
 from voice_agent.modules.screening.contracts import (
     AnswerEvidence,
@@ -153,6 +154,11 @@ class ScreeningSession:
     def hindi(self) -> bool:
         """Use the current language for fixed conversational replies."""
         return self.language == "hi-IN"
+
+    @property
+    def am_doing(self) -> str:
+        """End a Hindi "I am doing" verb in the form that matches the call's voice."""
+        return "रहा हूँ" if is_male(self.snapshot.config.voice) else "रही हूँ"
 
     def language_state(self) -> dict[str, object]:
         """Expose the admin's language rules and the current choice to the model."""
@@ -400,7 +406,7 @@ class ScreeningSession:
         name = self.snapshot.config.candidate_name.split()[0]
         if self.attempt.attempt_kind == "reconnect":
             if self.hindi:
-                return f"मैं फ़्रंटडेस्क की एआई सहायक हूँ। क्या मैं अभी भी {name} से बात कर रही हूँ?"
+                return f"मैं फ़्रंटडेस्क की एआई सहायक हूँ। क्या मैं अभी भी {name} से बात कर {self.am_doing}?"
             return f"It's Frontdesk’s AI assistant again. Is this still {name}?"
         if self.hindi:
             return f"नमस्ते, मैं फ़्रंटडेस्क की एआई सहायक हूँ। क्या आप {name} हैं?"
@@ -604,19 +610,19 @@ class ScreeningSession:
             )
         if self.end_reason is CloseReason.RECRUITER:
             return (
-                "मैं एचआर से बात करने का आपका अनुरोध दर्ज कर रही हूँ। धन्यवाद।"
+                f"मैं एचआर से बात करने का आपका अनुरोध दर्ज कर {self.am_doing}। धन्यवाद।"
                 if self.hindi
                 else "I'll note that you'd like to speak with HR. Thanks for your time."
             )
         if self.end_reason is CloseReason.INACTIVITY:
             return (
-                "कोई जवाब नहीं मिला, इसलिए मैं कॉल समाप्त कर रही हूँ। धन्यवाद।"
+                f"कोई जवाब नहीं मिला, इसलिए मैं कॉल समाप्त कर {self.am_doing}। धन्यवाद।"
                 if self.hindi
                 else "I haven't heard a response, so I'll end the call now. Thank you."
             )
         if self.end_reason is CloseReason.OFF_TOPIC_LIMIT:
             return (
-                "हम स्क्रीनिंग पर वापस नहीं आ पाए, इसलिए मैं कॉल समाप्त कर रही हूँ। धन्यवाद।"
+                f"हम स्क्रीनिंग पर वापस नहीं आ पाए, इसलिए मैं कॉल समाप्त कर {self.am_doing}। धन्यवाद।"
                 if self.hindi
                 else "We haven't been able to stay on the screening, so I'll end the call here. "
                 "Thank you for your time."
@@ -629,7 +635,7 @@ class ScreeningSession:
             )
         if self.end_reason is CloseReason.TIME_LIMIT:
             return (
-                "स्क्रीनिंग का समय पूरा हो गया है, इसलिए मैं अब कॉल समाप्त कर रही हूँ। "
+                f"स्क्रीनिंग का समय पूरा हो गया है, इसलिए मैं अब कॉल समाप्त कर {self.am_doing}। "
                 "आपके समय के लिए धन्यवाद। नमस्ते।"
                 if self.hindi
                 else "The screening time is up, so I'll end the call here. "
@@ -637,7 +643,7 @@ class ScreeningSession:
             )
         if self.end_reason is CloseReason.CALL_TIME_LIMIT:
             return (
-                "इस कॉल की समय सीमा पूरी हो गई है, इसलिए मैं अब कॉल समाप्त कर रही हूँ। "
+                f"इस कॉल की समय सीमा पूरी हो गई है, इसलिए मैं अब कॉल समाप्त कर {self.am_doing}। "
                 "आपके समय के लिए धन्यवाद। नमस्ते।"
                 if self.hindi
                 else "We've reached the call's time limit, so I'll end it here. "
@@ -661,7 +667,7 @@ class ScreeningSession:
             return f"{acknowledgement} {farewell}"
         if self.end_reason is CloseReason.WRONG_PERSON:
             acknowledgement = (
-                "ओह, लगता है मैं किसी और से बात कर रही हूँ।"
+                f"ओह, लगता है मैं किसी और से बात कर {self.am_doing}।"
                 if self.hindi
                 else "Oh, I think I've reached the wrong person."
             )

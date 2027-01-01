@@ -1,6 +1,7 @@
 """Prepare one private Docker configuration file per Frontdesk repository."""
 
 import argparse
+import base64
 import json
 import re
 import secrets
@@ -176,6 +177,13 @@ def main() -> None:
 
     copy_options(settings, backend, BACKEND_OPTIONS)
     copy_options(settings, voice, VOICE_OPTIONS)
+    if not settings.get("VOICE_AGENT_INTERNAL_TOKEN"):
+        settings["VOICE_AGENT_INTERNAL_TOKEN"] = secrets.token_urlsafe(32)
+    # Encrypts the provider keys companies save; a new value makes the saved ones unreadable.
+    if not settings.get("VOICE_AGENT_CREDENTIAL_KEY"):
+        settings["VOICE_AGENT_CREDENTIAL_KEY"] = base64.urlsafe_b64encode(
+            secrets.token_bytes(32)
+        ).decode()
     for field in ("PUBLIC_KEY", "SECRET_KEY"):
         if value := voice.get(f"VOICE_AGENT_LANGFUSE_{field}"):
             settings.setdefault(f"RECRUITMENT_LANGFUSE_{field}", value)

@@ -28,7 +28,7 @@ def explain_process(session: ScreeningSession, action: ExplainProcess) -> str:
     match action.topic:
         case "identity":
             return (
-                "मैं पुष्टि कर रही हूँ कि कॉल सही व्यक्ति तक पहुँची है।"
+                f"मैं पुष्टि कर {session.am_doing} कि कॉल सही व्यक्ति तक पहुँची है।"
                 if hindi
                 else "I'm making sure I reached the person scheduled for the screening."
             )

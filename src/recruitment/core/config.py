@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     proxy_secret: SecretStr | None = None
     screening_link_secret: SecretStr | None = None
     ats_dial_enabled: bool = False
+    # The voice agent holds each company's call voice and provider keys.
+    voice_agent_url: str = ""
+    voice_agent_token: SecretStr | None = None
     screening_test_application_id: str = ""
     screening_test_slot: AwareDatetime | None = None
     screening_test_numbers: str = ""

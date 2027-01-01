@@ -76,6 +76,7 @@ def main() -> None:
             "018_privacy.sql",
             "019_least_privilege.sql",
             "020_mailbox_health.sql",
+            "021_voice_settings.sql",
         ):
             connection.execute(
                 (SCHEMA_DIRECTORY / filename).read_text(encoding="utf-8-sig"), prepare=False

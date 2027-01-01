@@ -9,6 +9,6 @@ def allowed(role: Role, method: str, resource: str) -> bool:
         return True
     if role == "viewer":
         return False
-    if resource.startswith(("members", "retention-settings", "screening-hours")):
+    if resource.startswith(("members", "retention-settings", "screening-hours", "voice-settings")):
         return role == "admin"
     return True
