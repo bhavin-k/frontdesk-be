@@ -12,7 +12,7 @@ import sys
 from recruitment.common.services.sqlalchemy_database import Database
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError, ProviderError
-from recruitment.modules.auth.services.platform_mail import PlatformMail
+from recruitment.modules.auth.services.platform_mail import PlatformMail, auth_tenant_accounts
 
 
 def main() -> None:
@@ -22,7 +22,7 @@ def main() -> None:
     settings = Settings()
     db = Database(settings)
     try:
-        mailbox = PlatformMail(settings, db).resolve()
+        mailbox = PlatformMail(settings, auth_tenant_accounts(db)).resolve()
     except (AppError, ProviderError) as exc:
         raise SystemExit(getattr(exc, "message", None) or f"Composio failed: {exc.code}") from None
     finally:
