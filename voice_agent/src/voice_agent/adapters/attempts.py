@@ -214,22 +214,41 @@ class Attempts:
         return int(row["live"]) if row else 0
 
     async def resume_deadline(self, attempt: Attempt) -> datetime | None:
+        """Return when a call that continues an interrupted one must end, or None for a new one."""
         async with self.db.transaction() as conn:
-            return await self.reconnect_deadline(conn, attempt)
+            left = await self.screening_time_left(conn, attempt)
+            if left is None and attempt.attempt_kind != "reconnect":
+                return None
+            return await self.reconnect_deadline(conn, attempt, datetime.now(UTC), left)
+
+    async def screening_time_left(
+        self, conn: AsyncConnection[DictRow], attempt: Attempt
+    ) -> timedelta | None:
+        """Count only time spent on this booking's calls; None if no screening has started."""
+        row = await (
+            await conn.execute(
+                """SELECT max((trace#>>'{closure,duration_seconds}')::int) * interval '1 second'
+                    - sum(ended_at - (trace#>>'{closure,screening_started_at}')::timestamptz)
+                    AS time_left
+               FROM call_attempts WHERE (tenant_id,booking_id)=(%s,%s) AND ended_at IS NOT NULL
+                 AND trace#>>'{closure,screening_started_at}' IS NOT NULL""",
+                (attempt.tenant_id, attempt.booking_id),
+            )
+        ).fetchone()
+        return row["time_left"] if row else None
 
     async def reconnect_deadline(
-        self, conn: AsyncConnection[DictRow], attempt: Attempt
+        self,
+        conn: AsyncConnection[DictRow],
+        attempt: Attempt,
+        starts: datetime,
+        time_left: timedelta | None,
     ) -> datetime | None:
         row = await (
             await conn.execute(
-                """SELECT least(b.ends_at, min(
-                    (a.trace#>>'{closure,screening_started_at}')::timestamptz
-                    + (a.trace#>>'{closure,duration_seconds}')::int * interval '1 second'
-                )) AS deadline
-               FROM screening_bookings b LEFT JOIN call_attempts a
-                 ON (a.tenant_id,a.booking_id)=(b.tenant_id,b.id) AND a.ended_at IS NOT NULL
-               WHERE (b.tenant_id,b.id)=(%s,%s) GROUP BY b.ends_at""",
-                (attempt.tenant_id, attempt.booking_id),
+                """SELECT least(b.ends_at, %s::timestamptz + %s::interval) AS deadline
+               FROM screening_bookings b WHERE (b.tenant_id,b.id)=(%s,%s)""",
+                (starts, time_left, attempt.tenant_id, attempt.booking_id),
             )
         ).fetchone()
         return row["deadline"] if row else None
@@ -631,8 +650,9 @@ class Attempts:
         )
         if scheduled >= row["ends_at"]:
             return False
-        if reconnect:
-            deadline = await self.reconnect_deadline(conn, attempt)
+        time_left = await self.screening_time_left(conn, attempt)
+        if reconnect or time_left is not None:
+            deadline = await self.reconnect_deadline(conn, attempt, scheduled, time_left)
             if deadline is not None and scheduled + RECONNECT_MINIMUM_TIME >= deadline:
                 return False
         key = f"{kind}:{attempt.booking_id}:{row['position']}"

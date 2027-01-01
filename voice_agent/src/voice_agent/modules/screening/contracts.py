@@ -166,6 +166,7 @@ class FrozenScreening(Contract):
     questions: list[Question]
     resolved_positions: set[int] = Field(default_factory=set)
     confirmed_positions: set[int] = Field(default_factory=set)
+    restarted: bool = False
 
 
 class QuestionResolution(Contract):

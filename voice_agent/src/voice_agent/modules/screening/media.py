@@ -7,6 +7,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from time import monotonic
 
 from pipecat.frames.frames import (
@@ -240,11 +241,17 @@ class PlaybackArbiter(FrameProcessor):
     def _log_first_audio(self) -> None:
         now = monotonic()
         if self.last_rp_turn < 0:
+            answered = self.session.attempt.answered_at
+            waited = (
+                (datetime.now(UTC) - answered).total_seconds()
+                if answered
+                else now - self.first_audio
+            )
             logger.info(
                 "greeting_audio",
                 extra={
                     "attempt_id": str(self.session.attempt.id),
-                    "latency_ms": round((now - self.first_audio) * 1000),
+                    "latency_ms": round(waited * 1000),
                 },
             )
         if self.utterance_end is not None:

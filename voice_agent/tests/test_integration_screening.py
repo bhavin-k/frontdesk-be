@@ -216,7 +216,7 @@ async def exercise_reconnect(monkeypatch: pytest.MonkeyPatch, end_reason: str) -
         assert row
         retry = await attempts.get(row["id"])
         assert retry and retry.attempt_kind == "reconnect"
-        snapshot = await screenings.snapshot(initial.tenant_id, screening)
+        snapshot = await screenings.snapshot(initial.tenant_id, screening, booking)
         assert snapshot.resolved_positions == {1}
         assert snapshot.confirmed_positions == {1}
         deadline = await attempts.resume_deadline(retry)
@@ -227,7 +227,8 @@ async def exercise_reconnect(monkeypatch: pytest.MonkeyPatch, end_reason: str) -
             _, worker = build_worker(settings, client)
             session = await worker.calls.new_session(retry)
             assert session.question and session.question.position == 2
-            assert session.resume_deadline == deadline
+            # Waiting for the callback does not use up the candidate's time.
+            assert session.resume_deadline and session.resume_deadline > deadline
         if os.environ.get("VOICE_LIVE_RECONNECT_TEST") == "1" and end_reason == "off_topic_limit":
             from dotenv import dotenv_values
             from flows_replay_transport import open_text_call
@@ -239,7 +240,7 @@ async def exercise_reconnect(monkeypatch: pytest.MonkeyPatch, end_reason: str) -
             async with open_text_call(session, key, monkeypatch) as (caller, _):
                 assert "Asha" in await caller.hear()
                 opening = await caller.say("Yes, this is Asha.")
-                assert "previous call was interrupted" in opening
+                assert "last call was interrupted" in opening
                 await caller.say("Yes, I consent to continue and keep the transcript.")
                 assert session.screening_started_at and session.question_presented
                 assert session.question and session.question.position == 2

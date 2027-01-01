@@ -7,6 +7,7 @@ from contextlib import suppress
 from time import monotonic
 
 from fastapi import WebSocket
+from pipecat.audio.utils import create_stream_resampler
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.flows import FlowManager
 from pipecat.frames.frames import (
@@ -46,6 +47,7 @@ from voice_agent.adapters.pipecat_services import (
 )
 from voice_agent.adapters.plivo import MEDIA_SAMPLE_RATE
 from voice_agent.adapters.recordings import LocalRecording
+from voice_agent.adapters.sarvam_live import SarvamScreeningLLMService
 from voice_agent.adapters.voice_catalogue import is_male
 from voice_agent.core.config import FINAL_ANSWER_GRACE_SECONDS, MAX_CALL_SECONDS, STT_MODEL
 from voice_agent.modules.screening.acknowledgement import AcknowledgementTool, Bundle
@@ -77,7 +79,8 @@ from voice_agent.prompts.loader import screening_prompt
 
 logger = logging.getLogger(__name__)
 IDLE_SECONDS = 8
-OPENING_QA_PAUSE_SECONDS = 5
+THINKING_SECONDS = 15
+UNANSWERED_CALLER_SECONDS = 3
 MAX_IDLE_PROMPTS = 3
 TURN_POLL_SECONDS = 0.1
 HINDI_SPEAKER = (
@@ -88,6 +91,13 @@ SUMMARY_TRIGGER_TOKENS = 8_000
 SUMMARY_RECENT_MESSAGES = 18
 SUMMARY_MAX_TOKENS = 600
 SUMMARY_TIMEOUT_SECONDS = 10.0
+
+
+def warm_up() -> None:
+    """Load what a call needs while the phone rings, so the greeting never waits for it."""
+    SileroVADAnalyzer()
+    SarvamScreeningLLMService(api_key="warm-up")
+    create_stream_resampler()
 
 
 async def run_flow_call(
@@ -335,20 +345,17 @@ async def run_flow_call(
                 quiet = 0
                 continue
             quiet += 1
-            if quiet >= OPENING_QA_PAUSE_SECONDS and await conversation.offer_consent_after_pause():
+            if quiet >= UNANSWERED_CALLER_SECONDS and await conversation.break_silence():
                 quiet = 0
                 continue
-            if quiet < IDLE_SECONDS:
+            if quiet < (THINKING_SECONDS if conversation.caller_is_thinking else IDLE_SECONDS):
                 continue
             quiet = 0
             if prompts >= MAX_IDLE_PROMPTS:
                 await conversation.close(CloseReason.INACTIVITY)
                 return
+            await worker.queue_frame(TTSSpeakFrame(conversation.silence_prompt(prompts)))
             prompts += 1
-            text = "क्या आप अभी भी लाइन पर हैं?" if session.hindi else "Are you still there?"
-            if session.in_opening and not session.opening_prompt_delivered:
-                text = session.opening_prompt()
-            await worker.queue_frame(TTSSpeakFrame(text))
 
     async def finish() -> None:
         await closed.wait()

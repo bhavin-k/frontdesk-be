@@ -38,12 +38,9 @@ ACTION_PRIORITY = (
     "withdraw_consent",
     "policy_warning",
     "select_language",
-    "describe_screening",
-    "describe_progress",
     "reply_to_question",
-    "explain_screening_process",
-    "answer_company_question",
     "revisit_question",
+    "answer_caller",
     "skip_question",
     "confirm_answer",
 )
@@ -153,8 +150,14 @@ class SharedTurnGuard(FrameProcessor):
         ):
             return False
         if caller_turn:
-            if self._last_forwarded_turn == session.turn and not isinstance(frame, RetryTurnFrame):
+            reopened = conversation.reopened_turn == session.turn
+            if (
+                self._last_forwarded_turn == session.turn
+                and not isinstance(frame, RetryTurnFrame)
+                and not reopened
+            ):
                 return False
+            conversation.reopened_turn = None
             if await conversation.resume_after_turn():
                 return False
         current = conversation.flow.current_node
@@ -179,7 +182,11 @@ class SharedTurnGuard(FrameProcessor):
             unavailable.update(rejected_progress_tools)
         if state.get("answer_lookup_unavailable"):
             unavailable.add("check_answer")
-        if session.replying_to_follow_up:
+        if (
+            session.replying_to_follow_up
+            or session.unheard_follow_up
+            or conversation.caller_went_quiet
+        ):
             unavailable.add("continue_answer")
         revisit_targets = session.revisit_targets
         if not revisit_targets:

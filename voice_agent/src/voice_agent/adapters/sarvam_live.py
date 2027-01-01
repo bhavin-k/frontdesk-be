@@ -4,8 +4,9 @@ import asyncio
 import json
 import logging
 from typing import cast
+from uuid import uuid4
 
-from openai.types.chat import ChatCompletion
+from openai.types.chat import ChatCompletion, ChatCompletionMessage
 from pipecat.frames.frames import FunctionCallFromLLM
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.sarvam.llm import SarvamLLMService
@@ -13,6 +14,28 @@ from pipecat.services.sarvam.llm import SarvamLLMService
 logger = logging.getLogger(__name__)
 DECISION_TIMEOUT_SECONDS = 3.0
 MAX_DECISION_TOKENS = 384
+
+
+def _decisions(message: ChatCompletionMessage) -> list[tuple[str, str, dict[str, object]]]:
+    """Read the tool calls, including those Sarvam writes as JSON text when it is busy."""
+    found: list[tuple[str, object, object]] = []
+    try:
+        for tool in message.tool_calls or []:
+            if tool.type == "function":
+                found.append((tool.id, tool.function.name, json.loads(tool.function.arguments)))
+        if not found and message.content:
+            written = json.loads(message.content)
+            for item in written if isinstance(written, list) else [written]:
+                if isinstance(item, dict):
+                    arguments = item.get("parameters", item.get("arguments"))
+                    found.append((f"text-{uuid4()}", item.get("name"), arguments))
+    except json.JSONDecodeError:
+        logger.warning("sarvam_tool_arguments_invalid")
+    return [
+        (call_id, name, arguments)
+        for call_id, name, arguments in found
+        if isinstance(name, str) and isinstance(arguments, dict)
+    ]
 
 
 class SarvamScreeningLLMService(SarvamLLMService):
@@ -42,26 +65,12 @@ class SarvamScreeningLLMService(SarvamLLMService):
         if not response.choices:
             return
         message = response.choices[0].message
-        calls = []
-        for tool in message.tool_calls or []:
-            if tool.type != "function":
-                continue
-            try:
-                arguments = json.loads(tool.function.arguments)
-            except json.JSONDecodeError:
-                logger.warning("sarvam_tool_arguments_invalid")
-                continue
-            if not isinstance(arguments, dict):
-                logger.warning("sarvam_tool_arguments_invalid")
-                continue
-            calls.append(
-                FunctionCallFromLLM(
-                    context=context,
-                    tool_call_id=tool.id,
-                    function_name=tool.function.name,
-                    arguments=arguments,
-                )
+        calls = [
+            FunctionCallFromLLM(
+                context=context, tool_call_id=call_id, function_name=name, arguments=arguments
             )
+            for call_id, name, arguments in _decisions(message)
+        ]
         if calls:
             await self.stop_ttfat_metrics()
             await self.run_function_calls(calls)

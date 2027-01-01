@@ -22,7 +22,8 @@ from voice_agent.adapters.sarvam_live import SarvamScreeningLLMService
 from voice_agent.core.config import TTS_MODEL
 from voice_agent.modules.screening.contracts import FrozenConfig
 
-INPUT_SAMPLE_RATE = 16000
+# Upsampling phone audio first makes Sarvam miss short replies such as "Move on".
+INPUT_SAMPLE_RATE = MEDIA_SAMPLE_RATE
 SARVAM_SPEECH_THRESHOLD = 0.4
 TTS_MIN_BUFFER_CHARACTERS = 30
 TTS_MAX_CHUNK_CHARACTERS = 250

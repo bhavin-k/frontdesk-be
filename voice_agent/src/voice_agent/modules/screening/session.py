@@ -48,6 +48,11 @@ OUTCOMES: dict[CloseReason, Outcome] = {
 }
 
 
+def _plain(text: str) -> str:
+    """Compare spoken lines without case or spacing differences."""
+    return " ".join(text.casefold().split())
+
+
 class ScreeningStore(Protocol):
     """Persist question progress and transcripts during the call."""
 
@@ -133,11 +138,12 @@ class ScreeningSession:
         self._follow_ups: dict[int, set[str]] = {}
         self._recent_follow_ups: dict[int, tuple[Language, str]] = {}
         self._last_follow_up_turn = 0
+        self._pending_follow_up: tuple[int, str] | None = None
+        self._unheard_follow_up: tuple[int, str] | None = None
         self._last_reply_turn = 0
         self._delivered_opening: tuple[Phase, Language] | None = None
         # A reconnect's time notice changes as the clock runs, so match what was actually said.
         self._consent_prompts: set[tuple[Language, str]] = set()
-        self.opening_company_questions = False
         self._recruiter_prompt_turn: int | None = None
         self._stop_prompt_turn: int | None = None
         self._sequence = sequence
@@ -203,8 +209,13 @@ class ScreeningSession:
         return [
             question.position
             for question in self.snapshot.questions
-            if question.position in self._saved_progress and question.position not in self.confirmed
+            if question.position in self.resolved and question.position not in self.confirmed
         ]
+
+    @property
+    def earlier_call_positions(self) -> set[int]:
+        """Questions covered on an earlier call and not reopened on this one."""
+        return self.snapshot.resolved_positions - self._saved_progress.keys()
 
     @property
     def revisit_targets(self) -> list[int]:
@@ -276,15 +287,7 @@ class ScreeningSession:
     @property
     def opening_prompt_delivered(self) -> bool:
         """Confirm the current opening prompt played in the active language."""
-        return not self.opening_company_questions and self._delivered_opening == (
-            self.phase,
-            self.language,
-        )
-
-    def set_opening_company_questions(self, active: bool) -> None:
-        """Require fresh consent once the identified candidate finishes asking questions."""
-        self.opening_company_questions = active
-        self._delivered_opening = None
+        return self._delivered_opening == (self.phase, self.language)
 
     @property
     def recruiter_confirmation_pending(self) -> bool:
@@ -294,9 +297,9 @@ class ScreeningSession:
     def recruiter_confirmation_prompt(self) -> str:
         """Ask whether to note a request to speak with HR."""
         return (
-            "क्या आप चाहेंगे कि मैं एचआर से बात करने का आपका अनुरोध दर्ज करूँ?"
+            "क्या मैं स्क्रीनिंग यहीं खत्म करके रिक्रूटर से आपको संपर्क करने के लिए कहूँ?"
             if self.hindi
-            else "Would you like me to note that you'd prefer to speak with a recruiter?"
+            else "Should I end the screening here and ask a recruiter to contact you?"
         )
 
     @property
@@ -338,11 +341,13 @@ class ScreeningSession:
             ),
             "current_question": current.model_dump(exclude={"rubric"}) if current else None,
             "revisitable_positions": self.revisitable_positions,
+            "covered_on_earlier_call": sorted(self.earlier_call_positions),
             "revisiting_question": self._revisit_position is not None,
             "question_presented": self.question_presented,
             "awaiting_answer_completion": self.awaiting_answer_completion,
             "answer_addition_prompt": self._completion.message if self._completion else None,
             "last_follow_up": self.current_follow_up,
+            "unheard_follow_up": self.unheard_follow_up,
             "followups_remaining": self.remaining_follow_ups(current.position) if current else 0,
         }
         if include_evidence:
@@ -404,7 +409,7 @@ class ScreeningSession:
     def greeting(self) -> str:
         """Disclose the AI and ask who answered before exposing application details."""
         name = self.snapshot.config.candidate_name.split()[0]
-        if self.attempt.attempt_kind == "reconnect":
+        if self.resume_deadline:
             if self.hindi:
                 return f"मैं फ़्रंटडेस्क की एआई सहायक हूँ। क्या मैं अभी भी {name} से बात कर {self.am_doing}?"
             return f"It's Frontdesk’s AI assistant again. Is this still {name}?"
@@ -414,6 +419,12 @@ class ScreeningSession:
 
     def candidate_turn(self) -> None:
         """Count any final caller turn so that tools can act on it once."""
+        if self._pending_follow_up:
+            # The caller talked over it, so it was never asked and must not use the allowance.
+            position, prompt = self._unheard_follow_up = self._pending_follow_up
+            self._follow_ups[position].discard(_plain(prompt))
+            self._recent_follow_ups.pop(position, None)
+            self._pending_follow_up = None
         self.turn += 1
         self.caller_speaking = False
         self.awaiting_final_turn = False
@@ -442,6 +453,11 @@ class ScreeningSession:
         self._last_answer_turn = self.turn
         return True
 
+    def reopen_turn(self) -> None:
+        """Allow one more reply to a caller turn that still needs one."""
+        self._last_answer_turn = min(self._last_answer_turn, self.turn - 1)
+        self._last_reply_turn = min(self._last_reply_turn, self.turn - 1)
+
     def consent_prompt(self) -> str:
         """Disclose what will be captured before asking to proceed."""
         config = self.snapshot.config
@@ -451,17 +467,7 @@ class ScreeningSession:
             duration = max(0, min(duration, int(left)))
         minutes, seconds = divmod(duration, SECONDS_PER_MINUTE)
         if self.resume_deadline:
-            if self.hindi:
-                notice = (
-                    f"स्क्रीनिंग के लिए करीब {minutes} मिनट बाकी हैं।"
-                    if minutes
-                    else "स्क्रीनिंग के लिए एक मिनट से कम समय बचा है।"
-                )
-            elif minutes:
-                unit = "minute" if minutes == 1 else "minutes"
-                notice = f"We have about {minutes} {unit} left."
-            else:
-                notice = "We have less than a minute left."
+            notice = self._interruption_notice(minutes)
         else:
             amount = duration if seconds else minutes
             if self.hindi:
@@ -472,16 +478,34 @@ class ScreeningSession:
                 notice = f"This screening takes up to {amount} {unit}."
         if self.hindi:
             capture = "कॉल की रिकॉर्डिंग और लिखित विवरण" if config.record_audio else "लिखित विवरण"
-            prompt = f"{notice} मूल्यांकन के लिए हम {capture} रखेंगे। क्या यह ठीक है?"
+            ask = "क्या हम आगे बढ़ें?" if self.resume_deadline else "क्या यह ठीक है?"
+            prompt = f"{notice} मूल्यांकन के लिए हम {capture} रखेंगे। {ask}"
         else:
             capture = (
                 "record the audio and keep a transcript"
                 if config.record_audio
                 else "keep a written transcript"
             )
-            prompt = f"{notice} We'll {capture} for evaluation. Does that work for you?"
+            ask = "Shall we continue?" if self.resume_deadline else "Does that work for you?"
+            prompt = f"{notice} We'll {capture} for evaluation. {ask}"
         self._consent_prompts.add((self.language, prompt))
         return prompt
+
+    def _interruption_notice(self, minutes: int) -> str:
+        """Say why we are calling again, how far the last call got and the time left."""
+        done, total = len(self.earlier_call_positions), len(self.snapshot.questions)
+        if self.hindi:
+            reached = f"{total} में से {done} सवाल हो चुके थे" if done else "पहला सवाल अभी पूरा नहीं हुआ था"
+            left = f"करीब {minutes} मिनट" if minutes else "एक मिनट से कम समय"
+            return f"हमारी पिछली कॉल बीच में कट गई थी। {reached}, और अभी {left} बाकी है।"
+        reached = (
+            f"We'd covered {done} of the {total} questions"
+            if done
+            else "We hadn't finished the first question"
+        )
+        unit = "minute" if minutes == 1 else "minutes"
+        left = f"about {minutes} {unit}" if minutes else "less than a minute"
+        return f"Our last call was interrupted. {reached}, and we have {left} left."
 
     def question_mix(self) -> dict[str, int]:
         """Count the categories in the frozen screening without exposing question text."""
@@ -492,14 +516,7 @@ class ScreeningSession:
         """Reply with the current gate, optionally explaining the verified format."""
         if self.phase is Phase.IDENTITY:
             return self.greeting()
-        if self.opening_company_questions:
-            prompt = (
-                "जब आप तैयार हों, हम आगे बढ़ सकते हैं।"
-                if self.hindi
-                else "We can continue whenever you're ready."
-            )
-        else:
-            prompt = self.consent_prompt()
+        prompt = self.consent_prompt()
         if not explain_format:
             return prompt
         mix = self.question_mix()
@@ -549,12 +566,14 @@ class ScreeningSession:
         ):
             return False
         asked = self._follow_ups.setdefault(question.position, set())
-        wording = " ".join(follow_up.prompt.casefold().split())
+        wording = _plain(follow_up.prompt)
         if len(asked) >= MAX_FOLLOW_UPS or wording in asked:
             return False
         asked.add(wording)
         self._last_follow_up_turn = self.turn
         self._recent_follow_ups[question.position] = (self.language, follow_up.prompt)
+        self._pending_follow_up = (question.position, follow_up.prompt)
+        self._unheard_follow_up = None
         return True
 
     @property
@@ -565,6 +584,17 @@ class ScreeningSession:
         if recent and recent[0] == self.language:
             return recent[1]
         return None
+
+    @property
+    def pending_follow_up(self) -> str | None:
+        """Return the follow-up that was sent to the caller but has not fully played."""
+        return self._pending_follow_up[1] if self._pending_follow_up else None
+
+    @property
+    def unheard_follow_up(self) -> str | None:
+        """Return the active question's follow-up that the caller talked over."""
+        question, unheard = self.question, self._unheard_follow_up
+        return unheard[1] if unheard and question and unheard[0] == question.position else None
 
     def remaining_follow_ups(self, position: int) -> int:
         """Report the allowance for the model immediately after a clarification."""
@@ -699,6 +729,7 @@ class ScreeningSession:
         if not self.question_presented or not self._current_evidence or not self.reply_to_caller():
             return False
         self._completion = AnswerCompletion(self.turn, message)
+        self._unheard_follow_up = None
         return True
 
     def continue_answer(self) -> bool:
@@ -756,11 +787,18 @@ class ScreeningSession:
                     status=decision.status,
                     evidence_turns=evidence_turns,
                 )
-            if progress != previous and not await self.store.save_progress(
-                self.attempt, progress, previous=previous
-            ):
-                return SaveFailure.WRITE_REJECTED
-            self._saved_progress[decision.position] = progress
+            # The newest call is graded, so a reopened question that got no better answer
+            # leaves the earlier call's answer in place.
+            keeps_earlier_answer = decision.position in self.earlier_call_positions and (
+                decision.status == "skipped"
+                or (decision.position in self.confirmed and decision.status != "answered")
+            )
+            if not keeps_earlier_answer:
+                if progress != previous and not await self.store.save_progress(
+                    self.attempt, progress, previous=previous
+                ):
+                    return SaveFailure.WRITE_REJECTED
+                self._saved_progress[decision.position] = progress
             self.resolved.add(decision.position)
             if progress.status == "answered":
                 self.confirmed.add(decision.position)
@@ -795,11 +833,12 @@ class ScreeningSession:
             self._sequence += 1
             if speaker == "agent" and not interrupted:
                 self.last_agent_reply = value
+                if self._pending_follow_up and _plain(self._pending_follow_up[1]) in _plain(value):
+                    self._pending_follow_up = None
             if (
                 speaker == "agent"
                 and not interrupted
                 and self.in_opening
-                and not self.opening_company_questions
                 and (
                     self.greeting() in value
                     if self.phase is Phase.IDENTITY
@@ -837,8 +876,7 @@ class ScreeningSession:
                     spoken_question
                     and not self.question_presented
                     and not interrupted
-                    and " ".join(spoken_question.casefold().split())
-                    in " ".join(value.casefold().split())
+                    and _plain(spoken_question) in _plain(value)
                 ):
                     self._asked_position = question.position
                     self._evidence_by_position.setdefault(question.position, [])

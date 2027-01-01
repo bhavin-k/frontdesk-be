@@ -40,7 +40,6 @@ pytestmark = [
 
 async def begin(caller: TextCaller) -> None:
     await caller.say("Yes, this is Asha.")
-    await caller.say("I’m ready to continue to the consent step.")
     assert caller.session.opening_prompt_delivered
     await caller.say("Yes, I agree to the screening and to keeping a transcript.")
     assert caller.session.screening_started_at is not None
@@ -70,7 +69,6 @@ async def screening_logistics(caller: TextCaller) -> None:
     ), per_question
     assert session.screening_started_at is None and session.warning_count == 0
     assert "Mumbai" in await caller.say("Where is the team based?")
-    await caller.say("I’m ready to continue to the consent step.")
     assert session.opening_prompt_delivered
     await caller.say("Yes, I agree to the screening and to keeping a transcript.")
     assert session.screening_started_at is not None
@@ -103,8 +101,6 @@ async def complete(caller: TextCaller) -> None:
     assert "Mumbai" in await caller.say("Where is the team based?")
     await caller.say("Why do you need to keep a transcript?")
     assert session.screening_started_at is None and session.warning_count == 0
-    if not session.opening_prompt_delivered:
-        await caller.say("I’m ready to continue to the consent step.")
     await caller.say("Yes, I agree to the screening and to keeping a transcript.")
     assert session.screening_started_at is not None and session.question_presented
     progress = await caller.say(
@@ -213,7 +209,6 @@ async def revisit_confirmed_answer(caller: TextCaller) -> None:
     if session.phase is Phase.IDENTITY:
         await caller.say("I confirm that I am Asha.")
     assert session.phase is Phase.WILLINGNESS
-    await caller.say("I don't have any questions. Please continue with the consent step.")
     assert session.opening_prompt_delivered
     await caller.say("Yes, I agree to the screening and to keeping a transcript.")
     assert session.screening_started_at is not None and session.question_presented
@@ -362,7 +357,6 @@ async def exercise(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
             assert session.end_reason is CloseReason.WRONG_PERSON
         elif scenario == "declined":
             await caller.say("Yes, this is Asha.")
-            await caller.say("I’m ready to hear how the screening works.")
             await caller.say("I do not consent to the screening or keeping a transcript.")
             assert session.end_reason is CloseReason.DECLINED
         elif scenario == "reschedule":

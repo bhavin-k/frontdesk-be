@@ -73,8 +73,14 @@ class Screenings:
     def __init__(self, db: Database) -> None:
         self.db = db
 
-    async def snapshot(self, tenant_id: UUID, screening_id: UUID) -> FrozenScreening:
-        """Read the pinned config and ordered items for one interview."""
+    async def snapshot(
+        self, tenant_id: UUID, screening_id: UUID, booking_id: UUID | None = None
+    ) -> FrozenScreening:
+        """Read the pinned config and questions, with progress from one booking's earlier calls.
+
+        An automatic callback stays in its booking and continues. A slot HR offers again is a new
+        booking, so that call starts from the first question.
+        """
         async with self.db.transaction() as conn:
             record = await (
                 await conn.execute(
@@ -89,7 +95,7 @@ class Screenings:
                 await conn.execute(
                     """
                 SELECT position, prompt_text, category, answer_type, rubric, required,
-                    allow_follow_up, answer_status FROM screening_items
+                    allow_follow_up FROM screening_items
                 WHERE (tenant_id, screening_id) = (%s, %s) ORDER BY position
             """,
                     (tenant_id, screening_id),
@@ -97,7 +103,7 @@ class Screenings:
             ).fetchall()
             prior = await (
                 await conn.execute(
-                    """SELECT trace->'progress' AS progress FROM call_attempts
+                    """SELECT booking_id,trace->'progress' AS progress FROM call_attempts
                    WHERE (tenant_id,screening_id)=(%s,%s) AND ended_at IS NOT NULL
                    ORDER BY ended_at,id""",
                     (tenant_id, screening_id),
@@ -107,6 +113,8 @@ class Screenings:
             raise ValueError("The screening fixture has no frozen questions.")
         progress = {}
         for attempt in prior:
+            if attempt["booking_id"] != booking_id:
+                continue
             for value in (attempt["progress"] or {}).values():
                 item = QuestionProgress.model_validate(value)
                 progress[item.position] = item
@@ -115,12 +123,13 @@ class Screenings:
                 "config": record["settings_snapshot"],
                 "language": record["language"],
                 "questions": [read_question(row) for row in rows],
-                "resolved_positions": set(progress)
-                | {row["position"] for row in rows if row["answer_status"] != "unanswered"},
+                "resolved_positions": set(progress),
+                "restarted": any(
+                    attempt["booking_id"] != booking_id and attempt["progress"] for attempt in prior
+                ),
                 "confirmed_positions": {
                     position for position, item in progress.items() if item.status == "answered"
-                }
-                | {row["position"] for row in rows if row["answer_status"] == "confirmed"},
+                },
             }
         )
 
@@ -315,10 +324,23 @@ class Screenings:
                 or (row["answer_status"] == "needs_review" and row["evidence"])
             )
         ]
+        # After HR restarts a graded screening, a later call's answer replaces the graded one.
+        newest: dict[int, UUID] = {}
+        for row in progress_rows:
+            for item in map(QuestionProgress.model_validate, (row["progress"] or {}).values()):
+                if item.status in {"answered", "insufficient"}:
+                    newest.setdefault(item.position, row["id"])
+        answers = [
+            answer
+            for answer in answers
+            if newest.get(answer.question.position, answer.attempt_id) == answer.attempt_id
+        ]
+        graded = {answer.question.position for answer in answers}
         pending = {
             row["position"]: read_question(row)
             for row in rows
-            if row["answer_status"] == "unanswered"
+            if row["position"] not in graded
+            and (row["answer_status"] == "unanswered" or row["position"] in newest)
         }
         resolved: list[ResolvedQuestion] = []
         for row in progress_rows:
@@ -333,6 +355,8 @@ class Screenings:
                         ],
                     }
                 )
+                if newest.get(decision.position, row["id"]) != row["id"]:
+                    continue
                 if question := pending.pop(decision.position, None):
                     resolved.append(
                         ResolvedQuestion(

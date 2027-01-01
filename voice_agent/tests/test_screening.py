@@ -52,8 +52,6 @@ from voice_agent.modules.screening.scoring import ScreeningScores, calculate_sco
 from voice_agent.modules.screening.session import Phase, SaveFailure, ScreeningSession
 from voice_agent.modules.screening.timing import ScreeningClock
 from voice_agent.modules.screening_flows.frames import has_speech
-from voice_agent.modules.screening_flows.nodes import ExplainProcess
-from voice_agent.modules.screening_flows.process import explain_process
 from voice_agent.prompts.loader import versions
 
 
@@ -143,7 +141,10 @@ async def test_reconnect_consent_matches_the_prompt_that_was_spoken(
 
 def test_reconnect_announces_current_budget(interview: ScreeningSession) -> None:
     interview.resume_deadline = datetime.now(UTC) + timedelta(minutes=6, seconds=42)
-    assert "about 6 minutes left" in interview.consent_prompt()
+    assert interview.consent_prompt().startswith(
+        "Our last call was interrupted. We hadn't finished the first question, "
+        "and we have about 6 minutes left."
+    )
     assert "seconds" not in interview.consent_prompt()
     interview.resume_deadline -= timedelta(minutes=2)
     assert "about 4 minutes left" in interview.consent_prompt()
@@ -252,21 +253,25 @@ async def test_punctuation_only_transcriptions_do_not_reach_the_model() -> None:
     assert await has_speech(TranscriptionFrame("Yes.", "caller", timestamp))
 
 
-async def test_company_questions_require_fresh_consent(interview: ScreeningSession) -> None:
-    interview.phase = Phase.WILLINGNESS
-    await interview.record("agent", interview.consent_prompt())
-    assert interview.opening_prompt_delivered
-    interview.set_opening_company_questions(True)
-    await interview.record("agent", interview.opening_prompt())
+async def test_talked_over_follow_up_is_not_spent(interview: ScreeningSession) -> None:
+    interview.phase = Phase.SCREENING
+    assert interview.question
+    interview.question.allow_follow_up = True
+    await interview.record("agent", interview.question.prompt_text)
     interview.candidate_turn()
-    willingness = OpeningConfirmation(gate="willingness")
-    assert not interview.confirm_opening(willingness)
+    follow_up = FollowUp(position=1, prompt="Which alerts did you set?")
+    assert interview.request_follow_up(follow_up)
+    await interview.record("agent", follow_up.prompt, interrupted=True)
+    interview.candidate_turn()
+    assert interview.unheard_follow_up == follow_up.prompt
+    assert not interview.replying_to_follow_up
+    assert interview.remaining_follow_ups(1) == 2
 
-    interview.set_opening_company_questions(False)
-    assert not interview.confirm_opening(willingness)
-    await interview.record("agent", interview.consent_prompt())
+    assert interview.request_follow_up(follow_up)
+    await interview.record("agent", f"Sure. {follow_up.prompt}")
     interview.candidate_turn()
-    assert interview.confirm_opening(willingness)
+    assert interview.unheard_follow_up is None and interview.replying_to_follow_up
+    assert interview.remaining_follow_ups(1) == 1
 
 
 async def test_acknowledgement_keeps_the_answer_open(
@@ -429,7 +434,8 @@ def test_hindi_lines_match_the_gender_of_the_voice(
     config = interview.snapshot.config.model_copy(update={"voice": voice})
     interview.snapshot = interview.snapshot.model_copy(update={"config": config})
     interview.language = "hi-IN"
-    lines = [explain_process(interview, ExplainProcess(topic="identity"))]
+    interview.resume_deadline = datetime.now(UTC) + timedelta(minutes=5)
+    lines = [interview.greeting()]
     for reason in CloseReason:
         interview.end_reason = reason
         lines += [interview.goodbye(), flows_goodbye(interview, None)]
@@ -488,6 +494,7 @@ async def test_followup_limit_and_skip(interview: ScreeningSession) -> None:
         await interview.resolve(QuestionResolution(position=1, status="insufficient"))
         is SaveFailure.TURN_ALREADY_HANDLED
     )
+    await interview.record("agent", follow_up.prompt)
     interview.candidate_turn()
     assert not interview.request_follow_up(follow_up)
     assert interview.request_follow_up(

@@ -85,9 +85,10 @@ class MemoryEvidence:
         "clipped_opening",
         "reschedule",
         "hard_cap",
-        "opening_limit",
         "overall_limit_during_opening",
         "opening_past_old_limit",
+        "talked_over",
+        "quiet_caller",
     ],
 )
 async def test_flows_voice_round_trip(
@@ -138,13 +139,31 @@ async def test_flows_voice_round_trip(
     greeting_clipped = False
     invitation_clipped = False
     revisit_clipped = False
+    follow_up_clipped = False
+    question_clipped = False
 
     original_record = session.record
 
     async def record(
         speaker: Literal["candidate", "agent"], value: str, *, interrupted: bool = False
     ) -> None:
-        nonlocal greeting_clipped, invitation_clipped, revisit_clipped
+        nonlocal greeting_clipped, invitation_clipped, revisit_clipped, follow_up_clipped
+        nonlocal question_clipped
+        if scenario == "quiet_caller" and not question_clipped and q1 in value:
+            question_clipped = True
+            await original_record(speaker, value[:30], interrupted=True)
+            heard.put_nowait("clipped question")
+            return
+        if (
+            scenario == "talked_over"
+            and speaker == "agent"
+            and not follow_up_clipped
+            and value == "How did you verify its performance?"
+        ):
+            follow_up_clipped = True
+            await original_record(speaker, value, interrupted=True)
+            heard.put_nowait("clipped follow-up")
+            return
         if (
             scenario == "clipped_opening"
             and speaker == "agent"
@@ -185,6 +204,10 @@ async def test_flows_voice_round_trip(
     monkeypatch.setattr(media, "GOODBYE_TIMEOUT_SECONDS", 0.8)
     if scenario == "hard_cap":
         monkeypatch.setattr(pipeline, "MAX_CALL_SECONDS", 3)
+    if scenario == "talked_over":
+        monkeypatch.setattr(pipeline, "UNANSWERED_CALLER_SECONDS", 1)
+    if scenario == "quiet_caller":
+        monkeypatch.setattr(pipeline, "THINKING_SECONDS", 1)
     if scenario == "overall_limit_during_opening":
         monkeypatch.setattr(pipeline, "MAX_CALL_SECONDS", 2)
 
@@ -228,7 +251,7 @@ async def test_flows_voice_round_trip(
                     state["screening_data"]["recruiter_instructions"]
                     == fixture.recruiter_instructions
                 )
-                assert state["company_facts"][0]["text"] == fixture.company_facts[0]
+                assert state["facts_for_caller"]["company_facts"] == fixture.company_facts
                 if not state["service_progress"]["revisit_targets"]:
                     assert "revisit_question" not in {
                         item.name for item in context.tools.standard_tools
@@ -248,12 +271,10 @@ async def test_flows_voice_round_trip(
             assert state["active_node"] == node
             assert context.tool_choice == "required"
             assert tool in {item.name for item in context.tools.standard_tools}
-            if tool == "describe_screening":
-                timing = state["screening_timing"]
-                assert timing["duration_seconds"] == session.snapshot.config.duration_seconds
-                assert timing["per_question_limit_seconds"] is None
-                assert state["question_mix"] == session.question_mix()
-                assert (timing["remaining_seconds"] is None) == session.in_opening
+            if tool == "answer_caller":
+                facts = state["facts_for_caller"]
+                assert ("company_facts" in facts) == (node != "verify_identity")
+                assert ("time_left" in facts) == (session.screening_started_at is not None)
             if tool == "revisit_question":
                 revisit = next(
                     item["function"]["parameters"]
@@ -270,7 +291,8 @@ async def test_flows_voice_round_trip(
             if rejected := state.get("rejected_progress_tools"):
                 assert set(rejected).isdisjoint(item.name for item in context.tools.standard_tools)
             if (
-                node == "screen_question"
+                scenario == "complete"
+                and node == "screen_question"
                 and session.question
                 and session.question.position == 1
                 and session.current_follow_up
@@ -385,81 +407,153 @@ async def test_flows_voice_round_trip(
             await say(
                 "Why are you checking my name?",
                 "verify_identity",
-                "explain_screening_process",
-                topic="identity",
+                "answer_caller",
+                reply="I'm making sure I reached the right person.",
             )
-            await hear("I reached the person scheduled for the screening.")
+            await hear("I'm making sure I reached the right person.")
+        if scenario == "talked_over":
+            commands.put_nowait(
+                ("verify_identity", "confirm_identity", {"caller_asked_question": True})
+            )
+            await say(
+                "Yes, this is Asha. What will you ask?",
+                "ask_consent",
+                "answer_caller",
+                reply="There are three questions.",
+            )
+            await hear(f"There are three questions. {session.consent_prompt()}")
+            await say(
+                "I have a question.",
+                "ask_consent",
+                "answer_caller",
+                reply="Of course, go ahead.",
+            )
+            await hear("Of course, go ahead.")
+            assert evidence.turns[-1].turn_text == "Of course, go ahead."
+            await say(
+                "Where is the team based?",
+                "ask_consent",
+                "answer_caller",
+                reply="The test team works from Mumbai. Are you comfortable continuing?",
+            )
+            await hear("The test team works from Mumbai. Are you comfortable continuing?")
+            await say("Yes, go ahead.", "ask_consent", "accept_screening")
+            await hear(q1)
+            follow_up = {"position": 1, "prompt": "How did you verify its performance?"}
+            # The model only listens, so the service asks it again once the caller stays quiet.
+            await say(
+                "I built an API.",
+                "screen_question",
+                "continue_answer",
+                next_decision=("ask_follow_up", follow_up),
+            )
+            await hear("clipped follow-up")
+            await say(
+                "And one more thing, we also read the logs.",
+                "screen_question",
+                "ask_follow_up",
+                **follow_up,
+            )
+            await hear("How did you verify its performance?")
+            assert session.remaining_follow_ups(1) == 1 and session.unheard_follow_up is None
+            await say("I withdraw consent.", "screen_question", "withdraw_consent")
+            return
         await say("Yes, this is Asha.", "verify_identity", "confirm_identity")
-        await hear("Great, thanks for confirming.")
+        await hear(f"Great, thanks for confirming. {session.consent_prompt()}")
         if scenario == "overall_limit_during_opening":
+            return
+        if scenario == "quiet_caller":
+            await say("Yes, sure.", "ask_consent", "accept_screening")
+            await hear("clipped question")
+            await say("Mm-hmm.", "screen_question", "continue_answer")
+            await hear(q1)
+            await hear("Take your time, I'm listening.")
+            await hear("Are you still there?")
+            await say(
+                "I built an API with Redis.",
+                "screen_question",
+                "resolve_answer",
+                position=1,
+                status="answered",
+                acknowledgement="Understood.",
+            )
+            await hear("Understood. Would you like to add anything to this question?")
+            await say(
+                "Yes, move on.",
+                "finish_answer",
+                "advance_question",
+                position=1,
+                status="skipped",
+                request="move on",
+                next_decision=(
+                    "advance_question",
+                    {"position": 1, "status": "insufficient", "request": "move on"},
+                ),
+            )
+            await hear(q2)
+            assert evidence.progress[1].status == "insufficient"
+            await say("Let me think.", "screen_question", "continue_answer")
+            await hear("Take your time, I'm listening.")
+            # The model keeps the final say when it still judges the question skipped.
+            await say(
+                "Move on.",
+                "screen_question",
+                "advance_question",
+                repeat_decision=True,
+                position=2,
+                status="skipped",
+                request="Move on.",
+            )
+            await hear(q3)
+            assert evidence.progress[2].status == "skipped"
+            await say("I withdraw consent.", "screen_question", "withdraw_consent")
             return
         if scenario == "complete":
             disclosure = session.consent_prompt()
             await say(
                 "What type of questions are there?",
-                "general_questions",
-                "describe_screening",
-                topic="format",
-                wording="The screening has three technical questions.",
+                "ask_consent",
+                "answer_caller",
+                reply="The screening has three technical questions.",
             )
             await hear("The screening has three technical questions.")
             await say(
                 "Why?",
-                "general_questions",
-                "explain_screening_process",
-                topic="evaluation",
-                wording="It helps us capture your answers accurately for the screening review.",
+                "ask_consent",
+                "answer_caller",
+                reply="It helps us capture your answers accurately for the screening review.",
             )
             await hear("It helps us capture your answers accurately for the screening review.")
-            assert not session.opening_prompt_delivered and session.screening_started_at is None
+            assert session.opening_prompt_delivered and session.screening_started_at is None
             assert disclosure not in evidence.turns[-1].turn_text
             await say(
                 "How long will you keep it?",
-                "general_questions",
-                "explain_screening_process",
-                topic="privacy_policy",
-                wording="We will delete it tomorrow.",
+                "ask_consent",
+                "answer_caller",
+                reply="I don't have that policy, but your recruiter can confirm it for you.",
             )
-            await hear("Your recruiter can confirm that policy for you.")
+            await hear("your recruiter can confirm it for you.")
             assert session.warning_count == 0
-            await say("Can I speak to HR?", "general_questions", "request_recruiter")
-            await hear("Would you like me to note")
-            await say("Actually, no.", "confirm_recruiter", "confirm_exit", confirmed=False)
-            await hear("continue whenever you're ready")
+            await say("Can I speak to HR?", "ask_consent", "request_recruiter")
+            await hear("Should I end the screening here")
+            await say(
+                "Actually, no.", "confirm_recruiter", "confirm_exit", choice="continue_screening"
+            )
+            await hear(disclosure)
         await say(
             "Where is the team based?",
-            "general_questions",
-            "answer_company_question",
-            fact_number=1,
+            "ask_consent",
+            "answer_caller",
+            reply="The test team works from Mumbai. Are you comfortable continuing?",
         )
-        await hear("The test team works from Mumbai.")
+        await hear("The test team works from Mumbai. Are you comfortable continuing?")
         assert session.screening_started_at is None
-        if scenario == "opening_limit":
-            await say(
-                "Can people work remotely?",
-                "general_questions",
-                "answer_company_question",
-                fact_number=0,
-            )
-            await hear("I don't have that information here.")
-            await say(
-                "How large is the company?",
-                "general_questions",
-                "answer_company_question",
-                fact_number=0,
-                refocus="Let's move on to your screening now.",
-            )
-            await hear("Let's move on to your screening now.")
-        else:
-            await say("That's all. We can proceed.", "general_questions", "return_to_consent")
-            await hear("Does that work for you?")
         if scenario == "complete":
             await say(
                 "Why keep the transcript?",
                 "ask_consent",
-                "explain_screening_process",
-                topic="evaluation",
-                wording="It helps the recruiter review your answers accurately.",
+                "answer_caller",
+                reply="It helps the recruiter review your answers accurately.",
             )
             await hear("It helps the recruiter review your answers accurately.")
             assert session.opening_prompt_delivered and session.screening_started_at is None
@@ -490,17 +584,16 @@ async def test_flows_voice_round_trip(
             await say("I'd like to end this interview.", "screen_question", "request_stop")
             await hear("Would you like to end the screening now?")
             assert session.end_reason is None
-            await say("Yes, end it.", "confirm_stop", "confirm_exit", confirmed=True)
+            await say("Yes, end it.", "confirm_stop", "confirm_exit", choice="exit_screening")
             return
-        if scenario in {"withdraw", "clipped_opening", "opening_limit", "opening_past_old_limit"}:
+        if scenario in {"withdraw", "clipped_opening", "opening_past_old_limit"}:
             await say("I withdraw consent.", "screen_question", "withdraw_consent")
             return
         await say(
             "Why do you ask this question?",
             "screen_question",
-            "explain_screening_process",
-            topic="question_purpose",
-            wording="I'd like to understand what you personally owned.",
+            "answer_caller",
+            reply="I'd like to understand what you personally owned.",
         )
         await hear("I'd like to understand what you personally owned.")
         assert session.question.position == 1 and session.remaining_follow_ups(1) == 2
@@ -541,24 +634,19 @@ async def test_flows_voice_round_trip(
         await hear("I couldn't switch languages just now. We can continue in English.")
         assert session.language == "en-IN" and session.end_reason is None
         await say(
-            "Where is the team based?", "screen_question", "answer_company_question", fact_number=1
+            "Can people work remotely?",
+            "screen_question",
+            "answer_caller",
+            reply="I don't have that, but the recruiter can tell you.",
         )
-        await hear(fixture.company_facts[0])
-        await say(
-            "Can people work remotely?", "screen_question", "answer_company_question", fact_number=0
-        )
-        await hear("I don't have that information here.")
-        await say(
-            "How large is the company?", "screen_question", "answer_company_question", fact_number=0
-        )
-        await hear("Let's get back to the screening.")
+        await hear("I don't have that, but the recruiter can tell you.")
         await say(
             "Are you recording audio too?",
             "screen_question",
-            "explain_screening_process",
-            topic="capture",
+            "answer_caller",
+            reply="No, only a written transcript.",
         )
-        await hear("without an audio recording")
+        await hear("No, only a written transcript.")
         assert session.warning_count == 0 and session.question.position == 1
         await say(
             "I built an API.",
@@ -603,14 +691,10 @@ async def test_flows_voice_round_trip(
         await say(
             "Which question is this, and how many questions and minutes are left?",
             "finish_answer",
-            "describe_progress",
-            scope="summary",
-            wording=(
-                "We're at question [question_number] of [question_count]. "
-                "There are [remaining_questions] more after this and [remaining_time] left."
-            ),
+            "answer_caller",
+            reply="We're on the first of three questions.",
         )
-        await hear("We're at question 1 of 3. There are 2 more after this")
+        await hear("We're on the first of three questions.")
         assert not evidence.progress and session.awaiting_answer_completion
         await say(
             "I have another part to explain.",
@@ -643,19 +727,10 @@ async def test_flows_voice_round_trip(
         await say(
             "Is this the second question?",
             "screen_question",
-            "describe_progress",
-            wording="Yes, this is question [question_number].",
+            "answer_caller",
+            reply="Yes, this is the second one.",
         )
-        await hear("Yes, this is question 2.")
-        await say(
-            "How much time do I have for each question?",
-            "screen_question",
-            "describe_screening",
-            topic="timing",
-            wording="There's no individual timer. The questions share [screening_duration].",
-        )
-        await hear("The questions share 5 minutes.")
-        assert session.question.position == 2
+        await hear("Yes, this is the second one.")
         assert session.question_presented and session.question.position == 2
         await say(
             "Did you get my first answer?",
@@ -774,9 +849,8 @@ async def test_flows_voice_round_trip(
         await say(
             "Is this the last question?",
             "finish_answer",
-            "describe_progress",
-            scope="remaining_questions",
-            wording="Yes, this is your final one.",
+            "answer_caller",
+            reply="Yes, this is your final one.",
         )
         await hear("Yes, this is your final one.")
         await say(
@@ -873,11 +947,12 @@ async def test_flows_voice_round_trip(
             "stop": "declined",
             "withdraw": "consent_withdrawn",
             "clipped_opening": "consent_withdrawn",
-            "opening_limit": "consent_withdrawn",
             "reschedule": "callback_requested",
             "hard_cap": "timeout",
             "overall_limit_during_opening": "timeout",
             "opening_past_old_limit": "consent_withdrawn",
+            "talked_over": "consent_withdrawn",
+            "quiet_caller": "consent_withdrawn",
         }[scenario]
     )
     if scenario == "complete":

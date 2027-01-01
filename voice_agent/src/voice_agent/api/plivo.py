@@ -7,7 +7,15 @@ from typing import Literal
 from urllib.parse import parse_qsl
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    HTTPException,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from pydantic import BaseModel, Field, ValidationError
 
 from voice_agent.adapters.attempts import TERMINAL_STATUSES
@@ -169,7 +177,7 @@ def routes(settings: Settings, calls: CallService) -> APIRouter:
         return Response(status_code=204)
 
     @router.post("/machine/{attempt_id}", status_code=204)
-    async def machine(attempt_id: UUID, request: Request) -> Response:
+    async def machine(attempt_id: UUID, request: Request, background: BackgroundTasks) -> None:
         fields = await signed_fields(request, settings)
         try:
             detection = MachineDetection.model_validate(fields)
@@ -180,8 +188,7 @@ def routes(settings: Settings, calls: CallService) -> APIRouter:
             raise HTTPException(404, "Outbound attempt unavailable.")
         if detection.machine and attempt.status not in TERMINAL_STATUSES:
             logger.info("plivo_machine_detected", extra={"attempt_id": str(attempt_id)})
-            await calls.voicemail(attempt)
-        return Response(status_code=204)
+            background.add_task(calls.voicemail, attempt)
 
     @router.websocket("/stream/{attempt_id}")
     async def stream(websocket: WebSocket, attempt_id: UUID) -> None:

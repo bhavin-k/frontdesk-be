@@ -5,6 +5,7 @@ import logging
 from contextlib import suppress
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 from fastapi import WebSocket
@@ -18,7 +19,13 @@ from voice_agent.core.observability import Observation, annotate, screening_sess
 from voice_agent.modules.screening.acknowledgement import load_bundle
 from voice_agent.modules.screening.call_service import CallService
 from voice_agent.modules.screening.closing import close_reason_text
-from voice_agent.modules.screening.contracts import Attempt, CloseReason, Outcome, TranscriptTurn
+from voice_agent.modules.screening.contracts import (
+    Attempt,
+    CloseReason,
+    Job,
+    Outcome,
+    TranscriptTurn,
+)
 from voice_agent.modules.screening.session import ScreeningSession
 from voice_agent.modules.screening.telemetry import (
     MAX_TRANSCRIPT_TURNS,
@@ -26,7 +33,7 @@ from voice_agent.modules.screening.telemetry import (
     export_call_metrics,
 )
 from voice_agent.modules.screening.trace import CallTrace
-from voice_agent.modules.screening_flows.pipeline import run_flow_call
+from voice_agent.modules.screening_flows.pipeline import run_flow_call, warm_up
 
 logger = logging.getLogger(__name__)
 TRACE_FLUSH_SECONDS = 15
@@ -55,6 +62,12 @@ class FlowsTrace(CallTrace):
 
 class FlowsCallService(CallService):
     """Use the existing outbound job and storage contracts with Flows media."""
+
+    async def dial(self, job: Job, attempt_id: UUID) -> bool:
+        """Warm the media pipeline before ringing the candidate."""
+        if self.plivo is not None:
+            await asyncio.to_thread(warm_up)
+        return await super().dial(job, attempt_id)
 
     async def stream(self, websocket: WebSocket, attempt: Attempt, stream_id: str) -> None:
         plivo, call_id = self.plivo, attempt.provider_call_id
@@ -145,7 +158,7 @@ class FlowsCallService(CallService):
         trace_task = asyncio.create_task(checkpoints())
         try:
             stored = await self.voice.read()
-            session = await self.new_session(attempt)
+            session = self.sessions[attempt.id] = await self.new_session(attempt)
             config = session.snapshot.config
             if self.company_voice:
                 config, tts_key = await self.company_voice.for_call(attempt.tenant_id, config)
@@ -283,3 +296,4 @@ class FlowsCallService(CallService):
             finally:
                 service_logger.removeHandler(trace)
                 self.active.pop(attempt.id, None)
+                self.sessions.pop(attempt.id, None)

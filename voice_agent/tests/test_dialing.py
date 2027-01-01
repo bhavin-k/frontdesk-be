@@ -1,9 +1,10 @@
 """Dial policy, carrier errors, voicemail, retries, stale calls and regrading (Plivo mocked)."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import httpx
@@ -26,6 +27,7 @@ from voice_agent.adapters.jobs import DIAL_JOBS, GRADE_JOBS, Jobs
 from voice_agent.adapters.plivo import DialRejected, DialRetryable, Plivo
 from voice_agent.adapters.screenings import Screenings
 from voice_agent.core.config import Settings, india_mobile
+from voice_agent.modules.screening import call_service
 from voice_agent.modules.screening.call_service import (
     CALL_NOT_STARTED,
     CARRIER_REJECTED,
@@ -42,7 +44,9 @@ from voice_agent.modules.screening.contracts import (
     TranscriptTurn,
 )
 from voice_agent.modules.screening.grading import grade
+from voice_agent.modules.screening.session import Phase
 from voice_agent.modules.screening.worker import Worker
+from voice_agent.modules.screening_flows.carrier import FlowsCallService
 
 OTHER_MOBILE = "+919876543211"
 LANDLINE = "+912226500000"
@@ -254,6 +258,30 @@ def test_silence_before_consent_is_retried_and_not_graded(
     run(exercise())
 
 
+@pytest.mark.parametrize("confirms_name", [True, False])
+def test_machine_detection_waits_for_a_person_to_confirm_their_name(
+    monkeypatch: pytest.MonkeyPatch, confirms_name: bool
+) -> None:
+    monkeypatch.setattr(call_service, "VOICEMAIL_GRACE_SECONDS", 1.5)
+
+    async def exercise() -> None:
+        attempts, plivo = AsyncMock(), AsyncMock()
+        calls = FlowsCallService(live_settings(), attempts, AsyncMock(), plivo, AsyncMock())
+        attempt = Mock(id=uuid4(), provider_call_id="call")
+        session = calls.sessions[attempt.id] = Mock(phase=Phase.IDENTITY)
+        calls.active[attempt.id] = asyncio.Event()
+        ending = asyncio.create_task(calls.voicemail(attempt))
+        await asyncio.sleep(0)
+        plivo.hangup.assert_not_awaited()
+        if confirms_name:
+            session.phase = Phase.WILLINGNESS
+        await ending
+        assert plivo.hangup.await_count == attempts.finish.await_count == (not confirms_name)
+        assert calls.active[attempt.id].is_set() is not confirms_name
+
+    run(exercise())
+
+
 @pytest.mark.integration
 def test_machine_detection_ends_the_call_as_voicemail(
     shared_database: SharedDatabase, monkeypatch: pytest.MonkeyPatch
@@ -427,9 +455,16 @@ def test_interrupted_screening_is_graded_when_reconnects_go_unanswered(
             "disconnected",
             closure={"screening_started_at": started, "duration_seconds": 600},
         )
+        calls = booking.calls(live_settings(), accepted)
         while retry := await booking.queued_retry():
             unanswered = await attempts.get(retry)
-            assert unanswered and await attempts.reserve(unanswered)
+            assert unanswered
+            # Every callback continues, even when the one before it rang out.
+            session = await calls.new_session(unanswered)
+            assert session.question and session.question.position == 2
+            assert "We'd covered 1 of the 2 questions" in session.consent_prompt()
+            assert "about 9 minutes left" in session.consent_prompt()
+            assert await attempts.reserve(unanswered)
             await attempts.finish(unanswered, "no_answer")
         state = await booking.state()
         assert state["attempts"][0] == ("ended", "disconnected") and len(state["attempts"]) == 4
@@ -440,7 +475,9 @@ def test_interrupted_screening_is_graded_when_reconnects_go_unanswered(
 
 
 @pytest.mark.integration
-def test_resumed_screening_is_regraded(shared_database: SharedDatabase) -> None:
+def test_rescheduled_screening_starts_again_and_is_regraded(
+    shared_database: SharedDatabase,
+) -> None:
     async def exercise() -> None:
         booking = await ats_booking(shared_database)
         attempts = booking.attempts()
@@ -459,9 +496,13 @@ def test_resumed_screening_is_regraded(shared_database: SharedDatabase) -> None:
         assert (await booking.state())["grading_status"] == "ready"
         second = await resume_with_new_booking(booking)
         await booking.answered(second)
-        await answer(booking, second, 2, "Yes, I can work from Mumbai.")
         resumed = await attempts.get(second)
         assert resumed is not None
+        session = await booking.calls(live_settings(), accepted).new_session(resumed)
+        assert session.question and session.question.position == 1
+        assert session.resume_deadline is None and session.snapshot.restarted
+        await answer(booking, second, 1, "I moved the report to a background job.")
+        await answer(booking, second, 2, "Yes, I can work from Mumbai.")
         await attempts.finish(
             resumed,
             "completed",
@@ -476,6 +517,11 @@ def test_resumed_screening_is_regraded(shared_database: SharedDatabase) -> None:
         await grade_next(booking)
         state = await booking.state()
         assert state["grading_status"] == "ready" and state["grading_revision"] == 2
+        sources = await booking.rows(
+            "SELECT DISTINCT answer_attempt_id AS id FROM screening_items WHERE screening_id=%s",
+            booking.screening,
+        )
+        assert [row["id"] for row in sources] == [second]
 
     run(exercise())
 

@@ -41,13 +41,11 @@ from voice_agent.modules.screening_flows.nodes import (
     TOOL_SCHEMAS,
     AdvanceQuestion,
     Answer,
+    AnswerCaller,
     AnswerLookup,
     ConfirmAnswer,
     ConfirmedExit,
     ContinueAnswer,
-    DescribeProgress,
-    DescribeScreening,
-    ExplainProcess,
     IdentityCheck,
     LanguageChoice,
     LanguageReply,
@@ -56,22 +54,15 @@ from voice_agent.modules.screening_flows.nodes import (
     OpeningExit,
     PolicyWarning,
     RevisitQuestion,
-    SayCompany,
     ScreeningExit,
     ScreenReply,
     tool_parameters,
 )
-from voice_agent.modules.screening_flows.process import explain_process, screening_process_facts
+from voice_agent.modules.screening_flows.process import screening_process_facts
 
 logger = logging.getLogger(__name__)
-MAX_GENERAL_QUESTIONS = 3
 ACTIVE_ANSWER_CONTEXT_TURNS = 32
 MAX_RECENT_REPLY_CHARS = 240
-SCREENING_DURATION_TOKEN = "[screening_duration]"
-REMAINING_TIME_TOKEN = "[remaining_time]"
-QUESTION_NUMBER_TOKEN = "[question_number]"
-QUESTION_COUNT_TOKEN = "[question_count]"
-REMAINING_QUESTIONS_TOKEN = "[remaining_questions]"
 type Result = ConsolidatedFunctionResult
 
 
@@ -109,23 +100,19 @@ class Conversation:
         self._recovered_questions: set[int] = set()
         self._non_answer_turns: set[int] = set()
         self._exit_return = Node.QUESTION
-        self._general_return = Node.QUESTION
         self._follow_up_return = Node.QUESTION
         self._clarification: tuple[int, str] | None = None
         self._readback_turn: int | None = None
+        self.reopened_turn: int | None = None
+        self._listening_turn: int | None = None
+        self._silence_broken_turn: int | None = None
         self._lookup_rejected_turn: int | None = None
         self._lookup_evidence_turn: int | None = None
         self._rejected_progress_tools: dict[str, int] = {}
         self.goodbye_text: str | None = None
-        self._general_questions = 0
         self._last_warning_wording: str | None = None
         self._last_language_wording: str | None = None
-        self._last_screening_wording: str | None = None
         config = session.snapshot.config
-        self._company_facts = [
-            {"fact_number": number, "text": fact}
-            for number, fact in enumerate(config.company_facts, start=1)
-        ]
         call_time = session.attempt.answered_at or datetime.now(UTC)
         self._screening_data = {
             **config.model_dump(
@@ -195,28 +182,14 @@ class Conversation:
             if node
             else "",
             "last_agent_reply": (session.last_agent_reply or "")[:MAX_RECENT_REPLY_CHARS],
-            "screening_process_facts": screening_process_facts(session),
+            "facts_for_caller": self.facts_for_caller(),
+            "service_speaks_next": unheard[0] if (unheard := self._unheard_prompt()) else None,
             "last_language_wording": self._last_language_wording,
             **session.language_state(),
         }
         if session.phase in (Phase.WILLINGNESS, Phase.SCREENING):
-            data["company_facts"] = self._company_facts
-            data["general_questions_remaining"] = MAX_GENERAL_QUESTIONS - self._general_questions
             data["recruiter_confirmation_pending"] = session.recruiter_confirmation_pending
             data["last_warning_wording"] = self._last_warning_wording
-            data["question_mix"] = session.question_mix()
-            data["last_screening_wording"] = self._last_screening_wording
-            data["screening_timing"] = {
-                "duration_seconds": session.snapshot.config.duration_seconds,
-                "duration_token": SCREENING_DURATION_TOKEN,
-                "per_question_limit_seconds": None,
-                "remaining_seconds": (
-                    self._remaining_seconds() if session.screening_started_at is not None else None
-                ),
-                "remaining_token": (
-                    REMAINING_TIME_TOKEN if session.screening_started_at is not None else None
-                ),
-            }
         if session.in_opening:
             data["opening_prompt_delivered"] = session.opening_prompt_delivered
         elif session.phase is Phase.SCREENING:
@@ -232,6 +205,7 @@ class Conversation:
                 ),
                 "answer_confirmation_heard": session.answer_confirmation_heard,
                 "replying_to_follow_up": session.replying_to_follow_up,
+                "caller_went_quiet": self.caller_went_quiet,
                 "revisit_targets": revisit_targets,
                 "previous_question_position": max(
                     (position for position in revisit_targets if position < active_position),
@@ -273,10 +247,61 @@ class Conversation:
             previous = Node(self.flow.state.pop("guard_return", Node.QUESTION))
             await self.flow.set_node_from_config(self.node(previous, review_now=True))
             return True
-        if self.flow.current_node == Node.GENERAL and self.session.phase is Phase.SCREENING:
-            await self.flow.set_node_from_config(self.node(self._general_return, review_now=True))
+        return False
+
+    @property
+    def caller_went_quiet(self) -> bool:
+        """Tell the model the caller finished, so more listening would leave dead air."""
+        return self._silence_broken_turn == self.session.turn
+
+    def _reopen_turn(self) -> None:
+        self.session.reopen_turn()
+        self.reopened_turn = self.session.turn
+
+    async def break_silence(self) -> bool:
+        """Speak once when the caller is waiting for the agent, not the other way round."""
+        session = self.session
+        if self.caller_went_quiet:
+            return False
+        if prompt := session.pending_follow_up:
+            # A noise cut the follow-up off and the caller said nothing after it.
+            self._silence_broken_turn = session.turn
+            await self.voice.say(prompt)
+            return True
+        if self._listening_turn == session.turn and self.flow.current_node == Node.QUESTION:
+            # The agent kept listening, but the answer was already finished.
+            self._silence_broken_turn = session.turn
+            self._reopen_turn()
+            await self.flow.set_node_from_config(self.node(Node.QUESTION, review_now=True))
             return True
         return False
+
+    @property
+    def caller_is_thinking(self) -> bool:
+        """Allow a longer silence while the caller works out an answer."""
+        return self.session.phase is Phase.SCREENING and self.flow.current_node in (
+            Node.QUESTION,
+            Node.FOLLOW_UP,
+        )
+
+    def silence_prompt(self, prompts: int) -> str:
+        """Reassure a thinking caller first, then check whether they are still on the line."""
+        session = self.session
+        if session.in_opening and not session.opening_prompt_delivered:
+            return session.opening_prompt()
+        if prompts == 0 and self.caller_is_thinking:
+            return (
+                "कोई जल्दी नहीं है, आराम से सोचिए।"
+                if session.hindi
+                else "Take your time, I'm listening."
+            )
+        if prompts < 2:
+            return "क्या आप अभी भी लाइन पर हैं?" if session.hindi else "Are you still there?"
+        return (
+            "मुझे आपकी आवाज़ नहीं आ रही है। क्या आप मुझे सुन सकते हैं?"
+            if session.hindi
+            else "I can't hear you at the moment. Can you hear me?"
+        )
 
     async def close(self, reason: CloseReason) -> None:
         """Transition on a backend-owned deadline or media event."""
@@ -376,43 +401,20 @@ class Conversation:
         action = IdentityCheck.model_validate(args)
         if not self.session.confirm_opening(OpeningConfirmation(gate="identity")):
             return await self._repeat_opening(args)
-        if self.session.attempt.attempt_kind == "reconnect":
-            continuation = (
-                "हमारी पिछली कॉल बीच में कट गई थी।"
-                if self.session.hindi
-                else "Our previous call was interrupted."
-            )
-            return self._say_at(Node.CONSENT, f"{continuation} {self.session.consent_prompt()}")
+        # On a callback, the notice itself explains why we are calling again.
+        if action.caller_asked_question and not self.session.resume_deadline:
+            self._reopen_turn()
+            return {"ok": True}, self.node(Node.CONSENT, review_now=True)
         acknowledgement = _complete_line(action.acknowledgement) or (
             "जी, पुष्टि के लिए धन्यवाद।" if self.session.hindi else "Great, thanks for confirming."
         )
-        self.session.set_opening_company_questions(True)
-        invitation = _complete_line(action.general_intro)
-        if invitation and acknowledgement.casefold() in invitation.casefold():
-            invitation = None
-        invitation = invitation or (
-            "शुरू करने से पहले स्क्रीनिंग के बारे में कुछ पूछना चाहें तो पूछ सकते हैं।"
-            if self.session.hindi
-            else "Before we start, you can ask me anything you'd like to know about the screening."
-        )
-        return self._say_at(Node.GENERAL, f"{acknowledgement} {invitation}")
-
-    async def offer_consent_after_pause(self) -> bool:
-        """Advance the optional opening Q&A once the caller is quiet."""
-        session = self.session
-        if self.flow.current_node != Node.GENERAL or session.phase is not Phase.WILLINGNESS:
-            return False
-        session.set_opening_company_questions(False)
-        await self.flow.set_node_from_config(self.node(Node.CONSENT, session.consent_prompt()))
-        return True
+        return self._say_at(Node.CONSENT, f"{acknowledgement} {self.session.consent_prompt()}")
 
     async def _accept_screening(self, args: FlowArgs) -> Result:
         action = OpeningCheck.model_validate(args)
         if not self.session.confirm_opening(OpeningConfirmation(gate="willingness")):
             return await self._repeat_opening(args)
         self.voice.start()
-        if self.session.resolved:
-            return await self._question(number=True)
         return await self._question(_complete_line(action.acknowledgement) or "", number=True)
 
     async def _repeat_opening(self, _args: FlowArgs) -> Result:
@@ -420,139 +422,79 @@ class Conversation:
             await self.voice.say(self.session.opening_prompt())
         return {"ok": True}, NO_RESPONSE
 
-    async def _describe_screening(self, args: FlowArgs) -> Result:
-        action = DescribeScreening.model_validate(args)
-        reply = action.wording
-        use_remaining_time = REMAINING_TIME_TOKEN in reply
-        if use_remaining_time and self.session.screening_started_at is None:
-            return await self._repair(
-                "The timer has not started. Use [screening_duration] for the total time."
+    def facts_for_caller(self) -> dict[str, object]:
+        """Gather what the model may tell the caller, already in words it can speak."""
+        session, config = self.session, self.session.snapshot.config
+        facts: dict[str, object] = {"screening": screening_process_facts(session)}
+        if session.phase is Phase.IDENTITY:
+            return facts
+        facts |= {
+            "company": config.company,
+            "role": config.role_title,
+            "company_facts": config.company_facts,
+            "question_count": len(session.snapshot.questions),
+            "question_types": session.question_mix(),
+            "total_time": self._duration_words(config.duration_seconds),
+            "time_per_question": "No separate limit. All questions share the total time.",
+        }
+        if session.resume_deadline:
+            left = (session.resume_deadline - datetime.now(UTC)).total_seconds()
+            facts["total_time"] = f"{self._duration_words(max(0, int(left)))} left on this call"
+            facts["why_we_called_again"] = (
+                "The last call was interrupted, so this call continues from where it stopped."
             )
-        if (
-            action.topic != "format"
-            and SCREENING_DURATION_TOKEN not in reply
-            and not use_remaining_time
-        ):
-            return await self._repair(
-                "Use [screening_duration] for total time, or [remaining_time] once started. "
-                "The service fills in these values."
+        elif session.snapshot.restarted:
+            facts["why_we_called_again"] = (
+                "An earlier call was cut short, and the recruiting team arranged this new one. "
+                "It starts again from the first question with the full time."
             )
-        reply = reply.replace(
-            SCREENING_DURATION_TOKEN,
-            self._duration_words(self.session.snapshot.config.duration_seconds),
-        )
-        if use_remaining_time:
-            reply = reply.replace(
-                REMAINING_TIME_TOKEN, self._duration_words(self._remaining_seconds())
-            )
-        previous = self._last_screening_wording
-        if (
-            previous
-            and reply.casefold().split() == previous.casefold().split()
-            and (self._repair_guidance is None or self._repair_guidance[0] != self.session.turn)
-        ):
-            return await self._repair(
-                "Answer the specific format or timing question in new words. Keep the same facts, "
-                "and only mention timing if the caller asks about it."
-            )
-        if not self._reply():
-            return {"ok": False}, NO_RESPONSE
-        self._last_screening_wording = reply
-        if self.flow.current_node == Node.CONSENT and not self.session.opening_prompt_delivered:
-            reply = f"{reply} {self.session.consent_prompt()}"
-        self._log_action("screening_logistics_explained", topic=action.topic)
-        await self.voice.say(reply)
-        return {"ok": True}, NO_RESPONSE
+        if earlier := sorted(session.earlier_call_positions):
+            facts["questions_covered_on_an_earlier_call"] = earlier
+        if session.screening_started_at is not None and session.question:
+            facts |= {
+                "current_question_number": session.question.position,
+                "questions_left_after_this_one": self._questions_after_current(),
+                "time_left": self._duration_words(self._remaining_seconds()),
+            }
+        return facts
 
-    async def _explain_process(self, args: FlowArgs) -> Result:
-        action = ExplainProcess.model_validate(args)
-        if not self._reply():
-            return {"ok": False}, NO_RESPONSE
-        session = self.session
-        reply = explain_process(session, action)
-        node = self.flow.current_node
-        if node == Node.CONSENT:
-            if session.opening_prompt_delivered:
-                prompt = (
-                    "क्या आप आगे बढ़ना चाहेंगे?" if session.hindi else "Are you comfortable continuing?"
-                )
-            else:
-                prompt = session.consent_prompt()
-            reply = f"{reply} {prompt}"
-        elif node == Node.STOP:
-            reply = f"{reply} {session.stop_confirmation_prompt()}"
-        elif node == Node.RECRUITER:
-            reply = f"{reply} {session.recruiter_confirmation_prompt()}"
-        self._log_action("screening_process_explained", reason=action.topic)
-        await self.voice.say(reply)
-        return {"ok": True}, NO_RESPONSE
-
-    async def _company(self, args: FlowArgs) -> Result:
-        action = SayCompany.model_validate(args)
-        session = self.session
-        if session.phase is not Phase.WILLINGNESS or not self._reply():
-            return {"ok": False}, NO_RESPONSE
-        if action.caller_has_question and not self._allow_general_question():
-            return self._opening_general_reply("", action.refocus)
-        if self._general_questions >= MAX_GENERAL_QUESTIONS and not action.caller_has_question:
-            return self._opening_general_reply("", action.refocus)
-        session.set_opening_company_questions(True)
-        text = await self._general_company_reply(action)
-        return self._opening_general_reply(text, action.refocus)
-
-    def _allow_general_question(self) -> bool:
-        if self._general_questions >= MAX_GENERAL_QUESTIONS:
-            self._log_action("screening_general_question_redirected")
-            return False
-        self._general_questions += 1
-        self._log_action(
-            "screening_general_question_answered", general_question_count=self._general_questions
-        )
-        return True
-
-    def _general_redirect(self) -> str:
-        return (
-            "चलिए, अब स्क्रीनिंग पर लौटते हैं।"
-            if self.session.hindi
-            else "Now let's move on to the screening."
-            if self.session.in_opening
-            else "Let's get back to the screening."
-        )
-
-    def _opening_general_reply(self, text: str, refocus: str | None = None) -> Result:
-        if self._general_questions < MAX_GENERAL_QUESTIONS:
-            return self._say_at(Node.GENERAL, text)
-        self.session.set_opening_company_questions(False)
-        prefix = " ".join(part for part in (text, refocus or self._general_redirect()) if part)
-        return self._say_at(Node.CONSENT, f"{prefix} {self.session.consent_prompt()}")
-
-    async def _general_company_reply(self, action: SayCompany) -> str:
-        if not action.caller_has_question:
-            return "जी, पूछिए।" if self.session.hindi else "Of course, go ahead."
-        return await self._company_fact(action.fact_number)
-
-    async def _company_fact(self, number: int) -> str:
-        session = self.session
-        facts = session.snapshot.config.company_facts
-        if not facts:
+    def _unheard_prompt(self) -> tuple[str, str] | None:
+        """Return what the service must still say itself after a side question, and its purpose."""
+        session, node = self.session, self.flow.current_node
+        # An exit only counts right after its question, so these always ask it again.
+        if node == Node.STOP:
+            return "asks again whether to end the screening", session.stop_confirmation_prompt()
+        if node == Node.RECRUITER:
             return (
-                "फिलहाल हमारे पास कंपनी के बारे में यह जानकारी नहीं है।"
-                if session.hindi
-                else "We don't have that company information available right now."
+                "asks again whether to end here and have a recruiter contact them",
+                session.recruiter_confirmation_prompt(),
             )
-        if 1 <= number <= len(facts) and (text := await self._localize(facts[number - 1])):
-            return text
-        return (
-            "मेरे पास इसकी जानकारी नहीं है। कृपया अपने रिक्रूटर से पूछें।"
-            if session.hindi
-            else "I don't have that information here. Please check with your recruiter."
-        )
+        if session.in_opening and not session.opening_prompt_delivered:
+            if session.phase is Phase.IDENTITY:
+                return "asks who is speaking", session.opening_prompt()
+            return (
+                "explains any interrupted call, the time and the recording, then asks for consent",
+                session.opening_prompt(),
+            )
+        if session.question and not session.in_opening and not session.question_presented:
+            return "reads out the current question", session.question.prompt_text
+        return None
 
-    async def _return_to_consent(self, _args: FlowArgs) -> Result:
+    async def _answer_caller(self, args: FlowArgs) -> Result:
+        action = AnswerCaller.model_validate(args)
+        session = self.session
+        turn = session.turn
         if not self._reply():
             return {"ok": False}, NO_RESPONSE
-        self.session.set_opening_company_questions(False)
-        return self._say_at(Node.CONSENT, self.session.consent_prompt())
+        unheard = self._unheard_prompt()
+        pending = unheard[1] if unheard else ""
+        if session.question and pending == session.question.prompt_text:
+            pending = await self._localize(pending) or ""
+        if turn != session.turn or session.caller_speaking:
+            return {"ok": False}, NO_RESPONSE
+        self._log_action("screening_caller_answered")
+        await self.voice.say(f"{action.reply} {pending}".strip())
+        return {"ok": True}, NO_RESPONSE
 
     async def _language(self, args: FlowArgs) -> Result:
         action = LanguageChoice.model_validate(args)
@@ -727,7 +669,8 @@ class Conversation:
             if wording and wording.endswith("?"):
                 return await self._ask_follow_up(FlowArgs(position=action.position, prompt=wording))
             return await self._repair(
-                "Write one neutral follow-up about a missing detail before advancing."
+                "Decide from what they just said. If they have nothing more to give, use "
+                "advance_question. If they may have more, ask one neutral follow-up."
             )
         if action.status == "answered" and not session.answer_evidence(self._non_answer_turns):
             return await self._repair(
@@ -741,8 +684,8 @@ class Conversation:
             )
         invitation = action.acknowledgement
         if not invitation or not invitation.endswith("?"):
-            return await self._repair(
-                "Supply a short, natural question in acknowledgement inviting any final detail."
+            return self._invite_additions(
+                f"{_complete_line(invitation) or ''} {self._answer_prompt()}".strip()
             )
         previous_invitation = session.answer_addition_prompt
         if (
@@ -785,6 +728,19 @@ class Conversation:
                 "ask_follow_up or resolve_answer with insufficient and a neutral follow_up. "
                 "If they finished a usable answer, invite additions."
             )
+        already_asked = self._repair_guidance and self._repair_guidance[0] == session.turn
+        if (
+            action.status == "skipped"
+            and not already_asked
+            and session.answer_evidence(self._non_answer_turns | {turns[-1].sequence_no})
+        ):
+            # A skipped question is not graded, so the model checks the earlier turns first.
+            return await self._repair(
+                "The caller spoke about this question before asking to move on. Read "
+                "candidate_evidence and call advance_question again with the status you judge "
+                "right: answered, insufficient or no_answer if they attempted it, or skipped if "
+                "none of it was an attempt."
+            )
         return await self._save_answer(
             QuestionResolution(position=question.position, status=action.status),
             transition=action.transition,
@@ -820,13 +776,19 @@ class Conversation:
     async def _continue_answer(self, args: FlowArgs) -> Result:
         action = ContinueAnswer.model_validate(args)
         session = self.session
+        if not session.question_presented:
+            # A "mm-hmm" cut the question off, so there is no answer to wait for yet.
+            return await self._question() if self._reply() else ({"ok": False}, NO_RESPONSE)
         if not session.continue_answer():
             return {"ok": False}, NO_RESPONSE
         session.response_pending = False
+        acknowledgement = _complete_line(action.acknowledgement)
+        if not acknowledgement:
+            self._listening_turn = session.turn
         if self.flow.current_node != Node.QUESTION:
-            return self._say_at(Node.QUESTION, action.acknowledgement or "")
-        if action.acknowledgement:
-            await self.voice.say(action.acknowledgement)
+            return self._say_at(Node.QUESTION, acknowledgement or "")
+        if acknowledgement:
+            await self.voice.say(acknowledgement)
         return {"ok": True}, NO_RESPONSE
 
     async def _save_answer(
@@ -960,34 +922,6 @@ class Conversation:
             parts.append(f"{seconds} {'second' if seconds == 1 else 'seconds'}")
         return " and ".join(parts)
 
-    async def _describe_progress(self, args: FlowArgs) -> Result:
-        action = DescribeProgress.model_validate(args)
-        session = self.session
-        if (question := session.question) is None:
-            return {"ok": False}, NO_RESPONSE
-        reply = action.wording
-        values = {
-            QUESTION_NUMBER_TOKEN: str(question.position),
-            QUESTION_COUNT_TOKEN: str(len(session.snapshot.questions)),
-            REMAINING_QUESTIONS_TOKEN: str(self._questions_after_current()),
-            SCREENING_DURATION_TOKEN: self._duration_words(
-                session.snapshot.config.duration_seconds
-            ),
-            REMAINING_TIME_TOKEN: self._duration_words(self._remaining_seconds()),
-        }
-        for token, value in values.items():
-            reply = reply.replace(token, value)
-        previous = session.last_agent_reply
-        if previous and reply.casefold().split() == previous.casefold().split():
-            return await self._repair(
-                "Answer each part of the latest progress request in fresh words. "
-                "If asked how many are left, give questions_remaining_after_current."
-            )
-        if not self._reply():
-            return {"ok": False}, NO_RESPONSE
-        await self.voice.say(reply)
-        return {"ok": True}, NO_RESPONSE
-
     async def _revisit(self, args: FlowArgs) -> Result:
         session = self.session
         current = session.question
@@ -998,7 +932,12 @@ class Conversation:
             return await self._repair_revisit()
         target = action.position
         acknowledgement = _complete_line(action.acknowledgement)
-        invite_only = target in session.confirmed and not action.repeat_question
+        # An answer from an earlier call is given again in full, because the newest call is graded.
+        invite_only = (
+            target in session.confirmed
+            and target not in session.earlier_call_positions
+            and not action.repeat_question
+        )
         if invite_only and not acknowledgement:
             return await self._repair("Write a brief invitation to add to the earlier answer.")
         if (
@@ -1018,8 +957,8 @@ class Conversation:
         self._log_action("screening_revisit_rejected", target_position=target)
         return await self._repair(
             "Use the latest request and recent caller turns to choose the intended destination "
-            "from service_progress.revisit_targets. If they are asking where they are, use "
-            "describe_progress. If the destination is unclear, use reply_to_question with "
+            "from service_progress.revisit_targets. "
+            "If the destination is unclear, use reply_to_question with "
             "clarify_navigation and write a brief question.",
             fallback=(
                 "आप किस सवाल पर वापस जाना चाहेंगे?"
@@ -1031,6 +970,10 @@ class Conversation:
     async def _screen_reply(self, args: FlowArgs) -> Result:
         action = ScreenReply.model_validate(args)
         session = self.session
+        if action.intent == "repeat_follow_up" and session.question and session.unheard_follow_up:
+            return await self._ask_follow_up(
+                FlowArgs(position=session.question.position, prompt=session.unheard_follow_up)
+            )
         if self._readback_turn == session.turn and action.intent != "read_back_answer":
             return await self._repair("Read back only the answer returned by check_answer.")
         if action.intent == "read_back_answer":
@@ -1071,40 +1014,6 @@ class Conversation:
     def _exclude_current_evidence(self) -> None:
         if (sequence := self.session.latest_question_turn) is not None:
             self._non_answer_turns.add(sequence)
-
-    async def _screen_company(self, args: FlowArgs) -> Result:
-        action = SayCompany.model_validate(args)
-        if not self._reply():
-            return {"ok": False}, NO_RESPONSE
-        session = self.session
-        turn = session.turn
-        can_answer = (
-            self._allow_general_question()
-            if action.caller_has_question
-            else self._general_questions < MAX_GENERAL_QUESTIONS
-        )
-        self._general_return = (
-            Node.COMPLETION if session.awaiting_answer_completion else Node.QUESTION
-        )
-        if can_answer:
-            text = await self._general_company_reply(action)
-            if not action.caller_has_question:
-                return self._say_at(Node.GENERAL, text)
-        else:
-            text = action.refocus or self._general_redirect()
-        if turn != session.turn or session.caller_speaking:
-            return {"ok": False}, NO_RESPONSE
-        question = session.question
-        reminder: str | None
-        if session.answer_addition_prompt:
-            reminder = session.answer_addition_prompt
-        elif session.current_follow_up:
-            reminder = session.current_follow_up
-        else:
-            reminder = await self._localize(question.prompt_text) if question else None
-        if turn != session.turn or session.caller_speaking:
-            return {"ok": False}, NO_RESPONSE
-        return self._say_at(Node.GENERAL, f"{text} {reminder or ''}".strip())
 
     async def _warn(self, args: FlowArgs) -> Result:
         action = PolicyWarning.model_validate(args)
@@ -1156,19 +1065,19 @@ class Conversation:
             confirmed, reason = session.stop_confirmation_pending, CloseReason.CANDIDATE_ENDED
         else:
             confirmed, reason = session.recruiter_confirmation_pending, CloseReason.RECRUITER
-        if not confirmed or decision.confirmed is None:
+        if not confirmed or decision.choice == "unclear":
             return await (
                 self._request_stop(args)
                 if reason is CloseReason.CANDIDATE_ENDED
                 else self._request_recruiter(args)
             )
-        if not decision.confirmed and self._exit_return is Node.COMPLETION:
+        if decision.choice == "continue_screening" and self._exit_return is Node.COMPLETION:
             wording = self._answer_prompt()
             if session.invite_additions(wording):
                 return self._say_at(Node.COMPLETION, wording)
         if not self._reply():
             return {"ok": False}, NO_RESPONSE
-        if decision.confirmed:
+        if decision.choice == "exit_screening":
             return self._closing(
                 reason, decision.farewell if reason is CloseReason.CANDIDATE_ENDED else None
             )
@@ -1181,12 +1090,7 @@ class Conversation:
             "confirm_identity": self._confirm_identity,
             "accept_screening": self._accept_screening,
             "repeat_opening": self._repeat_opening,
-            "describe_screening": self._describe_screening,
-            "explain_screening_process": self._explain_process,
-            "answer_company_question": (
-                self._screen_company if node in (Node.QUESTION, Node.COMPLETION) else self._company
-            ),
-            "return_to_consent": self._return_to_consent,
+            "answer_caller": self._answer_caller,
             "leave_before_start": self._opening_exit,
             "leave_screening": self._screening_exit,
             "select_language": self._language,
@@ -1199,7 +1103,6 @@ class Conversation:
             "continue_answer": self._continue_answer,
             "ask_follow_up": self._ask_follow_up,
             "check_answer": self._lookup,
-            "describe_progress": self._describe_progress,
             "revisit_question": self._revisit,
             "reply_to_question": self._screen_reply,
             "request_stop": self._request_stop,
@@ -1224,12 +1127,9 @@ class Conversation:
                     )
                 if name in {
                     "reply_to_question",
-                    "describe_screening",
-                    "describe_progress",
+                    "answer_caller",
                     "revisit_question",
                     "policy_warning",
-                    "explain_screening_process",
-                    "answer_company_question",
                     "select_language",
                 }:
                     self._exclude_current_evidence()

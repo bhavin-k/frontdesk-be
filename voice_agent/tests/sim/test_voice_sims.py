@@ -383,7 +383,7 @@ def test_sim_4_first_not_now_ends_the_call(
     simulate(request, llm, "Voice sim 4: the first 'not now' ends the call", exercise)
 
 
-def test_sim_5_interrupted_screening_resumes_and_is_regraded(
+def test_sim_5_rescheduled_screening_starts_again_and_is_regraded(
     shared_database: SharedDatabase,
     llm: LiveLLM,
     monkeypatch: pytest.MonkeyPatch,
@@ -414,7 +414,12 @@ def test_sim_5_interrupted_screening_resumes_and_is_regraded(
         await grade_with_sarvam(booking, sarvam, {1, 2})
         assert (await booking.state())["grading_revision"] == 2
 
-    simulate(request, llm, "Voice sim 5: dropped call resumed by HR, regraded", exercise)
+    simulate(
+        request,
+        llm,
+        "Voice sim 5: dropped call rescheduled by HR, starts again, regraded",
+        exercise,
+    )
 
 
 def test_sim_6_grader_failure_is_held_for_review_not_scored_zero(

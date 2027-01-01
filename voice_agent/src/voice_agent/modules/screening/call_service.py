@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from contextlib import suppress
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -31,7 +32,7 @@ from voice_agent.adapters.voice_settings import VoiceSettings
 from voice_agent.core.config import Settings, india_mobile, india_phone
 from voice_agent.core.observability import annotate, observe
 from voice_agent.modules.screening.contracts import Attempt, Job, Outcome
-from voice_agent.modules.screening.session import ScreeningSession
+from voice_agent.modules.screening.session import Phase, ScreeningSession
 from voice_agent.prompts.loader import validate_screening_prompts
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,11 @@ CARRIER_REJECTED = "Call not placed · the carrier rejected the request"
 CARRIER_UNAVAILABLE = "Call not placed · the carrier is unavailable"
 STATUS_UNKNOWN = "Call status unknown · check the call with the candidate"
 CALL_NOT_STARTED = "Call not placed · the call could not be started"
+
+
+# Plivo also reports a person's short "Hello?" as a machine, so the call gets this long to
+# confirm a name, which a voicemail greeting cannot do.
+VOICEMAIL_GRACE_SECONDS = 25
 
 
 class LinesBusy(Exception):
@@ -69,6 +75,7 @@ class CallService(ABC):
         self.voice, self.company_voice = voice, company_voice
         self.telemetry: Langfuse | None = None
         self.active: dict[UUID, asyncio.Event] = {}
+        self.sessions: dict[UUID, ScreeningSession] = {}
 
     async def dial(self, job: Job, attempt_id: UUID) -> bool:
         """Process a durable dial; return false to retry it after a temporary carrier error."""
@@ -80,11 +87,10 @@ class CallService(ABC):
             return True
         if attempt.status != "queued":
             return True
-        if attempt.attempt_kind == "reconnect":
-            deadline = await self.attempts.resume_deadline(attempt)
-            if deadline and datetime.now(UTC) + RECONNECT_MINIMUM_TIME >= deadline:
-                await self.attempts.finish(attempt, "disconnected")
-                return True
+        deadline = await self.attempts.resume_deadline(attempt)
+        if deadline and datetime.now(UTC) + RECONNECT_MINIMUM_TIME >= deadline:
+            await self.attempts.finish(attempt, "disconnected")
+            return True
         live = self.plivo is not None
         try:
             destination = (
@@ -235,6 +241,14 @@ class CallService(ABC):
 
     async def voicemail(self, attempt: Attempt) -> None:
         """End a call a machine answered; the attempt is retried and never graded."""
+        if session := self.sessions.get(attempt.id):
+            with suppress(TimeoutError):
+                async with asyncio.timeout(VOICEMAIL_GRACE_SECONDS):
+                    while session.phase is Phase.IDENTITY and attempt.id in self.active:
+                        await asyncio.sleep(1)
+            if session.phase is not Phase.IDENTITY or attempt.id not in self.active:
+                logger.info("machine_detection_ignored", extra={"attempt_id": str(attempt.id)})
+                return
         if self.plivo is not None and attempt.provider_call_id:
             try:
                 await self.plivo.hangup(attempt.provider_call_id)
@@ -259,14 +273,12 @@ class CallService(ABC):
 
     async def new_session(self, attempt: Attempt) -> ScreeningSession:
         """Read frozen inputs when a media session starts."""
-        snapshot = await self.screenings.snapshot(attempt.tenant_id, attempt.screening_id)
+        snapshot = await self.screenings.snapshot(
+            attempt.tenant_id, attempt.screening_id, attempt.booking_id
+        )
         saved = await self.screenings.saved_progress(attempt)
         sequence = await self.screenings.next_sequence(attempt)
-        deadline = (
-            await self.attempts.resume_deadline(attempt)
-            if attempt.attempt_kind == "reconnect"
-            else None
-        )
+        deadline = await self.attempts.resume_deadline(attempt)
         return ScreeningSession(
             attempt,
             snapshot,
