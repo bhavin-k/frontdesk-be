@@ -12,9 +12,12 @@ from recruitment.modules.ats.schemas.insights import HiringBriefing
 from recruitment.modules.bulk_intake.models.catalog import CV_CATALOG
 from recruitment.modules.bulk_intake.models.summary import intake_metrics
 from recruitment.modules.cv_matching.schemas.assessment import REVIEW_THRESHOLD
+from recruitment.modules.screening.models.call_results import FINISHED_CALLS, finished_calls
+from recruitment.modules.screening.schemas.catalog import CallInsightsQuery
 
 TREND_DAYS = 14
 OPENING_LIMIT = 6
+UNANSWERED = ("no_answer", "voicemail", "failed")
 
 
 def snapshot(database: SharedDatabase, tenant: UUID) -> Row:
@@ -69,6 +72,37 @@ def snapshot(database: SharedDatabase, tenant: UUID) -> Row:
         "sources": sources,
         "trend": [{"date": day, "total": total} for day, total in trend.items()],
         "as_of": now.isoformat(),
+    }
+
+
+def call_results(database: SharedDatabase, tenant: UUID, filters: CallInsightsQuery) -> Row:
+    """Count how screening calls ended, with the jobs that have calls in the period."""
+    with database.transaction() as connection:
+        rows = connection.execute(
+            sql.SQL("""SELECT opening_id,title,result,count(*) AS total,
+                              coalesce(sum(seconds),0)::float AS seconds
+                       FROM ({}) finished GROUP BY opening_id,title,result
+                       ORDER BY lower(title),opening_id""").format(FINISHED_CALLS),
+            finished_calls(tenant, filters),
+        ).fetchall()
+    counts: dict[str, int] = {}
+    seconds = 0.0
+    for row in rows:
+        if filters.opening in (None, row["opening_id"]):
+            counts[row["result"]] = counts.get(row["result"], 0) + row["total"]
+            if row["result"] not in UNANSWERED:
+                seconds += row["seconds"]
+    total = sum(counts.values())
+    answered = total - sum(counts.get(result, 0) for result in UNANSWERED)
+    return {
+        "total": total,
+        "answered": answered,
+        "average_seconds": round(seconds / answered) if answered else None,
+        "results": counts,
+        "openings": [
+            {"id": opening, "title": title}
+            for opening, title in dict.fromkeys((row["opening_id"], row["title"]) for row in rows)
+        ],
     }
 
 

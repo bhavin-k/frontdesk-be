@@ -178,6 +178,25 @@ class Attempts:
             ).fetchall()
         return [Attempt.model_validate(row) for row in rows]
 
+    async def missing_carrier_record(self) -> list[Attempt]:
+        """Find calls from the last hour whose carrier record was not ready when they ended."""
+        async with self.db.transaction() as conn:
+            rows = await (
+                await conn.execute(
+                    f"""
+                SELECT {ATTEMPT_FIELDS}
+                FROM call_attempts AS a JOIN tenants AS t ON t.id = a.tenant_id
+                WHERE a.status = 'ended' AND a.provider_call_id IS NOT NULL
+                  AND a.ended_at BETWEEN now() - interval '1 hour' AND now() - interval '1 minute'
+                  AND jsonb_exists(a.trace, 'closure') AND NOT jsonb_exists(a.trace, 'carrier')
+                  AND (t.slug = %s OR (%s AND t.slug = 'recruitment-' || t.id::text))
+                ORDER BY a.ended_at LIMIT 20
+            """,
+                    (FIXTURE_TENANT_SLUG, self.ats_enabled),
+                )
+            ).fetchall()
+        return [Attempt.model_validate(row) for row in rows]
+
     async def live_calls(self) -> int:
         """Count calls holding a carrier channel: dialing, ringing or connected."""
         async with self.db.transaction() as conn:

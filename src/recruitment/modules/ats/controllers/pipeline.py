@@ -14,9 +14,10 @@ from recruitment.modules.ats.schemas.pipeline import (
     RecruiterMail,
 )
 from recruitment.modules.ats.services.desk import inbox, resolve_alert, review_phone
-from recruitment.modules.ats.services.insights import briefing, snapshot
+from recruitment.modules.ats.services.insights import briefing, call_results, snapshot
 from recruitment.modules.ats.services.mail import compose
 from recruitment.modules.ats.services.pipeline import application_details, pipeline, record_action
+from recruitment.modules.screening.schemas.catalog import CallInsightsQuery
 
 
 def list_pipeline(filters: Annotated[PipelineQuery, Query()], hr: HR, feature: Feature) -> Row:
@@ -39,6 +40,10 @@ def application_action(
 
 def hiring_insights(hr: HR, feature: Feature) -> Row:
     return snapshot(feature.database, hr.tenant_id)
+
+
+def call_insights(filters: Annotated[CallInsightsQuery, Query()], hr: HR, feature: Feature) -> Row:
+    return call_results(feature.database, hr.tenant_id, filters)
 
 
 def hiring_briefing(hr: HR, feature: Feature) -> Row:

@@ -4,6 +4,7 @@ from psycopg import sql
 
 from recruitment.common.models.database import Connection, Row
 from recruitment.common.models.pagination import page_order, page_result
+from recruitment.modules.screening.models.call_results import FINISHED_CALLS, finished_calls
 from recruitment.modules.screening.schemas.catalog import ScreeningCatalogQuery
 
 SCREENED = sql.SQL("""
@@ -45,7 +46,11 @@ def screening_catalog(connection: Connection, tenant: UUID, filters: ScreeningCa
         sql.SQL("""SELECT * FROM ({}) screened
                    WHERE (%s::uuid IS NULL OR opening_id=%s)
                      AND (%s::text IS NULL OR review_status=%s)
-                     AND strpos(lower(concat_ws(' ',name,title)),lower(%s))>0""").format(SCREENED),
+                     AND strpos(lower(concat_ws(' ',name,title)),lower(%s))>0
+                     AND (%s::text IS NULL OR id IN (
+                         SELECT screening_id FROM ({}) finished WHERE result=%s))""").format(
+            SCREENED, FINISHED_CALLS
+        ),
         (
             tenant,
             filters.opening,
@@ -53,6 +58,9 @@ def screening_catalog(connection: Connection, tenant: UUID, filters: ScreeningCa
             filters.status,
             filters.status,
             filters.q.strip(),
+            filters.result,
+            *finished_calls(tenant, filters),
+            filters.result,
         ),
         page_order("overall_score" if filters.sort == "score" else filters.sort, filters.direction),
         filters.limit,

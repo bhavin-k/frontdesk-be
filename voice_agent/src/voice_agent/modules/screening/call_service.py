@@ -218,7 +218,7 @@ class CallService(ABC):
         return False
 
     async def sweep(self) -> None:
-        """Close calls whose hangup never arrived so the booking does not stay in progress."""
+        """Close calls whose hangup never arrived and fetch carrier records that came late."""
         for attempt in await self.attempts.stale(STALE_CALL_AGE):
             status = await self.carrier_status(attempt)
             logger.warning(
@@ -230,6 +230,8 @@ class CallService(ABC):
                 await self.attempts.finish(attempt, carrier_outcome(attempt, status))
             else:
                 await self.attempts.finish(attempt, "failed", unknown=True, alert=STATUS_UNKNOWN)
+        for attempt in await self.attempts.missing_carrier_record():
+            await self.save_carrier_trace(attempt)
 
     async def voicemail(self, attempt: Attempt) -> None:
         """End a call a machine answered; the attempt is retried and never graded."""

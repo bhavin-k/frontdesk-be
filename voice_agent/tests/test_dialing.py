@@ -337,6 +337,41 @@ def test_sweeper_closes_calls_whose_hangup_was_lost(shared_database: SharedDatab
     run(exercise())
 
 
+@pytest.mark.integration
+def test_sweeper_fetches_a_carrier_record_that_came_late(shared_database: SharedDatabase) -> None:
+    async def exercise() -> None:
+        late, withdrawn = await ats_booking(shared_database), await ats_booking(shared_database)
+        for booking, trace in (
+            (late, '{"closure": {"reason": "disconnected"}}'),
+            (withdrawn, "{}"),
+        ):
+            await booking.answered()
+            await booking.rows(
+                """UPDATE call_attempts SET status='ended',outcome='disconnected',trace=%s::jsonb,
+                       ended_at=now()-interval '5 minutes' WHERE id=%s RETURNING id""",
+                trace,
+                booking.attempt,
+            )
+        asked: list[str] = []
+
+        def carrier(request: httpx.Request) -> httpx.Response:
+            asked.append(request.url.path)
+            return httpx.Response(200, json={"hangup_source": "Callee"})
+
+        query = "SELECT trace->'carrier' AS carrier,provider_call_id FROM call_attempts WHERE id=%s"
+        calls = late.calls(live_settings(), carrier)
+        await calls.sweep()
+        await calls.sweep()
+        [found] = await late.rows(query, late.attempt)
+        [erased] = await late.rows(query, withdrawn.attempt)
+        assert found["carrier"] == {"hangup_source": "Callee"}
+        assert sum(path.endswith(f"/{found['provider_call_id']}/") for path in asked) == 1
+        assert erased["carrier"] is None
+        assert not any(erased["provider_call_id"] in path for path in asked)
+
+    run(exercise())
+
+
 async def answer(booking: Booking, attempt_id: UUID, position: int, text: str) -> None:
     attempt = await booking.attempts().get(attempt_id)
     assert attempt is not None
