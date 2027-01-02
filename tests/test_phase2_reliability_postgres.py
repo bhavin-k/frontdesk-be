@@ -1,6 +1,6 @@
 """Failed grades can be retried and stale booking links expire."""
 
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -8,7 +8,6 @@ from test_phase2_postgres import (
     Decisions,
     Documents,
     Embeddings,
-    RecentBusinessHours,
     TenantWorker,
     database,
     missed_four_calls,
@@ -89,7 +88,7 @@ def failed_grade(database, tmp_path, owner, model, documents=None):
     return intake, worker, file, cv, UUID(jd["revision_id"])
 
 
-class HourLater(RecentBusinessHours):
+class HourLater(datetime):
     @classmethod
     def now(cls, tz=None):
         return super().now(tz) + timedelta(hours=1)
@@ -203,7 +202,7 @@ def test_reissued_booking_link_expires_a_screening_awaiting_rebooking(
     assert early.value.seconds >= timedelta(days=2).total_seconds()
     assert state()["status"] == "awaiting_rebooking"
 
-    lapsed = RecentBusinessHours.now(UTC) - timedelta(minutes=1)
+    lapsed = datetime.now(UTC) - timedelta(minutes=1)
     with database.transaction() as connection:
         connection.execute(
             "UPDATE frontdesk.screenings SET booking_token_expires_at=%s WHERE id=%s",

@@ -1308,13 +1308,7 @@ def test_ats_moves_from_upload_through_invite_and_booking(
                 assert previous["status"] == "cancelled"
 
             # A recent capture from the same sender must not consume the live rate limit.
-            class BusinessHours(datetime):
-                @classmethod
-                def now(cls, tz=None):
-                    return datetime(2026, 12, 17, 10, tzinfo=UTC).astimezone(tz)
-
             with monkeypatch.context() as local:
-                local.setattr(screening_mail_jobs, "datetime", BusinessHours)
                 local.setattr(
                     ComposioMailbox,
                     "send",
@@ -3002,15 +2996,14 @@ def shortlisted_application(database, tmp_path, owner):
     return application["id"]
 
 
-class RecentBusinessHours(datetime):
-    """The latest weekday at 10:00 IST, so live mail pacing allows sending today."""
+class SundayNight(datetime):
+    """11 PM IST on the coming Sunday."""
 
     @classmethod
     def now(cls, tz=None):
-        day = datetime.now(IST)
-        while day.weekday() >= 5:
-            day -= timedelta(days=1)
-        return day.replace(hour=10, minute=0).astimezone(tz)
+        today = datetime.now(IST)
+        sunday = today + timedelta(days=6 - today.weekday())
+        return sunday.replace(hour=23, minute=0).astimezone(tz)
 
 
 def test_rejected_invite_send_is_retried_and_can_be_resent(database, tmp_path, monkeypatch):
@@ -3028,7 +3021,6 @@ def test_rejected_invite_send_is_retried_and_can_be_resent(database, tmp_path, m
     mail = FakeComposio(address)
     mail.install(monkeypatch)
     mail.send_statuses = [429]
-    monkeypatch.setattr(screening_mail_jobs, "datetime", RecentBusinessHours)
     save_mailbox(database, owner, address, f"ca_{uuid4().hex}", user_id(owner))
     screening = release_invite(database, settings, owner, application)["id"]
     worker = TenantWorker(
@@ -3104,7 +3096,6 @@ def missed_four_calls(database, tmp_path, monkeypatch):
         screening_link_secret=SecretStr("fictional-screening-test-key" * 2),
     )
     FakeComposio(address).install(monkeypatch)
-    monkeypatch.setattr(screening_mail_jobs, "datetime", RecentBusinessHours)
     save_mailbox(database, owner, address, f"ca_{uuid4().hex}", user_id(owner))
     screening = release_invite(database, settings, owner, application)["id"]
     worker = TenantWorker(
@@ -3183,19 +3174,12 @@ def missed_four_calls(database, tmp_path, monkeypatch):
     return owner, application, settings, screening, booking, times, body
 
 
-class WeekdayEvening(datetime):
-    """8 PM IST on the latest weekday, after office hours."""
-
-    @classmethod
-    def now(cls, tz=None):
-        return RecentBusinessHours.now(IST).replace(hour=20).astimezone(tz)
-
-
-def test_missed_call_email_is_sent_after_office_hours(database, tmp_path, monkeypatch):
+def test_invite_and_missed_call_emails_are_sent_on_a_sunday_night(database, tmp_path, monkeypatch):
+    monkeypatch.setattr(screening_mail_jobs, "datetime", SundayNight)
+    # The booking in this helper needs its invite to have gone out.
     owner, _, settings, screening, booking, _, _ = missed_four_calls(
         database, tmp_path, monkeypatch
     )
-    monkeypatch.setattr(screening_mail_jobs, "datetime", WeekdayEvening)
     with database.transaction() as connection:
         connection.execute(
             """UPDATE frontdesk.email_messages SET sent_at=now()-interval '5 minutes'

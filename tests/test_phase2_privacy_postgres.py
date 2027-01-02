@@ -13,7 +13,6 @@ from test_phase2_postgres import (
     Documents,
     Embeddings,
     MailIntake,
-    RecentBusinessHours,
     TenantWorker,
     shortlisted_application,
     tenant,
@@ -33,7 +32,6 @@ from recruitment.modules.cv_matching.services.matching import Matcher
 from recruitment.modules.email.services.mailbox_connection import save_mailbox, user_id
 from recruitment.modules.retention.services.purge import RetentionPurge, redact_candidate
 from recruitment.modules.screening.schemas.outreach import BookScreening
-from recruitment.modules.screening.services import screening_mail_jobs
 from recruitment.modules.screening.services.booking import book, preview
 from recruitment.modules.screening.services.booking_tokens import booking_token
 from recruitment.modules.screening.services.consent import (
@@ -77,7 +75,6 @@ class Invited:
         )
         address = f"hr-{uuid4().hex}@example.com"
         FakeComposio(address).install(monkeypatch)
-        monkeypatch.setattr(screening_mail_jobs, "datetime", RecentBusinessHours)
         save_mailbox(database, self.owner, address, f"ca_{uuid4().hex}", user_id(self.owner))
         from recruitment.modules.screening.services.outreach import release_invite
 

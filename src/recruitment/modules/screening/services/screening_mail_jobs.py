@@ -506,12 +506,8 @@ class ScreeningMailJobs:
                               (delivery_status='sent' AND sent_at>now()-interval '24 hours'))""",
                     (thread["mailbox_address"].casefold(),),
                 ).fetchone()
-                local = datetime.now(UTC).astimezone(IST)
-                # A missed-call note answers a slot the candidate booked, so it can't wait for
-                # office hours.
+                # These answer a slot the candidate booked, so the daily limit can't hold them.
                 transactional = kind.startswith(("confirmation:", "reminder:", "rebook"))
-                if not transactional and (local.weekday() >= 5 or not 9 <= local.hour < 19):
-                    raise MailDeferred(3600)
                 if (
                     not transactional
                     and day_count
