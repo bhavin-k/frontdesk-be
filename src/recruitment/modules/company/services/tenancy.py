@@ -196,8 +196,8 @@ class TenancyService:
         self.change_member(principal, tenant_id, user_id, None)
 
     def screening_hours(
-        self, principal: Principal, tenant_id: UUID, hours: dict[str, int] | None = None
-    ) -> dict[str, int]:
+        self, principal: Principal, tenant_id: UUID, hours: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         with self.scope(principal, tenant_id) as session:
             if hours is not None:
                 actor = self.admin(session, principal, tenant_id)

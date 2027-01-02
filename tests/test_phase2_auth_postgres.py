@@ -488,3 +488,16 @@ def test_old_roles_are_converted_once_without_giving_viewers_edit_rights(client,
     ).fetchall()
     assert (people["manager"], "recruiter", True) in rows
     assert (people["viewer"], "recruiter", False) in rows
+
+
+def test_screening_days_default_to_every_day_and_are_saved_per_company(client, app):
+    admin, base = company(client, app)
+    _, other = company(client, app)
+    saved = client.get(base + "/screening-hours", headers=admin).json()
+    assert saved == {"days": [0, 1, 2, 3, 4, 5, 6], "start": 600, "end": 1140}
+    weekdays = saved | {"days": [0, 1, 2, 3, 4]}
+    assert client.patch(base + "/screening-hours", json=weekdays, headers=admin).status_code == 200
+    assert client.get(base + "/screening-hours", headers=admin).json() == weekdays
+    assert client.patch(other + "/screening-hours", json=weekdays, headers=admin).status_code == 404
+    empty = client.patch(base + "/screening-hours", json=saved | {"days": []}, headers=admin)
+    assert empty.status_code == 422

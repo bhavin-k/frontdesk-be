@@ -52,7 +52,7 @@ def candidate_slots(now: datetime, expiry: datetime, hours: ScreeningHours) -> l
     slots = []
     for offset in range(INVITE_LIFETIME.days):
         day = today + timedelta(days=offset)
-        if day.weekday() >= 5:
+        if day.weekday() not in hours.days:
             continue
         for minutes in range(hours.start, hours.end, SLOT_DURATION // timedelta(minutes=1)):
             start = datetime(day.year, day.month, day.day, tzinfo=IST) + timedelta(minutes=minutes)
