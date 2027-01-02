@@ -4,7 +4,6 @@ from uuid import UUID
 from fastapi import APIRouter, Response
 
 from recruitment.common.api.schemas import (
-    MemberCreate,
     MemberRead,
     RetentionPatch,
     RetentionRead,
@@ -41,16 +40,6 @@ def get_tenant(tenant_id: UUID, actor: Actor, services: Services) -> dict[str, A
 @router.get("/{tenant_id}/members", response_model=list[MemberRead])
 def members(tenant_id: UUID, actor: Actor, services: Services) -> list[dict[str, Any]]:
     return services.tenants.members(actor, tenant_id)
-
-
-@router.post("/{tenant_id}/members", response_model=MemberRead, status_code=201)
-def add_member(
-    tenant_id: UUID, payload: MemberCreate, actor: Actor, services: Services
-) -> dict[str, Any]:
-    services.accounts.require_verified(
-        payload.user_id, "This person must verify their email address before joining."
-    )
-    return services.tenants.add_member(actor, tenant_id, payload.user_id)
 
 
 @router.delete("/{tenant_id}/members/{user_id}", status_code=204)

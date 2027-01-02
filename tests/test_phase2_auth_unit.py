@@ -1,8 +1,6 @@
 import json
 import os
-from contextlib import contextmanager
 from types import SimpleNamespace
-from uuid import uuid4
 
 import httpx
 import pytest
@@ -12,9 +10,7 @@ from starlette.requests import Request
 from recruitment.core.config import Settings
 from recruitment.core.errors import AppError
 from recruitment.modules.auth.routes.dependencies import client_address
-from recruitment.modules.auth.services.auth import Principal
 from recruitment.modules.auth.services.platform_mail import PlatformMail
-from recruitment.modules.bulk_intake.services.identity import recruiter_identity
 from recruitment.modules.email.adapters import composio
 
 SECRET = "fictional-proxy-secret-0123456789abcdef"
@@ -207,37 +203,3 @@ def test_platform_mail_does_not_resolve_in_fake_mode():
     mail = PlatformMail(settings(composio_mode="fake", main_email=MAIN_EMAIL), set)
     mail.send("a@example.com", "Reset", "body")
     assert mail.cached is None
-
-
-@pytest.mark.parametrize(
-    ("role", "read_only", "allowed"),
-    [
-        ("viewer", True, True),
-        ("viewer", False, False),
-        ("recruiter", False, True),
-        ("admin", False, True),
-    ],
-)
-def test_viewers_may_only_read_recruitment_data(role, read_only, allowed):
-    tenant, user = uuid4(), uuid4()
-
-    class Session:
-        def get(self, model, key):
-            return SimpleNamespace(
-                id=key, name="Fictional", timezone="Asia/Kolkata", email="v@x.in"
-            )
-
-    class Tenancy:
-        @contextmanager
-        def scope(self, actor, tenant_id):
-            yield Session()
-
-        def membership(self, session, actor, tenant_id):
-            return SimpleNamespace(id=uuid4(), role=role)
-
-    actor = Principal(user, uuid4())
-    if not allowed:
-        with pytest.raises(AppError, match="Recruitment access"):
-            recruiter_identity(Tenancy(), actor, tenant, read_only=read_only)
-        return
-    assert recruiter_identity(Tenancy(), actor, tenant, read_only=read_only).role == role

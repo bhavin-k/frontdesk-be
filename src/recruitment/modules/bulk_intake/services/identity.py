@@ -22,15 +22,12 @@ class ActorIdentity:
     role: str
 
 
-def recruiter_identity(
-    tenancy: TenancyService, actor: Principal, tenant_id: UUID, *, read_only: bool = False
-) -> ActorIdentity:
-    """Viewers may read; every change needs a recruiter or admin."""
+def recruiter_identity(tenancy: TenancyService, actor: Principal, tenant_id: UUID) -> ActorIdentity:
     with tenancy.scope(actor, tenant_id) as session:
         tenant = session.get(Tenant, tenant_id)
         member = tenancy.membership(session, actor, tenant_id)
         user = session.get(User, actor.user_id)
-        if not user or not tenant or (member.role == "viewer" and not read_only):
+        if not user or not tenant:
             raise AppError("FORBIDDEN", "Recruitment access is required.", 403)
         return ActorIdentity(
             tenant_id,
@@ -40,7 +37,7 @@ def recruiter_identity(
             user.name,
             user.email,
             member.id,
-            member.role if member.role in {"admin", "viewer"} else "recruiter",
+            member.role,
         )
 
 
@@ -57,7 +54,7 @@ def ensure_member(connection: Connection, identity: ActorIdentity) -> UUID:
         raise AppError("FORBIDDEN", "The workspace is inactive.", 403)
     member = connection.execute(
         """SELECT id FROM frontdesk.tenant_members
-           WHERE tenant_id = %s AND user_id = %s AND active AND role <> 'viewer'""",
+           WHERE tenant_id = %s AND user_id = %s AND active""",
         (identity.tenant_id, identity.user_id),
     ).fetchone()
     if not member:

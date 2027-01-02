@@ -144,23 +144,6 @@ class TenancyService:
             },
         )
 
-    def add_member(self, principal: Principal, tenant_id: UUID, user_id: UUID) -> dict[str, Any]:
-        with self.scope(principal, tenant_id) as session:
-            administrator = self.admin(session, principal, tenant_id)
-            if session.get(User, user_id) is None:
-                raise missing()
-            member = session.scalar(
-                select(Member).where(Member.tenant_id == tenant_id, Member.user_id == user_id)
-            )
-            if member is None:
-                member = Member(tenant_id=tenant_id, user_id=user_id, role="recruiter")
-                session.add(member)
-            elif not member.active:
-                member.active = True
-                member.role = "recruiter"
-            self.audit(session, administrator, "member.added", user_id, {"role": member.role})
-            return {"user_id": user_id, "role": member.role}
-
     def change_member(
         self, principal: Principal, tenant_id: UUID, user_id: UUID, role: Role | None
     ) -> dict[str, Any]:

@@ -4,7 +4,7 @@ from pydantic import Field, model_validator
 
 from recruitment.common.models.contracts import StrictModel
 
-Role = Literal["admin", "manager", "recruiter", "viewer"]
+Role = Literal["admin", "recruiter"]
 
 
 class MemberRoleUpdate(StrictModel):

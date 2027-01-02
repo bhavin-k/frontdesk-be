@@ -115,5 +115,9 @@ def logout(actor: Actor, services: Services) -> Response:
 @router.get("/me", response_model=MeRead)
 def me(actor: Actor, services: Services) -> MeRead:
     return MeRead.model_validate(
-        {"user_id": actor.user_id, "memberships": services.tenants.memberships(actor)}
+        {
+            "user_id": actor.user_id,
+            "memberships": services.tenants.memberships(actor),
+            "invites": services.invites.received(actor),
+        }
     )

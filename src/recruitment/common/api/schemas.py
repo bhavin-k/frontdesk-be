@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
@@ -38,8 +39,29 @@ class TenantRead(Schema):
     role: Role
 
 
-class MemberCreate(Schema):
-    user_id: UUID
+class InviteCreate(Schema):
+    email: EmailStr
+    role: Role
+
+
+class InviteRead(Schema):
+    id: UUID
+    email: str
+    role: Role
+    status: Literal["pending", "expired", "joined", "cancelled"]
+    sent_at: datetime
+    expires_at: datetime
+
+
+class InviteAccepted(Schema):
+    tenant_id: UUID
+    role: Role
+
+
+class ReceivedInvite(Schema):
+    id: UUID
+    name: str
+    role: Role
 
 
 class MemberRead(Schema):
@@ -58,6 +80,7 @@ class MembershipRead(Schema):
 class MeRead(Schema):
     user_id: UUID
     memberships: list[MembershipRead]
+    invites: list[ReceivedInvite]
 
 
 class RetentionRead(Schema):

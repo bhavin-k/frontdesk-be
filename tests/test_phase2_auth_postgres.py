@@ -14,6 +14,7 @@ from psycopg import conninfo, sql
 
 from recruitment.app import create_app
 from recruitment.core.config import Settings
+from recruitment.core.errors import ProviderError
 from recruitment.modules.auth.services.auth import client_digest, digest
 
 pytestmark = pytest.mark.integration
@@ -353,29 +354,137 @@ def bearer(session: dict[str, object]) -> dict[str, str]:
     return {"authorization": "Bearer " + str(session["access_token"])}
 
 
-def test_viewers_cannot_change_screenings_or_open_test_links(client, app):
-    _, admin = verified_user(client, app)
-    _, viewer = verified_user(client, app)
-    tenant = client.post("/api/v1/tenants", json={"name": "Fictional"}, headers=bearer(admin))
-    tenant_id = tenant.json()["id"]
-    viewer_id = client.get("/api/v1/auth/sessions/current", headers=bearer(viewer)).json()["id"]
-    base = f"/api/v1/tenants/{tenant_id}"
-    assert (
-        client.post(
-            base + "/members", json={"user_id": viewer_id}, headers=bearer(admin)
-        ).status_code
-        == 201
+def company(client, app) -> tuple[dict[str, str], str]:
+    _, session = verified_user(client, app)
+    created = client.post("/api/v1/tenants", json={"name": "Fictional Co"}, headers=bearer(session))
+    return bearer(session), f"/api/v1/tenants/{created.json()['id']}"
+
+
+def send_invite(client, base: str, admin: dict[str, str], email: str, role: str = "recruiter"):
+    return client.post(
+        base + "/member-invites",
+        json={"email": email, "role": role},
+        headers=admin | headers(address()),
     )
-    role = client.patch(
-        f"{base}/members/{viewer_id}", json={"role": "viewer"}, headers=bearer(admin)
+
+
+def history(client, base: str, admin: dict[str, str]) -> list[tuple[str, str, str]]:
+    rows = client.get(base + "/member-invites", headers=admin).json()
+    return [(row["email"], row["role"], row["status"]) for row in rows]
+
+
+def received(client, person: dict[str, str]) -> list[dict[str, str]]:
+    return client.get("/api/v1/me", headers=person).json()["invites"]
+
+
+def accept(client, person: dict[str, str], invite: str):
+    return client.post(f"/api/v1/member-invites/{invite}/accept", headers=person)
+
+
+def test_invited_person_signs_up_and_joins_with_the_chosen_role(client, app):
+    admin, base = company(client, app)
+    email = f"new+{uuid4()}@example.com"
+    sent = send_invite(client, base, admin, email.upper())
+    assert sent.status_code == 201
+    message = outbox(app, email)[-1]
+    assert message["subject"] == "Join Fictional Co on Frontdesk"
+    link = urlsplit(re.search(r"http\S+", message["body"]).group())
+    assert (link.path, parse_qs(link.query)) == ("/signup", {"email": [email]})
+
+    assert signup(client, email).status_code == 202
+    session = client.post(
+        "/api/v1/auth/email-codes/verify", json={"email": email, "code": latest_code(app, email)}
     )
-    assert role.json()["role"] == "viewer"
-    screening = uuid4()
-    for method, path, body in [
-        ("POST", f"/ats/alerts/{uuid4()}", {"decision": "confirm"}),
-        ("POST", f"/ats/screenings/{screening}/withdraw-consent", None),
-        ("GET", f"/ats/screenings/{screening}/test-link", None),
-    ]:
-        response = client.request(method, base + path, json=body, headers=bearer(viewer))
-        assert response.status_code == 403, path
-        assert response.json()["error"]["code"] == "FORBIDDEN"
+    person = bearer(session.json())
+    (invite,) = received(client, person)
+    assert (invite["name"], invite["role"]) == ("Fictional Co", "recruiter")
+    assert accept(client, person, invite["id"]).json()["role"] == "recruiter"
+    me = client.get("/api/v1/me", headers=person).json()
+    assert [(item["name"], item["role"]) for item in me["memberships"]] == [
+        ("Fictional Co", "recruiter")
+    ]
+    assert me["invites"] == []
+    assert history(client, base, admin) == [(email, "recruiter", "joined")]
+    assert accept(client, person, invite["id"]).status_code == 404
+    assert send_invite(client, base, admin, email).json()["error"]["code"] == "ALREADY_MEMBER"
+
+
+def test_invite_works_only_for_its_own_email_until_cancelled_or_expired(client, app, owner):
+    admin, base = company(client, app)
+    email, session = verified_user(client, app)
+    _, stranger = verified_user(client, app)
+    invite = send_invite(client, base, admin, email).json()["id"]
+    assert "/login?email=" in outbox(app, email)[-1]["body"]
+    assert received(client, bearer(stranger)) == []
+    assert accept(client, bearer(stranger), invite).status_code == 404
+
+    owner.execute(
+        "UPDATE frontdesk.member_invites SET expires_at=now()-interval '1 minute' WHERE id=%s",
+        (invite,),
+    )
+    assert received(client, bearer(session)) == []
+    assert accept(client, bearer(session), invite).status_code == 404
+    assert history(client, base, admin) == [(email, "recruiter", "expired")]
+    renewed = send_invite(client, base, admin, email, "admin").json()
+    assert (renewed["id"], renewed["role"], renewed["status"]) == (invite, "admin", "pending")
+    assert [item["id"] for item in received(client, bearer(session))] == [invite]
+    assert client.delete(f"{base}/member-invites/{invite}", headers=admin).status_code == 204
+    assert client.delete(f"{base}/member-invites/{invite}", headers=admin).status_code == 404
+    assert history(client, base, admin) == [(email, "admin", "cancelled")]
+    assert accept(client, bearer(session), invite).json()["error"]["code"] == "INVITE_INVALID"
+
+
+def test_recruiters_cannot_invite_and_removed_people_can_be_invited_back(client, app):
+    admin, base = company(client, app)
+    email, session = verified_user(client, app)
+    person = bearer(session)
+    invite = send_invite(client, base, admin, email).json()["id"]
+    assert accept(client, person, invite).status_code == 200
+    assert send_invite(client, base, person, f"{uuid4()}@example.com").status_code == 403
+    assert client.get(base + "/member-invites", headers=person).status_code == 403
+
+    user = client.get("/api/v1/me", headers=person).json()["user_id"]
+    assert client.delete(f"{base}/members/{user}", headers=admin).status_code == 204
+    again = send_invite(client, base, admin, email, "admin").json()["id"]
+    assert accept(client, person, again).json()["role"] == "admin"
+
+
+def test_invite_is_kept_when_its_email_fails(client, app, monkeypatch):
+    admin, base = company(client, app)
+
+    def fail(*_):
+        raise ProviderError("COMPOSIO_UNAVAILABLE", retryable=True)
+
+    monkeypatch.setattr(app.state.container.accounts.mail, "send", fail)
+    email = f"{uuid4()}@example.com"
+    failed = send_invite(client, base, admin, email)
+    assert (failed.status_code, failed.json()["error"]["code"]) == (503, "INVITE_NOT_SENT")
+    assert history(client, base, admin) == [(email, "recruiter", "pending")]
+
+
+def test_old_roles_are_converted_once_without_giving_viewers_edit_rights(client, app, owner):
+    _, base = company(client, app)
+    tenant = base.rsplit("/", 1)[1]
+    owner.execute("ALTER TABLE frontdesk.tenant_members DROP CONSTRAINT tenant_members_role_check")
+    owner.execute(
+        """ALTER TABLE frontdesk.tenant_members ADD CONSTRAINT tenant_members_role_check
+           CHECK (role IN ('admin', 'manager', 'recruiter', 'viewer'))"""
+    )
+    people = {}
+    for role in ("manager", "viewer"):
+        _, session = verified_user(client, app)
+        people[role] = client.get("/api/v1/me", headers=bearer(session)).json()["user_id"]
+        owner.execute(
+            """INSERT INTO frontdesk.tenant_members (tenant_id,id,user_id,role,created_at)
+               VALUES (%s,%s,%s,%s,now())""",
+            (tenant, uuid4(), people[role], role),
+        )
+    migration = (ROOT / "database/frontdesk/022_member_invites.sql").read_text()
+    owner.execute(migration)
+    owner.execute(migration)
+    rows = owner.execute(
+        "SELECT user_id::text,role,active FROM frontdesk.tenant_members WHERE tenant_id=%s",
+        (tenant,),
+    ).fetchall()
+    assert (people["manager"], "recruiter", True) in rows
+    assert (people["viewer"], "recruiter", False) in rows

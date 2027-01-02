@@ -83,7 +83,7 @@ def test_vision_transcription_checks_page_coverage_before_accepting(complete, mo
     ] == ["low", "high"]
 
 
-@pytest.mark.parametrize("role", ["admin", "recruiter", "manager"])
+@pytest.mark.parametrize("role", ["admin", "recruiter"])
 def test_screening_transcript_diagnostics_are_admin_only(monkeypatch, role):
     database = MagicMock()
     connection = database.transaction.return_value.__enter__.return_value

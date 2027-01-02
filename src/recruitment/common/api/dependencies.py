@@ -9,8 +9,6 @@ from recruitment.modules.auth.routes.dependencies import Actor
 from recruitment.modules.bulk_intake.services.identity import ActorIdentity, recruiter_identity
 from recruitment.modules.phase2 import Phase2
 
-READ_METHODS = {"GET", "HEAD", "OPTIONS"}
-
 
 def phase2(request: Request) -> Phase2:
     feature = cast(Phase2, request.app.state.phase2)
@@ -19,12 +17,8 @@ def phase2(request: Request) -> Phase2:
     return feature
 
 
-def hr_identity(
-    request: Request, tenant_id: UUID, actor: Actor, services: Services
-) -> ActorIdentity:
-    return recruiter_identity(
-        services.tenants, actor, tenant_id, read_only=request.method in READ_METHODS
-    )
+def hr_identity(tenant_id: UUID, actor: Actor, services: Services) -> ActorIdentity:
+    return recruiter_identity(services.tenants, actor, tenant_id)
 
 
 Feature = Annotated[Phase2, Depends(phase2)]

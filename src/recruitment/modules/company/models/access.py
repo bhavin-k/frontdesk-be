@@ -1,14 +1,15 @@
 from recruitment.modules.company.models.workspace_rules import Role
 
+ADMIN_CHANGES = (
+    "members",
+    "member-invites",
+    "retention-settings",
+    "screening-hours",
+    "voice-settings",
+)
+
 
 def allowed(role: Role, method: str, resource: str) -> bool:
-    # A test booking link lets whoever opens it book the call as the candidate.
-    if role == "viewer" and resource.endswith("/test-link"):
-        return False
-    if method in {"GET", "HEAD", "OPTIONS"}:
+    if method in {"GET", "HEAD", "OPTIONS"} or not resource.startswith(ADMIN_CHANGES):
         return True
-    if role == "viewer":
-        return False
-    if resource.startswith(("members", "retention-settings", "screening-hours", "voice-settings")):
-        return role == "admin"
-    return True
+    return role == "admin"

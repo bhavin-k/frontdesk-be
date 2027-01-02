@@ -1,21 +1,5 @@
 BEGIN;
 ALTER TABLE frontdesk.users ADD COLUMN IF NOT EXISTS google_subject text UNIQUE;
--- Replace the role check only when it differs, so a re-run does not lock and scan the table.
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT FROM pg_constraint
-        WHERE conrelid = 'frontdesk.tenant_members'::regclass
-            AND conname = 'tenant_members_role_check'
-            AND pg_get_constraintdef(oid) = $d$CHECK ((role = ANY (ARRAY['admin'::text, 'manager'::text, 'recruiter'::text, 'viewer'::text])))$d$
-    ) THEN
-        ALTER TABLE frontdesk.tenant_members DROP CONSTRAINT IF EXISTS tenant_members_role_check,
-            ADD CONSTRAINT tenant_members_role_check
-            CHECK (role IN ('admin', 'manager', 'recruiter', 'viewer'));
-    END IF;
-END
-$$;
-
 CREATE TABLE IF NOT EXISTS frontdesk.auth_sessions (
     id uuid PRIMARY KEY,
     created_at timestamptz NOT NULL,

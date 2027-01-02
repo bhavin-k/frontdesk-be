@@ -29,7 +29,8 @@ from recruitment.modules.auth.services.accounts import AccountService
 from recruitment.modules.auth.services.auth import AuthService
 from recruitment.modules.auth.services.platform_mail import PlatformMail, auth_tenant_accounts
 from recruitment.modules.bulk_intake.routes import router as bulk_router
-from recruitment.modules.company.routes import tenants
+from recruitment.modules.company.routes import invites, tenants
+from recruitment.modules.company.services.invites import InviteService
 from recruitment.modules.company.services.tenancy import TenancyService
 from recruitment.modules.hr_review.routes import router as phase2_review_router
 from recruitment.modules.jd_indexing.routes import router as jd_index_router
@@ -100,7 +101,12 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
     tenancy = TenancyService(db)
     authentication = AuthService(db, settings)
     platform_mail = PlatformMail(settings, auth_tenant_accounts(db))
-    services = Container(authentication, tenancy, AccountService(authentication, platform_mail))
+    services = Container(
+        authentication,
+        tenancy,
+        AccountService(authentication, platform_mail),
+        InviteService(tenancy, platform_mail),
+    )
     phase2 = Phase2.configured(settings, providers.scanner, providers.converter)
 
     @asynccontextmanager
@@ -241,6 +247,7 @@ def create_app(settings: Settings | None = None, providers: Providers | None = N
     for router in (
         auth.router,
         tenants.router,
+        invites.router,
         bulk_router,
         jd_index_router,
         phase2_review_router,

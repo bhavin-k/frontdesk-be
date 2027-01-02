@@ -55,8 +55,7 @@ def test_only_admins_may_change_voice_settings():
         for method in ("PATCH", "POST", "DELETE"):
             assert allowed("admin", method, resource)
             assert not allowed("recruiter", method, resource)
-            assert not allowed("viewer", method, resource)
-    assert allowed("viewer", "GET", "voice-settings")
+    assert allowed("recruiter", "GET", "voice-settings")
 
 
 def test_choice_reaches_the_agent_and_is_audited(database, monkeypatch):

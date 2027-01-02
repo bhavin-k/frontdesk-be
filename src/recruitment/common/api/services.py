@@ -5,6 +5,7 @@ from fastapi import Depends, Request
 
 from recruitment.modules.auth.services.accounts import AccountService
 from recruitment.modules.auth.services.auth import AuthService
+from recruitment.modules.company.services.invites import InviteService
 from recruitment.modules.company.services.tenancy import TenancyService
 
 
@@ -13,6 +14,7 @@ class Container:
     auth: AuthService
     tenants: TenancyService
     accounts: AccountService
+    invites: InviteService
 
 
 def container(request: Request) -> Container:
